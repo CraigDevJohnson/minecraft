@@ -5,7 +5,7 @@ This repository runs one family Minecraft server and is not taking outside contr
 ## How changes are made
 
 1. Start from an issue. New issues get `needs-triage`; [triage labels](docs/agents/triage-labels.md) describe the rest.
-2. Work on a feature branch and open a pull request against `main` using the pull request template.
+2. Work on a feature branch and open a pull request against `main` using the pull request template. Write its title, and each commit subject, as a [Conventional Commit](https://www.conventionalcommits.org/): a type, an optional scope, then a short summary that says what changes, such as `ci(dependabot): skip auto-merge on human-triggered events`. The types are `feat`, `fix`, `docs`, `refactor`, `test`, `build`, `ci` and `chore`.
 3. Run the shared gate before pushing (see [development setup](docs/development.md)):
 
    ```sh
