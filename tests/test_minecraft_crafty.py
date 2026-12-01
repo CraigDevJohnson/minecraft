@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import minecraft_crafty as crafty  # noqa: E402
+import minecraft_content as content  # noqa: E402
 
 SERVER_ID = "0f0e0d0c-0b0a-4908-8706-050403020100"
 
@@ -905,6 +906,10 @@ def jar(artifact: dict) -> bytes:
     return f"{artifact['name']} {artifact['version']}".encode()
 
 
+def repin(managed: dict) -> None:
+    managed["sha256"] = hashlib.sha256(content._managed_file_bytes(managed)).hexdigest()
+
+
 def pinned_manifest(transport: str = "both") -> dict:
     """The repository's manifest with stand-in jars, and the Geyser configuration of transport."""
     manifest = json.loads((ROOT / "runtime" / "crafty" / "server.json").read_text())
@@ -914,9 +919,9 @@ def pinned_manifest(transport: str = "both") -> dict:
         geyser = loader["managed_files"][0]
         version = geyser["content"]["config-version"]
         if transport == "raknet":  # Geyser has no RakNet alone from configuration version 12
-            version = min(version, crafty.RAKNET_ALONE_LAST_VERSION)
-        geyser["content"] = crafty._approved_geyser(version, dual_transport=transport == "both")
-        geyser["sha256"] = hashlib.sha256(crafty._managed_file_bytes(geyser)).hexdigest()
+            version = min(version, content.RAKNET_ALONE_LAST_VERSION)
+        geyser["content"] = content._approved_geyser(version, dual_transport=transport == "both")
+        repin(geyser)
     for name, mod in manifest["mods"].items():  # a world's content names a mod's jar by the mod's id
         mod["sha256"] = hashlib.sha256(jar(mod | {"name": name})).hexdigest()
     return manifest
@@ -1404,22 +1409,26 @@ class ContentTests(unittest.TestCase):
         for change in ({"webrtc-port": 19134}, {"signaling": {"mode": "xbox"}}, {"transport": "nethernet"}):
             manifest = content_manifest()
             manifest["managed_files"][0]["content"]["bedrock"].update(change)
+            repin(manifest["managed_files"][0])
             with self.assertRaises(crafty.CraftyError):
                 crafty.bedrock_transport(manifest)
         # Geyser 2.12 selects NetherNet alone when no transport is named, so RakNet alone names it from version 11.
         raknet = content_manifest("raknet")
         self.assertEqual(raknet["managed_files"][0]["content"]["bedrock"]["transport"], "raknet")
         del raknet["managed_files"][0]["content"]["bedrock"]["transport"]
+        repin(raknet["managed_files"][0])
         with self.assertRaises(crafty.CraftyError):
             crafty.bedrock_transport(raknet)
         # Geyser 2.11's version 8 and 2.12's versions 11 and 12, and no other.
         for version, accepted in ((7, False), (8, True), (9, False), (10, False), (11, True), (12, True), (13, False)):
             for transport in ("both", "raknet"):
-                if transport == "raknet" and version > crafty.RAKNET_ALONE_LAST_VERSION:
+                if transport == "raknet" and version > content.RAKNET_ALONE_LAST_VERSION:
                     continue
                 with self.subTest(version=version, transport=transport):
                     manifest = content_manifest(transport)
-                    manifest["managed_files"][0]["content"] = crafty._approved_geyser(version, dual_transport=transport == "both")
+                    geyser = manifest["managed_files"][0]
+                    geyser["content"] = content._approved_geyser(version, dual_transport=transport == "both")
+                    repin(geyser)
                     if accepted:
                         self.assertEqual(crafty.bedrock_transport(manifest), transport)
                     else:
@@ -1429,6 +1438,7 @@ class ContentTests(unittest.TestCase):
         # version 11 form relabelled 12.
         raknet = content_manifest("raknet")
         raknet["managed_files"][0]["content"]["config-version"] = 12
+        repin(raknet["managed_files"][0])
         with self.assertRaises(crafty.CraftyError):
             crafty.bedrock_transport(raknet)
 
@@ -2945,8 +2955,8 @@ class ManifestTests(unittest.TestCase):
     def test_every_loader_selects_the_same_bedrock_transport(self):
         def raknet(manifest):
             geyser = manifest["loaders"]["neoforge"]["managed_files"][0]
-            geyser["content"] = crafty._approved_geyser(11)
-            geyser["sha256"] = hashlib.sha256(crafty._managed_file_bytes(geyser)).hexdigest()
+            geyser["content"] = content._approved_geyser(11)
+            repin(geyser)
         self.refused(raknet, "the same Bedrock transport")
 
     def test_a_properties_file_holds_simple_pairs(self):
