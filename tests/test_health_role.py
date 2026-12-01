@@ -63,6 +63,7 @@ class HealthRoleTests(unittest.TestCase):
         self.assertIn('^AROA[A-Z0-9]{17}$', text)
         self.assertIn("::add-mask::%s", text)
         self.assertLess(text.index("Mask AWS role metadata"), text.index("Obtain temporary read-only AWS credentials"))
+        self.assertLess(text.index("minecraft_health.py --check-manifest"), text.index("uses: aws-actions/configure-aws-credentials"))
 
 
 if __name__ == "__main__":

@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""The approved Geyser configurations and the canonical bytes of a managed file, shared with the Crafty adapter.
-
-The Compose-era manifest loader, artifact staging and Compose renderer that lived here were retired in #70;
-`minecraft_crafty.py` applies the pinned content from `runtime/crafty/server.json` instead (ADR 0008)."""
+"""Pinned managed files and the Bedrock transport used by the Crafty adapter and Minecraft health."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 
@@ -54,3 +52,51 @@ def _managed_file_bytes(managed: dict) -> bytes:
         return "".join(lines).encode()
     return (json.dumps(managed["content"], sort_keys=True, separators=(",", ":"),
                        ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+
+
+def verified_managed_file_bytes(managed: dict) -> bytes:
+    try:
+        rendered = _managed_file_bytes(managed)
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"managed configuration cannot be written: {exc}") from exc
+    if hashlib.sha256(rendered).hexdigest() != managed.get("sha256"):
+        raise ValueError("managed configuration checksum mismatch")
+    return rendered
+
+
+# Compare the bytes Geyser will read. JSON distinguishes false from 0 even though Python compares them equal.
+_APPROVED_TRANSPORTS = {
+    _managed_file_bytes({"content": _approved_geyser(version, dual_transport=transport == "both")}): transport
+    for version, transport in ((8, "raknet"), (8, "both"), (11, "raknet"), (11, "both"), (12, "both"))
+}
+_GEYSER_PATHS = {"fabric": "config/Geyser-Fabric/config.yml", "neoforge": "config/Geyser-NeoForge/config.yml"}
+
+
+def loader_bedrock_transport(loader: dict, loader_id: str | None = None) -> str:
+    """The approved transport pinned by the one Geyser configuration in a loader or a resolved world's content."""
+    files = loader.get("managed_files") if isinstance(loader, dict) else None
+    if not isinstance(files, list):
+        raise ValueError("every loader needs its Geyser managed file")
+    configs = [item for item in files if isinstance(item, dict) and item.get("path") in _GEYSER_PATHS.values()]
+    if len(configs) != 1:
+        raise ValueError("every loader needs exactly one Geyser configuration")
+    geyser = configs[0]
+    if loader_id in _GEYSER_PATHS and geyser["path"] != _GEYSER_PATHS[loader_id]:
+        raise ValueError("the Geyser configuration must use its loader's path")
+    if geyser.get("format", "canonical-json-v1") != "canonical-json-v1":
+        raise ValueError("the Geyser configuration must use canonical JSON")
+    transport = _APPROVED_TRANSPORTS.get(verified_managed_file_bytes(geyser))
+    if transport is None:
+        raise ValueError("the Geyser configuration must be one of the approved Bedrock transports")
+    return transport
+
+
+def manifest_bedrock_transport(manifest: dict) -> str:
+    """All loaders must select the same approved Bedrock transport."""
+    loaders = manifest.get("loaders") if isinstance(manifest, dict) else None
+    if not isinstance(loaders, dict) or not loaders:
+        raise ValueError("the manifest needs at least one loader")
+    transports = {loader_bedrock_transport(loader, loader_id) for loader_id, loader in loaders.items()}
+    if len(transports) != 1:
+        raise ValueError("every loader's Geyser configuration must select the same Bedrock transport")
+    return transports.pop()
