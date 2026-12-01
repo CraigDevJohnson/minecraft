@@ -208,6 +208,14 @@ def generate_tls_assets(cert_dir: Path) -> tuple[Path, Path, Path]:
     return ca_crt, leaf_crt, leaf_key
 
 
+def server_ssl_context(cert_file: Path, key_file: Path) -> ssl.SSLContext:
+    """Create a TLS 1.2+ server context for the local stand-in HTTPS listeners."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+    return ctx
+
+
 def read_varint(sock: socket.socket) -> int:
     value = 0
     shift = 0
@@ -940,8 +948,7 @@ def make_aws_handler(state: StandinState):
             self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             self.wfile.flush()
             self.close_connection = True
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.load_cert_chain(certfile=str(state.leaf_crt), keyfile=str(state.leaf_key))
+            ctx = server_ssl_context(state.leaf_crt, state.leaf_key)
             tls_sock = ctx.wrap_socket(self.connection, server_side=True)
             tls_sock.settimeout(15.0)
             try:
@@ -1825,8 +1832,7 @@ def main(argv: list[str] | None = None) -> int:
     ctrl_srv = ThreadingHTTPServer(("127.0.0.1", 0), make_control_handler(state))
 
     pins_srv = ThreadingHTTPServer(("127.0.0.1", 0), make_pins_handler(state))
-    ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ssl_ctx.load_cert_chain(certfile=str(leaf_crt), keyfile=str(leaf_key))
+    ssl_ctx = server_ssl_context(leaf_crt, leaf_key)
     pins_srv.socket = ssl_ctx.wrap_socket(pins_srv.socket, server_side=True)
 
     ping_srv = MinecraftPingServer(state)
