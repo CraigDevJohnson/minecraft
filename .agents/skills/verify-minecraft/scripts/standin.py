@@ -50,6 +50,38 @@ BACKUP_BUCKET = "minecraft-verify-backups"
 SITE_ROLE_ARN = "arn:aws:iam::123456789012:role/site-dev-server"
 PARKED_IP = "192.0.2.1"
 MINECRAFT_PORT = 25565
+WORLD_LOOPBACK_IPS = {
+    "survival": "127.0.0.1",
+    "creative": "127.0.0.2",
+    "adventure": "127.0.0.3",
+}
+
+
+class ConflictError(Exception):
+    """Raised when a stand-in state update conflicts with active isolation limits."""
+
+
+def default_ping_state() -> dict:
+    return {
+        "mode": "down",
+        "players": 0,
+        "max": 10,
+        "version": "Minecraft 26.3",
+        "motd": "Family Minecraft",
+        "locked": False,
+    }
+
+
+def can_bind_loopback_ip(ip: str, port: int = MINECRAFT_PORT) -> bool:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((ip, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
 
 DEFAULT_MOJANG = {
     "alextest": {"id": "11111111111141118111111111111111", "name": "AlexTest"},
@@ -262,12 +294,14 @@ class WorldState:
     hostname: str
     ec2: str = "stopped"
     has_public_ip: bool = True
+    public_ip: str = "127.0.0.1"
     ssm_ping: str = "Online"
     draining: bool = False
     provisioned: bool = True
     application: str = "stopped"
     backup: str = "complete"
     ready: bool = False
+    ping: dict = field(default_factory=default_ping_state)
     mods: list[str] = field(default_factory=list)
     archives: list[dict] = field(default_factory=list)
     allowlist: list[dict] = field(default_factory=list)
@@ -290,12 +324,14 @@ class WorldState:
             "hostname": self.hostname,
             "ec2": self.ec2,
             "has_public_ip": self.has_public_ip,
+            "public_ip": self.public_ip,
             "ssm_ping": self.ssm_ping,
             "draining": self.draining,
             "provisioned": self.provisioned,
             "application": self.application,
             "backup": self.backup,
             "ready": self.ready,
+            "ping": dict(self.ping),
             "mods": list(self.mods),
             "archives": [dict(a) for a in self.archives],
             "allowlist": [dict(e) for e in self.allowlist],
@@ -441,7 +477,7 @@ class StandinState:
         self.worlds: dict[str, WorldState] = {}
         self.ssm_params: dict[str, dict] = {}
         self.commands: dict[str, dict] = {}
-        self.ping: dict = {}
+        self.single_ip_loopback = not all(can_bind_loopback_ip(ip, MINECRAFT_PORT) for ip in WORLD_LOOPBACK_IPS.values())
         self.mojang: dict = {}
         self.geyser: dict = {}
         self.faults: dict = {}
@@ -462,6 +498,9 @@ class StandinState:
     def reset(self) -> None:
         with self.lock:
             self.worlds = default_worlds()
+            for wname, w in self.worlds.items():
+                w.public_ip = "127.0.0.1" if self.single_ip_loopback else WORLD_LOOPBACK_IPS[wname]
+                w.ping = default_ping_state()
             self.ssm_params = {
                 CF_TOKEN_PARAM: {
                     "Name": CF_TOKEN_PARAM,
@@ -484,14 +523,6 @@ class StandinState:
                     "Type": "String",
                 }
             self.commands = {}
-            self.ping = {
-                "mode": "down",
-                "players": 0,
-                "max": 10,
-                "version": "Minecraft 26.3",
-                "motd": "Family Minecraft",
-                "locked": False,
-            }
             self.mojang = {k: dict(v) for k, v in DEFAULT_MOJANG.items()}
             self.geyser = {
                 k: {"xuid": v.get("xuid"), "link": dict(v.get("link", {})), "status": v.get("status"), "body": dict(v.get("body", {}))}
@@ -523,9 +554,49 @@ class StandinState:
                 return w
         return None
 
+    def active_other_world_locked(self, name: str) -> WorldState | None:
+        for other in self.worlds.values():
+            if other.name != name and other.ec2 in ("pending", "running", "stopping"):
+                return other
+        return None
+
+    @staticmethod
+    def _sync_world_ping_locked(w: WorldState) -> None:
+        if not w.ping.get("locked"):
+            w.ping["mode"] = "up" if (w.ec2 == "running" and w.application == "running") else "down"
+
+    def effective_ping_snapshot_locked(self) -> dict:
+        running = [w for w in self.worlds.values() if w.ec2 == "running"]
+        if len(running) == 1:
+            return dict(running[0].ping)
+        active = [w for w in self.worlds.values() if w.ec2 in ("pending", "running", "stopping")]
+        if len(active) == 1:
+            return dict(active[0].ping)
+        return default_ping_state()
+
+    def update_ping_locked(self, ping_upd: dict) -> None:
+        upd = dict(ping_upd)
+        target_world = upd.pop("world", None)
+        if target_world is not None:
+            w = self.worlds.get(target_world)
+            if w is None:
+                raise KeyError(f"unknown world {target_world}")
+            w.ping.update(upd)
+            return
+        active = [w for w in self.worlds.values() if w.ec2 in ("pending", "running", "stopping")]
+        if len(active) == 1:
+            active[0].ping.update(upd)
+            return
+        if len(active) == 0:
+            if upd.get("mode") == "down" and upd.get("locked") is False:
+                for w in self.worlds.values():
+                    w.ping.update(upd)
+                return
+            raise ConflictError("ping update requires an active world or explicit 'world'")
+        raise ConflictError("multiple active worlds; specify 'world' to target one ping server")
+
     def advance_transitions_locked(self) -> None:
         now_mono = time.monotonic()
-        any_running = False
         for w in self.worlds.values():
             if w.pending_target and not w.hold_ec2 and now_mono >= w.pending_at:
                 if w.pending_target == "running":
@@ -544,11 +615,7 @@ class StandinState:
                     w.application = "stopped"
                     w.ready = False
                     w.pending_target = None
-            if w.ec2 == "running" and w.application == "running":
-                any_running = True
-        if not any_running and not self.ping.get("locked"):
-            if self.ping.get("mode") == "up":
-                self.ping["mode"] = "down"
+            self._sync_world_ping_locked(w)
 
     def set_world(self, name: str, **updates) -> dict:
         with self.lock:
@@ -557,6 +624,13 @@ class StandinState:
                 raise KeyError(f"unknown world {name}")
             if "ec2" in updates:
                 ec2 = updates.pop("ec2")
+                if self.single_ip_loopback and ec2 in ("pending", "running", "stopping"):
+                    other = self.active_other_world_locked(name)
+                    if other is not None:
+                        raise ConflictError(
+                            f"Single-IP loopback stand-in cannot mark '{name}' as {ec2} "
+                            f"while '{other.name}' is {other.ec2} on 127.0.0.1:{MINECRAFT_PORT}"
+                        )
                 w.ec2 = ec2
                 w.pending_target = None
                 if ec2 == "running":
@@ -576,10 +650,7 @@ class StandinState:
             for k, v in updates.items():
                 if hasattr(w, k):
                     setattr(w, k, v)
-            if w.application == "running" and w.ec2 == "running" and not self.ping.get("locked"):
-                self.ping["mode"] = "up"
-            elif all(other.application != "running" for other in self.worlds.values()) and not self.ping.get("locked"):
-                self.ping["mode"] = "down"
+            self._sync_world_ping_locked(w)
             return w.snapshot()
 
     def set_idle_state(self, world_name: str, *, empty_minutes: int | None = None, blocked: str = "", clear: bool = False) -> dict:
@@ -717,8 +788,7 @@ class StandinState:
                                 "last_modified": iso_z(utc_now()),
                                 "sha256": "e" * 64,
                             })
-                    if all(other.application != "running" for other in self.worlds.values()) and not self.ping.get("locked"):
-                        self.ping["mode"] = "down"
+                    self._sync_world_ping_locked(w)
                     payload = {
                         "draining": True,
                         "instances": {
@@ -747,8 +817,7 @@ class StandinState:
                     w.application = "running"
                     w.backup = "pending"
                     w.ready = True
-                    if not self.ping.get("locked"):
-                        self.ping["mode"] = "up"
+                    self._sync_world_ping_locked(w)
                     payload = {
                         "instance": w.name,
                         "application": "running",
@@ -1158,7 +1227,7 @@ def make_aws_handler(state: StandinState):
                             send_xml(self, 500, "<Response><Errors><Error><Code>InternalError</Code><Message>Simulated EC2 error</Message></Error></Errors><RequestID>req-ec2</RequestID></Response>")
                             return
                         code = {"pending": 0, "running": 16, "shutting-down": 32, "terminated": 48, "stopping": 64, "stopped": 80}.get(w.ec2, 80)
-                        ip_xml = "<ipAddress>127.0.0.1</ipAddress>" if (w.ec2 == "running" and w.has_public_ip) else ""
+                        ip_xml = f"<ipAddress>{xmlutils.escape(w.public_ip)}</ipAddress>" if (w.ec2 == "running" and w.has_public_ip) else ""
                         lt_xml = f"<launchTime>{iso_z(w.launch_time)}</launchTime>" if w.launch_time else ""
                         items_xml.append(
                             f"<item><instanceId>{xmlutils.escape(w.instance_id)}</instanceId>"
@@ -1187,6 +1256,17 @@ def make_aws_handler(state: StandinState):
                     prev_state = w.ec2
                     prev_code = {"pending": 0, "running": 16, "stopping": 64, "stopped": 80}.get(prev_state, 80)
                     if action == "StartInstances":
+                        other = state.active_other_world_locked(w.name) if state.single_ip_loopback else None
+                        if other is not None:
+                            state.record("ec2", action, iid, 400, {"conflict_world": other.name})
+                            send_xml(
+                                self,
+                                400,
+                                "<Response><Errors><Error><Code>InsufficientInstanceCapacity</Code>"
+                                f"<Message>Single-IP loopback stand-in cannot start '{xmlutils.escape(w.name)}' while '{xmlutils.escape(other.name)}' is {xmlutils.escape(other.ec2)} on 127.0.0.1:{MINECRAFT_PORT}</Message>"
+                                "</Error></Errors><RequestID>req-ec2</RequestID></Response>",
+                            )
+                            return
                         if w.ec2_fault == "start-error" or prev_state in ("stopping", "shutting-down", "terminated"):
                             state.record("ec2", action, iid, 400)
                             send_xml(self, 400, "<Response><Errors><Error><Code>IncorrectInstanceState</Code><Message>Cannot start instance</Message></Error></Errors><RequestID>req-ec2</RequestID></Response>")
@@ -1532,7 +1612,8 @@ def make_control_handler(state: StandinState):
                     data = {
                         "worlds": {name: state.worlds[name].snapshot() for name in WORLDS_ORDER},
                         "ssm_params": dict(state.ssm_params),
-                        "ping": dict(state.ping),
+                        "ping": state.effective_ping_snapshot_locked(),
+                        "ping_isolation": "single-ip" if state.single_ip_loopback else "per-world-ip",
                         "mojang": dict(state.mojang),
                         "geyser": dict(state.geyser),
                         "faults": dict(state.faults),
@@ -1556,47 +1637,54 @@ def make_control_handler(state: StandinState):
             body = self._read_json()
 
             if parsed.path == "/__control/state":
-                if body.get("reset"):
-                    state.reset()
-                with state.lock:
-                    if "world" in body and isinstance(body.get("updates"), dict):
-                        state.set_world(body["world"], **body["updates"])
-                    if "idle" in body and isinstance(body["idle"], dict):
-                        idle = body["idle"]
-                        state.set_idle_state(
-                            idle["world"],
-                            empty_minutes=idle.get("empty_minutes"),
-                            blocked=idle.get("blocked", ""),
-                            clear=bool(idle.get("clear", False)),
-                        )
-                    if "ssm_param" in body and isinstance(body["ssm_param"], dict):
-                        sp = body["ssm_param"]
-                        if sp.get("delete"):
-                            state.ssm_params.pop(sp["name"], None)
-                        else:
-                            state.ssm_params[sp["name"]] = {"Name": sp["name"], "Value": sp["value"], "Type": sp.get("type", "String")}
-                    if "archive" in body and isinstance(body["archive"], dict):
-                        ar = body["archive"]
-                        w = state.worlds[ar["world"]]
-                        if ar.get("clear"):
-                            w.archives = []
-                        else:
-                            w.archives.append({
-                                "key": ar["key"],
-                                "size": int(ar.get("size", 1048576)),
-                                "last_modified": ar.get("last_modified") or iso_z(utc_now()),
-                                "sha256": ar.get("sha256", "f" * 64),
-                            })
-                    if "ping" in body and isinstance(body["ping"], dict):
-                        state.ping.update(body["ping"])
-                    if "faults" in body and isinstance(body["faults"], dict):
-                        state.faults.update(body["faults"])
-                    if "mojang_add" in body and isinstance(body["mojang_add"], dict):
-                        entry = body["mojang_add"]
-                        state.mojang[entry["name"].lower()] = entry
-                    if "geyser_add" in body and isinstance(body["geyser_add"], dict):
-                        entry = body["geyser_add"]
-                        state.geyser[entry["gamertag"].lower()] = entry
+                try:
+                    with state.lock:
+                        if body.get("reset"):
+                            state.reset()
+                        if "world" in body and isinstance(body.get("updates"), dict):
+                            state.set_world(body["world"], **body["updates"])
+                        if "idle" in body and isinstance(body["idle"], dict):
+                            idle = body["idle"]
+                            state.set_idle_state(
+                                idle["world"],
+                                empty_minutes=idle.get("empty_minutes"),
+                                blocked=idle.get("blocked", ""),
+                                clear=bool(idle.get("clear", False)),
+                            )
+                        if "ssm_param" in body and isinstance(body["ssm_param"], dict):
+                            sp = body["ssm_param"]
+                            if sp.get("delete"):
+                                state.ssm_params.pop(sp["name"], None)
+                            else:
+                                state.ssm_params[sp["name"]] = {"Name": sp["name"], "Value": sp["value"], "Type": sp.get("type", "String")}
+                        if "archive" in body and isinstance(body["archive"], dict):
+                            ar = body["archive"]
+                            w = state.worlds[ar["world"]]
+                            if ar.get("clear"):
+                                w.archives = []
+                            else:
+                                w.archives.append({
+                                    "key": ar["key"],
+                                    "size": int(ar.get("size", 1048576)),
+                                    "last_modified": ar.get("last_modified") or iso_z(utc_now()),
+                                    "sha256": ar.get("sha256", "f" * 64),
+                                })
+                        if "ping" in body and isinstance(body["ping"], dict):
+                            state.update_ping_locked(body["ping"])
+                        if "faults" in body and isinstance(body["faults"], dict):
+                            state.faults.update(body["faults"])
+                        if "mojang_add" in body and isinstance(body["mojang_add"], dict):
+                            entry = body["mojang_add"]
+                            state.mojang[entry["name"].lower()] = entry
+                        if "geyser_add" in body and isinstance(body["geyser_add"], dict):
+                            entry = body["geyser_add"]
+                            state.geyser[entry["gamertag"].lower()] = entry
+                except ConflictError as exc:
+                    send_json(self, 409, {"error": str(exc)})
+                    return
+                except KeyError as exc:
+                    send_json(self, 400, {"error": str(exc)})
+                    return
                 send_json(self, 200, {"ok": True})
                 return
 
@@ -1652,13 +1740,15 @@ def make_control_handler(state: StandinState):
 
 
 class MinecraftPingServer:
-    """Minimal Java Server List Ping responder bound strictly to 127.0.0.1:25565."""
+    """Minimal Java Server List Ping responder bound strictly to loopback on port 25565."""
 
-    def __init__(self, state: StandinState):
+    def __init__(self, state: StandinState, *, world_name: str | None = None, bind_ip: str = "127.0.0.1"):
         self.state = state
+        self.world_name = world_name
+        self.bind_ip = bind_ip
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind(("127.0.0.1", MINECRAFT_PORT))
+        self.sock.bind((bind_ip, MINECRAFT_PORT))
         self.sock.listen(32)
         self.sock.settimeout(0.5)
         self._thread = threading.Thread(target=self._serve, daemon=True)
@@ -1682,19 +1772,32 @@ class MinecraftPingServer:
                 break
             threading.Thread(target=self._handle_conn, args=(conn,), daemon=True).start()
 
+    def _resolve_ping_locked(self) -> tuple[str | None, dict]:
+        if self.world_name is not None:
+            w = self.state.worlds[self.world_name]
+            if w.ec2 != "running" and not w.ping.get("locked"):
+                return w.name, default_ping_state()
+            return w.name, dict(w.ping)
+        running = [w for w in self.state.worlds.values() if w.ec2 == "running"]
+        if len(running) == 1:
+            return running[0].name, dict(running[0].ping)
+        return None, default_ping_state()
+
     def _handle_conn(self, conn: socket.socket) -> None:
         with conn:
             conn.settimeout(3.0)
             with self.state.lock:
-                ping_cfg = dict(self.state.ping)
+                self.state.advance_transitions_locked()
+                target_world, ping_cfg = self._resolve_ping_locked()
+            target_addr = f"{self.bind_ip}:{MINECRAFT_PORT}"
             mode = ping_cfg.get("mode", "down")
             if mode == "down":
                 # Immediate TCP RST so PingPlayers fails fast rather than hanging.
                 conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-                self.state.record("minecraft-ping", "PING", "127.0.0.1:25565", 503, {"mode": "down"})
+                self.state.record("minecraft-ping", "PING", target_addr, 503, {"mode": "down", "world": target_world})
                 return
             if mode == "hang":
-                self.state.record("minecraft-ping", "PING", "127.0.0.1:25565", 504, {"mode": "hang"})
+                self.state.record("minecraft-ping", "PING", target_addr, 504, {"mode": "hang", "world": target_world})
                 self.state.stop_event.wait(timeout=10.0)
                 return
             try:
@@ -1720,7 +1823,13 @@ class MinecraftPingServer:
             packet = write_varint(len(inner)) + inner
             try:
                 conn.sendall(packet)
-                self.state.record("minecraft-ping", "PING", "127.0.0.1:25565", 200, {"players": ping_cfg.get("players", 0)})
+                self.state.record(
+                    "minecraft-ping",
+                    "PING",
+                    target_addr,
+                    200,
+                    {"players": ping_cfg.get("players", 0), "world": target_world},
+                )
             except OSError:
                 pass
 
@@ -1737,8 +1846,8 @@ def build_common_env(state: StandinState, aws_port: int) -> dict[str, str]:
     }
     env = os.environ.copy()
     env.update({
-        "NO_PROXY": "127.0.0.1,localhost",
-        "no_proxy": "127.0.0.1,localhost",
+        "NO_PROXY": "127.0.0.1,127.0.0.2,127.0.0.3,localhost",
+        "no_proxy": "127.0.0.1,127.0.0.2,127.0.0.3,localhost",
         "HTTPS_PROXY": f"http://127.0.0.1:{aws_port}",
         "https_proxy": f"http://127.0.0.1:{aws_port}",
         "SSL_CERT_FILE": str(state.ca_crt),
@@ -1835,8 +1944,15 @@ def main(argv: list[str] | None = None) -> int:
     ssl_ctx = server_ssl_context(leaf_crt, leaf_key)
     pins_srv.socket = ssl_ctx.wrap_socket(pins_srv.socket, server_side=True)
 
-    ping_srv = MinecraftPingServer(state)
-    ping_srv.start()
+    if state.single_ip_loopback:
+        ping_servers = [MinecraftPingServer(state, world_name=None, bind_ip="127.0.0.1")]
+    else:
+        ping_servers = [
+            MinecraftPingServer(state, world_name=wname, bind_ip=state.worlds[wname].public_ip)
+            for wname in WORLDS_ORDER
+        ]
+    for ping_srv in ping_servers:
+        ping_srv.start()
 
     aws_port = int(aws_srv.server_address[1])
     rt_port = int(rt_srv.server_address[1])
@@ -1892,6 +2008,7 @@ def main(argv: list[str] | None = None) -> int:
         "repo": str(repo),
         "state_dir": str(state_dir),
         "ca_crt": str(ca_crt),
+        "ping_isolation": "single-ip" if state.single_ip_loopback else "per-world-ip",
         "ports": dict(state.ports),
         "deadline": state.deadline,
         "children": {
@@ -1916,7 +2033,8 @@ def main(argv: list[str] | None = None) -> int:
             time.sleep(0.25)
     finally:
         terminate_children(state)
-        ping_srv.close()
+        for ping_srv in ping_servers:
+            ping_srv.close()
         for srv in servers:
             try:
                 srv.shutdown()

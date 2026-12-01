@@ -25,6 +25,8 @@ import urllib.request
 
 
 MINECRAFT_PORT = 25565
+VALID_WORLD_STATES = ("stopped", "starting", "ready", "stopping", "maintenance", "failed", "unknown")
+SETTLED_WORLD_STATES = ("stopped", "ready", "maintenance", "failed")
 
 
 def repo_root() -> Path:
@@ -282,6 +284,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
         "standin_pid": standin_meta["pid"],
         "standin_start_time": standin_meta["start_time"],
         "ca_crt": standin_meta["ca_crt"],
+        "ping_isolation": standin_meta.get("ping_isolation"),
         "ports": standin_meta["ports"],
         "children": standin_meta["children"],
         "status": "running",
@@ -542,6 +545,8 @@ def cmd_state(args: argparse.Namespace) -> int:
         payload = {"world": args.world, "updates": {"dns_ip": args.ip}}
     elif sub == "ping":
         ping_upd: dict = {"mode": args.mode}
+        if args.world is not None:
+            ping_upd["world"] = args.world
         if args.players is not None:
             ping_upd["players"] = args.players
         if args.locked is not None:
@@ -556,7 +561,7 @@ def cmd_state(args: argparse.Namespace) -> int:
     elif sub == "idle":
         payload = {"idle": {"world": args.world, "empty_minutes": args.empty_minutes, "blocked": args.blocked or "", "clear": args.clear}}
     elif sub in ("mojang", "geyser", "cloudflare", "s3"):
-        if args.add:
+        if sub == "mojang" and getattr(args, "add", None):
             name, uuid = args.add
             payload = {"mojang_add": {"name": name, "id": uuid}}
         else:
@@ -573,29 +578,48 @@ def cmd_wait(args: argparse.Namespace) -> int:
     local_url = f"http://127.0.0.1:{meta['ports']['local']}"
     ctrl_url = f"http://127.0.0.1:{meta['ports']['control']}"
     deadline = time.monotonic() + args.timeout
+    st_srv, st_ctrl = 0, 0
     w_srv: dict = {}
     w_ctrl: dict = {}
     while time.monotonic() < deadline:
-        _, _, srv = http_json("GET", f"{local_url}/server")
-        _, _, ctrl = http_json("GET", f"{ctrl_url}/__control/state")
-        w_srv = world_entry(srv, args.world)
-        w_ctrl = ctrl.get("worlds", {}).get(args.world, {}) if isinstance(ctrl, dict) else {}
-        ok = True
-        if args.status and w_srv.get("state") != args.status:
+        st_srv, _, srv = http_json("GET", f"{local_url}/server")
+        st_ctrl, _, ctrl = http_json("GET", f"{ctrl_url}/__control/state")
+        w_srv = world_entry(srv, args.world) if st_srv == 200 else {}
+        w_ctrl = (
+            ctrl.get("worlds", {}).get(args.world, {})
+            if st_ctrl == 200 and isinstance(ctrl, dict) and isinstance(ctrl.get("worlds"), dict)
+            else {}
+        )
+        state_val = w_srv.get("state")
+        ok = st_srv == 200 and st_ctrl == 200 and bool(w_srv) and bool(w_ctrl) and state_val in VALID_WORLD_STATES
+        if ok and args.status and state_val != args.status:
             ok = False
-        if args.ec2 and w_ctrl.get("ec2") != args.ec2:
+        if ok and args.ec2 and w_ctrl.get("ec2") != args.ec2:
             ok = False
-        if args.dns and w_ctrl.get("dns_ip") != args.dns:
+        if ok and args.dns and w_ctrl.get("dns_ip") != args.dns:
             ok = False
-        if args.application and w_ctrl.get("application") != args.application:
+        if ok and args.application and w_ctrl.get("application") != args.application:
             ok = False
-        if args.settled and w_srv.get("state") in ("starting", "stopping", "restoring", ""):
+        if ok and args.settled and state_val not in SETTLED_WORLD_STATES:
             ok = False
         if ok:
             print(json.dumps({"world": args.world, "server": w_srv, "standin": w_ctrl}, indent=2))
             return 0
         time.sleep(0.1)
-    print(json.dumps({"timeout": True, "world": args.world, "last_server": w_srv, "last_standin": w_ctrl}, indent=2), file=sys.stderr)
+    print(
+        json.dumps(
+            {
+                "timeout": True,
+                "world": args.world,
+                "server_status": st_srv,
+                "control_status": st_ctrl,
+                "last_server": w_srv,
+                "last_standin": w_ctrl,
+            },
+            indent=2,
+        ),
+        file=sys.stderr,
+    )
     return 1
 
 
@@ -605,96 +629,200 @@ def cmd_expect(args: argparse.Namespace) -> int:
     local_url = f"http://127.0.0.1:{meta['ports']['local']}"
     ctrl_url = f"http://127.0.0.1:{meta['ports']['control']}"
 
-    _, _, srv = http_json("GET", f"{local_url}/server")
-    _, _, mods_resp = http_json("GET", f"{local_url}/mods")
-    _, _, allow_resp = http_json("GET", f"{local_url}/server/allowlist")
-    _, _, ops_resp = http_json("GET", f"{local_url}/server/operators")
-    _, _, ctrl = http_json("GET", f"{ctrl_url}/__control/state")
-    _, _, reqs = http_json("GET", f"{ctrl_url}/__control/requests")
+    st_srv, _, srv = http_json("GET", f"{local_url}/server")
+    st_mods, _, mods_resp = http_json("GET", f"{local_url}/mods")
+    st_allow, _, allow_resp = http_json("GET", f"{local_url}/server/allowlist")
+    st_ops, _, ops_resp = http_json("GET", f"{local_url}/server/operators")
+    st_ctrl, _, ctrl = http_json("GET", f"{ctrl_url}/__control/state")
+    st_reqs, _, reqs = http_json("GET", f"{ctrl_url}/__control/requests")
 
     results: list[dict] = []
+    read_errors: list[dict] = []
+    ctrl_worlds = ctrl.get("worlds") if st_ctrl == 200 and isinstance(ctrl, dict) and isinstance(ctrl.get("worlds"), dict) else None
 
     def check(name: str, passed: bool, detail: object) -> None:
         results.append({"check": name, "passed": bool(passed), "detail": detail})
 
+    def require_ctrl_world(world_id: str, cname: str) -> dict | None:
+        if ctrl_worlds is None or not isinstance(ctrl_worlds.get(world_id), dict):
+            read_errors.append({"check": cname, "endpoint": "/__control/state", "status": st_ctrl, "world": world_id})
+            return None
+        return ctrl_worlds[world_id]
+
     for spec in args.status_world or []:
         w, _, want = spec.partition("=")
-        got = world_entry(srv, w).get("state")
-        check(f"state:{w}={want}", got == want, {"got": got})
+        cname = f"state:{w}={want}"
+        w_srv = world_entry(srv, w) if st_srv == 200 else {}
+        if st_srv != 200 or not w_srv or not isinstance(w_srv.get("state"), str):
+            read_errors.append({"check": cname, "endpoint": "/server", "status": st_srv, "world": w})
+            check(cname, False, {"error": "server read failed", "status": st_srv})
+            continue
+        got = w_srv.get("state")
+        check(cname, got == want, {"got": got})
 
     for spec in args.ec2 or []:
         w, _, want = spec.partition("=")
-        got = ctrl.get("worlds", {}).get(w, {}).get("ec2")
-        check(f"ec2:{w}={want}", got == want, {"got": got})
+        cname = f"ec2:{w}={want}"
+        w_ctrl = require_ctrl_world(w, cname)
+        if w_ctrl is None:
+            check(cname, False, {"error": "control state read failed", "status": st_ctrl})
+            continue
+        got = w_ctrl.get("ec2")
+        check(cname, got == want, {"got": got})
 
     for spec in args.dns or []:
         w, _, want = spec.partition("=")
-        got = ctrl.get("worlds", {}).get(w, {}).get("dns_ip")
-        check(f"dns:{w}={want}", got == want, {"got": got})
+        cname = f"dns:{w}={want}"
+        w_ctrl = require_ctrl_world(w, cname)
+        if w_ctrl is None:
+            check(cname, False, {"error": "control state read failed", "status": st_ctrl})
+            continue
+        got = w_ctrl.get("dns_ip")
+        check(cname, got == want, {"got": got})
 
     for spec in args.mod or []:
         wmod, _, want_s = spec.partition("=")
         w, _, mod = wmod.partition(":")
         want = want_s.lower() == "true"
+        cname = f"mod:{w}:{mod}={want}"
+        w_mods = world_entry(mods_resp, w) if st_mods == 200 else {}
+        if st_mods != 200 or not w_mods or not isinstance(w_mods.get("mods"), list):
+            read_errors.append({"check": cname, "endpoint": "/mods", "status": st_mods, "world": w})
+            check(cname, False, {"error": "mods read failed", "status": st_mods})
+            continue
         got = None
-        for item in world_entry(mods_resp, w).get("mods", []):
-            if item.get("id") == mod:
+        for item in w_mods["mods"]:
+            if isinstance(item, dict) and item.get("id") == mod:
                 got = bool(item.get("enabled"))
-        check(f"mod:{w}:{mod}={want}", got == want, {"got": got})
+        check(cname, got == want, {"got": got})
 
-    allow_names = [str(e.get("name", "")) for e in (allow_resp.get("players", []) if isinstance(allow_resp, dict) else [])]
+    allow_valid = st_allow == 200 and isinstance(allow_resp, dict) and isinstance(allow_resp.get("players"), list)
+    allow_names = [str(e.get("name", "")) for e in (allow_resp["players"] if allow_valid else []) if isinstance(e, dict)]
+
     for spec in args.allowlist or []:
         if "=" in spec:
             w, _, want_name = spec.partition("=")
-            host_names = [str(e.get("name", "")) for e in ctrl.get("worlds", {}).get(w, {}).get("allowlist", [])]
+            cname = f"allowlist:{w}+={want_name}"
+            w_ctrl = require_ctrl_world(w, cname)
+            if not allow_valid or w_ctrl is None or not isinstance(w_ctrl.get("allowlist"), list):
+                if not allow_valid:
+                    read_errors.append({"check": cname, "endpoint": "/server/allowlist", "status": st_allow})
+                check(cname, False, {"error": "allowlist read failed", "status": st_allow, "control_status": st_ctrl})
+                continue
+            host_names = [str(e.get("name", "")) for e in w_ctrl["allowlist"] if isinstance(e, dict)]
             ok = (want_name in allow_names) and (want_name in host_names)
-            check(f"allowlist:{w}+={want_name}", ok, {"api": allow_names, "host": host_names})
+            check(cname, ok, {"api": allow_names, "host": host_names})
         else:
-            check(f"allowlist+={spec}", spec in allow_names, {"api": allow_names})
+            cname = f"allowlist+={spec}"
+            if not allow_valid:
+                read_errors.append({"check": cname, "endpoint": "/server/allowlist", "status": st_allow})
+                check(cname, False, {"error": "allowlist read failed", "status": st_allow})
+                continue
+            check(cname, spec in allow_names, {"api": allow_names})
 
     for spec in args.allowlist_absent or []:
         if "=" in spec:
             w, _, absent_name = spec.partition("=")
-            host_names = [str(e.get("name", "")) for e in ctrl.get("worlds", {}).get(w, {}).get("allowlist", [])]
+            cname = f"allowlist:{w}-={absent_name}"
+            w_ctrl = require_ctrl_world(w, cname)
+            if not allow_valid or w_ctrl is None or not isinstance(w_ctrl.get("allowlist"), list):
+                if not allow_valid:
+                    read_errors.append({"check": cname, "endpoint": "/server/allowlist", "status": st_allow})
+                check(cname, False, {"error": "allowlist read failed", "status": st_allow, "control_status": st_ctrl})
+                continue
+            host_names = [str(e.get("name", "")) for e in w_ctrl["allowlist"] if isinstance(e, dict)]
             ok = (absent_name not in allow_names) and (absent_name not in host_names)
-            check(f"allowlist:{w}-={absent_name}", ok, {"api": allow_names, "host": host_names})
+            check(cname, ok, {"api": allow_names, "host": host_names})
         else:
-            check(f"allowlist-={spec}", spec not in allow_names, {"api": allow_names})
+            cname = f"allowlist-={spec}"
+            if not allow_valid:
+                read_errors.append({"check": cname, "endpoint": "/server/allowlist", "status": st_allow})
+                check(cname, False, {"error": "allowlist read failed", "status": st_allow})
+                continue
+            check(cname, spec not in allow_names, {"api": allow_names})
+
+    def read_world_operators(w: str, cname: str) -> list[str] | None:
+        w_ops = world_entry(ops_resp, w) if st_ops == 200 else {}
+        if st_ops != 200 or not w_ops or not isinstance(w_ops.get("operators"), list):
+            read_errors.append({"check": cname, "endpoint": "/server/operators", "status": st_ops, "world": w})
+            return None
+        return [str(e.get("name", "")) for e in w_ops["operators"] if isinstance(e, dict)]
 
     for spec in args.operator or []:
         w, _, want_name = spec.partition("=")
-        names = [str(e.get("name", "")) for e in world_entry(ops_resp, w).get("operators", [])]
-        check(f"operator:{w}+={want_name}", want_name in names, {"operators": names})
+        cname = f"operator:{w}+={want_name}"
+        names = read_world_operators(w, cname)
+        if names is None:
+            check(cname, False, {"error": "operators read failed", "status": st_ops})
+            continue
+        check(cname, want_name in names, {"operators": names})
 
     for spec in args.operator_absent or []:
         w, _, absent_name = spec.partition("=")
-        names = [str(e.get("name", "")) for e in world_entry(ops_resp, w).get("operators", [])]
-        check(f"operator:{w}-={absent_name}", absent_name not in names, {"operators": names})
+        cname = f"operator:{w}-={absent_name}"
+        names = read_world_operators(w, cname)
+        if names is None:
+            check(cname, False, {"error": "operators read failed", "status": st_ops})
+            continue
+        check(cname, absent_name not in names, {"operators": names})
 
     if args.ping_mode:
-        got = ctrl.get("ping", {}).get("mode")
-        check(f"ping_mode={args.ping_mode}", got == args.ping_mode, {"got": got})
+        if "=" in args.ping_mode:
+            w, _, want_pm = args.ping_mode.partition("=")
+            cname = f"ping_mode:{w}={want_pm}"
+            w_ctrl = require_ctrl_world(w, cname)
+            if w_ctrl is None or not isinstance(w_ctrl.get("ping"), dict):
+                check(cname, False, {"error": "control ping read failed", "status": st_ctrl})
+            else:
+                got = w_ctrl["ping"].get("mode")
+                check(cname, got == want_pm, {"got": got})
+        else:
+            cname = f"ping_mode={args.ping_mode}"
+            if st_ctrl != 200 or not isinstance(ctrl, dict) or not isinstance(ctrl.get("ping"), dict):
+                read_errors.append({"check": cname, "endpoint": "/__control/state", "status": st_ctrl})
+                check(cname, False, {"error": "control ping read failed", "status": st_ctrl})
+            else:
+                got = ctrl["ping"].get("mode")
+                check(cname, got == args.ping_mode, {"got": got})
 
     for spec in args.restored or []:
         w, _, substr = spec.partition("=")
-        got = str(ctrl.get("worlds", {}).get(w, {}).get("restored_key") or "")
-        check(f"restored:{w}~={substr}", substr in got, {"got": got})
+        cname = f"restored:{w}~={substr}"
+        w_ctrl = require_ctrl_world(w, cname)
+        if w_ctrl is None:
+            check(cname, False, {"error": "control state read failed", "status": st_ctrl})
+            continue
+        got = str(w_ctrl.get("restored_key") or "")
+        check(cname, substr in got, {"got": got})
 
     for spec in args.request_seen or []:
         parts = spec.split(":", 2)
         svc, op = parts[0], parts[1]
         tgt = parts[2] if len(parts) > 2 else ""
+        cname = f"request_seen:{spec}"
+        if st_reqs != 200 or not isinstance(reqs, dict) or not isinstance(reqs.get("requests"), list):
+            read_errors.append({"check": cname, "endpoint": "/__control/requests", "status": st_reqs})
+            check(cname, False, {"error": "requests read failed", "status": st_reqs})
+            continue
         matched = [
-            r for r in (reqs.get("requests", []) if isinstance(reqs, dict) else [])
+            r for r in reqs["requests"]
             if r.get("service") == svc and r.get("op") == op and (not tgt or tgt in str(r.get("target", "")))
         ]
-        check(f"request_seen:{spec}", bool(matched), {"count": len(matched)})
+        check(cname, bool(matched), {"count": len(matched)})
 
     if not results:
         print("ERROR: no assertions passed to expect", file=sys.stderr)
         return 1
 
-    if args.control:
+    if read_errors:
+        ok = False
+        summary = {
+            "mode": "control" if args.control else "assert",
+            "ok": False,
+            "read_errors": read_errors,
+            "checks": results,
+        }
+    elif args.control:
         # In --control mode, every assertion MUST fail to prove the check detects absence before action.
         unexpected_passes = [r["check"] for r in results if r["passed"]]
         ok = len(unexpected_passes) == 0
@@ -716,14 +844,24 @@ def cmd_cli(args: argparse.Namespace) -> int:
     ctrl_url = f"http://127.0.0.1:{meta['ports']['control']}"
     pins_port = meta["ports"]["pins"]
 
+    step_label = args.step
+    extra = list(args.extra or [])
+    remaining_extra: list[str] = []
+    idx = 0
+    while idx < len(extra):
+        if extra[idx] == "--step" and idx + 1 < len(extra):
+            step_label = extra[idx + 1]
+            idx += 2
+        else:
+            remaining_extra.append(extra[idx])
+            idx += 1
+
     if args.cli_tool == "check-pins":
-        extra = list(args.extra or [])
-        corrupt_sha = bool(args.corrupt_sha or ("--corrupt-sha" in extra))
-        step_label = args.step
-        if "--step" in extra:
-            idx = extra.index("--step")
-            if idx + 1 < len(extra):
-                step_label = extra[idx + 1]
+        corrupt_sha = bool(args.corrupt_sha or ("--corrupt-sha" in remaining_extra))
+        unexpected = [tok for tok in remaining_extra if tok != "--corrupt-sha"]
+        if unexpected:
+            print(json.dumps({"error": f"unrecognized extra arguments for check-pins: {unexpected}"}), file=sys.stderr)
+            return 1
         fixture_dir = Path(meta["scratch_dir"]) / "pins-fixture"
         fixture_dir.mkdir(parents=True, exist_ok=True)
         payload = b"verify-minecraft-synthetic-jar-bytes"
@@ -754,7 +892,7 @@ def cmd_cli(args: argparse.Namespace) -> int:
         mpath.write_text(json.dumps(base_manifest, indent=2), encoding="utf-8")
         env = os.environ.copy()
         env["SSL_CERT_FILE"] = meta["ca_crt"]
-        env["NO_PROXY"] = "127.0.0.1,localhost"
+        env["NO_PROXY"] = "127.0.0.1,127.0.0.2,127.0.0.3,localhost"
         res = subprocess.run(
             [sys.executable, str(repo / "scripts" / "check_pins.py"), "--manifest", str(mpath)],
             cwd=str(repo),
@@ -772,32 +910,149 @@ def cmd_cli(args: argparse.Namespace) -> int:
         print(json.dumps({"rc": res.returncode, "ok": ok, "corrupt_sha": corrupt_sha, "stdout": res.stdout.strip(), "stderr": res.stderr.strip()}, indent=2))
         return 0 if ok else 1
 
-    if args.cli_tool == "content":
-        res = subprocess.run(
-            [sys.executable, str(repo / "scripts" / "minecraft_content.py"), *args.extra],
-            cwd=str(repo),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        append_jsonl(rdir / "steps.jsonl", {"ts": time.time(), "step": args.step or "cli content", "rc": res.returncode})
-        print(res.stdout, end="")
-        if res.stderr:
-            print(res.stderr, end="", file=sys.stderr)
-        return res.returncode
+    if remaining_extra:
+        print(json.dumps({"error": f"unrecognized extra arguments for cli {args.cli_tool}: {remaining_extra}"}), file=sys.stderr)
+        return 1
 
-    res = subprocess.run(
-        [sys.executable, str(repo / "scripts" / "minecraft_access.py"), *args.extra],
-        cwd=str(repo),
-        capture_output=True,
-        text=True,
-        check=False,
+    scripts_dir = str(repo / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+
+    checks: list[dict] = []
+
+    def record_check(name: str, passed: bool, detail: object = None) -> None:
+        checks.append({"check": name, "passed": bool(passed), "detail": detail})
+
+    if args.cli_tool == "content":
+        import minecraft_content  # type: ignore[import-not-found]
+
+        g11 = minecraft_content._approved_geyser(11, dual_transport=False)
+        record_check("geyser-v11-raknet", g11.get("bedrock", {}).get("transport") == "raknet" and "motd" not in g11, g11)
+
+        v12_rejected = False
+        try:
+            minecraft_content._approved_geyser(12, dual_transport=False)
+        except ValueError:
+            v12_rejected = True
+        record_check("geyser-v12-rejects-raknet-alone", v12_rejected)
+
+        g12 = minecraft_content._approved_geyser(12, dual_transport=True, webrtc_port=19133)
+        record_check(
+            "geyser-v12-dual-transport-and-motd",
+            g12.get("bedrock", {}).get("transport") == "both"
+            and g12.get("bedrock", {}).get("webrtc-port") == 19133
+            and g12.get("motd") == minecraft_content.FAMILY_MOTD,
+            g12,
+        )
+
+        props_bytes = minecraft_content._managed_file_bytes({"format": "properties-v1", "content": {"pvp": False, "motd": "Family Minecraft"}})
+        record_check("properties-v1-canonical-bytes", props_bytes == b"motd=Family Minecraft\npvp=false\n", props_bytes.decode("utf-8"))
+
+        bad_prop_rejected = False
+        try:
+            minecraft_content._managed_file_bytes({"format": "properties-v1", "content": {"bad_key": "ok"}})
+        except ValueError:
+            bad_prop_rejected = True
+        record_check("properties-v1-rejects-invalid-key", bad_prop_rejected)
+
+        json_bytes = minecraft_content._managed_file_bytes({"format": "canonical-json-v1", "content": {"b": 1, "a": True}})
+        record_check("canonical-json-v1-bytes", json_bytes == b'{"a":true,"b":1}\n', json_bytes.decode("utf-8"))
+
+        ok = all(c["passed"] for c in checks)
+        append_jsonl(rdir / "steps.jsonl", {"ts": time.time(), "step": step_label or "cli content", "ok": ok, "checks": checks})
+        print(json.dumps({"tool": "minecraft_content", "ok": ok, "checks": checks}, indent=2))
+        return 0 if ok else 1
+
+    import minecraft_access  # type: ignore[import-not-found]
+
+    class _StandinMachine:
+        def __init__(self) -> None:
+            self.allowlist: dict[str, list[dict]] = {"survival": []}
+            self.operators: dict[str, list[dict]] = {"survival": []}
+            self.commands: list[tuple[str, str]] = []
+            self._now = 0.0
+
+        def read_allowlist(self, instance: str) -> list[dict]:
+            return [dict(e) for e in self.allowlist[instance]]
+
+        def read_operators(self, instance: str) -> list[dict]:
+            return [dict(e) for e in self.operators[instance]]
+
+        def monotonic(self) -> float:
+            return self._now
+
+        def sleep(self, secs: float) -> None:
+            self._now += secs
+
+        def rcon(self, instance: str, command: str) -> None:
+            self.commands.append((instance, command))
+            if command.startswith("whitelist add "):
+                name = command[len("whitelist add "):]
+                self.allowlist[instance].append({"uuid": "11111111-1111-4111-8111-111111111111", "name": name})
+            elif command.startswith("whitelist remove "):
+                name = command[len("whitelist remove "):]
+                self.allowlist[instance] = [e for e in self.allowlist[instance] if e["name"] != name]
+            elif command.startswith("fwhitelist add "):
+                name = command[len("fwhitelist add "):].strip('"')
+                self.allowlist[instance].append({"uuid": "22222222-2222-4222-8222-222222222222", "name": name})
+            elif command.startswith("fwhitelist remove "):
+                name = command[len("fwhitelist remove "):].strip('"')
+                self.allowlist[instance] = [e for e in self.allowlist[instance] if e["name"] != name]
+            elif command.startswith("op "):
+                target = command[len("op "):]
+                uid = "22222222-2222-4222-8222-222222222222" if target.startswith(".") else "11111111-1111-4111-8111-111111111111"
+                self.operators[instance].append({"uuid": uid, "name": target})
+            elif command.startswith("deop "):
+                target = command[len("deop "):]
+                self.operators[instance] = [e for e in self.operators[instance] if e["name"] != target]
+
+    machine = _StandinMachine()
+    java_player = {"uuid": "11111111-1111-4111-8111-111111111111", "name": "AlexTest"}
+    bedrock_player = {"uuid": "22222222-2222-4222-8222-222222222222", "name": "Bedrock Two"}
+
+    res_add = minecraft_access.change_allowlist(machine, "survival", "add", "java", java_player)
+    res_dup = minecraft_access.change_allowlist(machine, "survival", "add", "java", java_player)
+    res_rem = minecraft_access.change_allowlist(machine, "survival", "remove", "java", java_player)
+    record_check(
+        "java-allowlist-add-idempotent-remove",
+        res_add.get("allowlist") == "updated"
+        and res_dup.get("allowlist") == "unchanged"
+        and res_rem.get("allowlist") == "updated"
+        and machine.commands[:2] == [("survival", "whitelist add AlexTest"), ("survival", "whitelist remove AlexTest")]
+        and machine.allowlist["survival"] == [],
+        {"add": res_add, "dup": res_dup, "rem": res_rem},
     )
-    append_jsonl(rdir / "steps.jsonl", {"ts": time.time(), "step": args.step or "cli access", "rc": res.returncode})
-    print(res.stdout, end="")
-    if res.stderr:
-        print(res.stderr, end="", file=sys.stderr)
-    return res.returncode
+
+    res_bed = minecraft_access.change_allowlist(machine, "survival", "add", "bedrock", bedrock_player)
+    record_check(
+        "bedrock-allowlist-quotes-spaces",
+        res_bed.get("allowlist") == "updated" and ('survival', 'fwhitelist add "Bedrock Two"') in machine.commands,
+        machine.commands[-1:],
+    )
+
+    op_java_add = minecraft_access.change_operators(machine, "survival", "add", "java", java_player)
+    op_java_rem = minecraft_access.change_operators(machine, "survival", "remove", "java", java_player)
+    op_bed_add = minecraft_access.change_operators(machine, "survival", "add", "bedrock", bedrock_player)
+    record_check(
+        "operators-java-and-floodgate-bedrock",
+        op_java_add.get("operators") == "updated"
+        and op_java_rem.get("operators") == "updated"
+        and op_bed_add.get("operators") == "updated"
+        and ("survival", "op .Bedrock_Two") in machine.commands,
+        machine.commands[-3:],
+    )
+
+    invalid_uuid_rejected = False
+    try:
+        minecraft_access.change_allowlist(machine, "survival", "add", "java", {"uuid": "not-a-uuid", "name": "AlexTest"})
+    except minecraft_access.AccessError as err:
+        invalid_uuid_rejected = "AlexTest" not in str(err)
+    record_check("invalid-uuid-rejected-without-player-leak", invalid_uuid_rejected)
+
+    ok = all(c["passed"] for c in checks)
+    append_jsonl(rdir / "steps.jsonl", {"ts": time.time(), "step": step_label or "cli access", "ok": ok, "checks": checks})
+    print(json.dumps({"tool": "minecraft_access", "ok": ok, "checks": checks}, indent=2))
+    return 0 if ok else 1
 
 
 def collect_logs(meta: dict, rdir: Path) -> dict[str, int]:
@@ -992,6 +1247,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ps_ping = ps_sub.add_parser("ping")
     ps_ping.add_argument("mode", choices=["up", "down", "hang", "bad-json"])
+    ps_ping.add_argument("--world", choices=["survival", "creative", "adventure"])
     ps_ping.add_argument("--players", type=int)
     ps_ping.add_argument("--locked", dest="locked", action="store_true", default=None)
     ps_ping.add_argument("--unlocked", dest="locked", action="store_false")

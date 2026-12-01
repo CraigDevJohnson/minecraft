@@ -138,8 +138,10 @@ before launching a new one.
   `--ec2`, `--dns`, `--mod`, `--allowlist`, `--operator`, `--ping-mode`,
   `--restored`, `--request-seen`).
 - `control-minecraft cli <check-pins|access|content> [...]` — Run repository
-  Python CLI helpers in the isolated stand-in environment (`check-pins` uses
-  the local HTTPS `PinsServer` over TLS verified by the run CA).
+  offline helper checks (`check-pins` drives `scripts/check_pins.py` over TLS
+  verified by the run CA against the local `PinsServer`; `content` and `access`
+  exercise `scripts/minecraft_content.py` and `scripts/minecraft_access.py`
+  with stand-in inputs and assertions).
 - `control-minecraft evidence` — Capture logs, requests JSONL, state snapshot,
   and `summary.md` under `.verify/<run id>/`.
 - `control-minecraft runs` / `cleanup` — List recorded runs or safely tear down

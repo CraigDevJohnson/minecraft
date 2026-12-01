@@ -42,6 +42,10 @@ $C expect --step idlestop-parked --ec2 survival=stopped --dns survival=192.0.2.1
 # 5. Offline check_pins.py positive and corrupted-hash negative tests over run CA TLS
 $C cli check-pins --step pins-valid
 $C cli check-pins --corrupt-sha --step pins-corrupt-rejected
+
+# 6. Exercise offline content and access helper functions with stand-in inputs
+$C cli content --step content-helpers
+$C cli access --step access-helpers
 ```
 
 ## Gotchas
