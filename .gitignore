@@ -30,9 +30,10 @@ override.tf.json
 *_override.tf
 *_override.tf.json
 
-# Project-local tools, build outputs and linked worktrees
+# Project-local tools, build outputs, verification evidence and linked worktrees
 .tools/
 .build/
+.verify/
 /lambda/idlestop/idlestop
 /lambda/launcher/launcher
 .worktrees/

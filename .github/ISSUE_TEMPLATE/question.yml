@@ -1,0 +1,21 @@
+name: Question
+description: Ask about the family Minecraft worlds, the Launcher, or how this repository is run.
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This repository is public. Leave out player names, gamertags, email addresses, credentials and private deployment values.
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: Which world, workflow, or document you already read or checked.
+    validations:
+      required: false

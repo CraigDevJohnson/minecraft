@@ -29,7 +29,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      id-token: write
+      id-token: write # assume the read-only health role through GitHub OIDC
     steps:
       - name: Check out approved main revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
