@@ -1,0 +1,1363 @@
+#!/usr/bin/env python3
+"""Operator and test harness CLI for verify-minecraft."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+MINECRAFT_PORT = 25565
+VALID_WORLD_STATES = ("stopped", "starting", "ready", "stopping", "maintenance", "failed", "unknown")
+SETTLED_WORLD_STATES = ("stopped", "ready", "maintenance", "failed")
+
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parents[4]
+
+
+def verify_root(repo: Path) -> Path:
+    return repo / ".verify"
+
+
+def no_proxy_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def http_json(
+    method: str,
+    url: str,
+    body: object | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 15.0,
+) -> tuple[int, dict[str, str], object]:
+    data = None
+    req_headers = {"Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    if body is not None:
+        if isinstance(body, (bytes, bytearray)):
+            data = bytes(body)
+        elif isinstance(body, str):
+            data = body.encode("utf-8")
+        else:
+            data = json.dumps(body).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    opener = no_proxy_opener()
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            try:
+                return resp.status, resp_headers, json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                return resp.status, resp_headers, raw
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", errors="replace")
+        resp_headers = {k.lower(): v for k, v in err.headers.items()}
+        try:
+            return err.code, resp_headers, json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            return err.code, resp_headers, raw
+
+
+def proc_start_time(pid: int) -> str:
+    try:
+        res = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        return res.stdout.strip()
+    except OSError:
+        return ""
+
+
+def pid_matches(pid: int, expected_start: str) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    if not expected_start:
+        return True
+    actual = proc_start_time(pid)
+    return actual == expected_start
+
+
+def port_25565_free() -> tuple[bool, str]:
+    try:
+        with socket.create_connection(("127.0.0.1", MINECRAFT_PORT), timeout=0.4):
+            return False, f"127.0.0.1:{MINECRAFT_PORT} accepted a TCP connection"
+    except OSError:
+        pass
+    details = lsof_25565()
+    if details:
+        return False, f"127.0.0.1:{MINECRAFT_PORT} has a listening socket"
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        # Allow TIME_WAIT from our just-stopped ping socket; active LISTEN sockets still fail bind().
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind(("127.0.0.1", MINECRAFT_PORT))
+    except OSError as exc:
+        return False, f"127.0.0.1:{MINECRAFT_PORT} cannot be bound ({exc})"
+    finally:
+        probe.close()
+    return True, "free"
+
+
+def lsof_25565() -> str:
+    if shutil.which("lsof") is None:
+        return ""
+    res = subprocess.run(
+        ["lsof", "-nP", f"-iTCP:{MINECRAFT_PORT}", "-sTCP:LISTEN"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=5,
+    )
+    return res.stdout.strip()
+
+
+def resolve_run_dir(repo: Path, run_id: str | None = None) -> Path:
+    vroot = verify_root(repo)
+    if not run_id:
+        cur = vroot / ".current"
+        if not cur.exists():
+            raise SystemExit("No active verify-minecraft run; run `control-minecraft launch` first or pass --run.")
+        run_id = cur.read_text(encoding="utf-8").strip()
+    rdir = vroot / run_id
+    if not (rdir / "run.json").exists():
+        raise SystemExit(f"Run metadata not found at {rdir / 'run.json'}")
+    return rdir
+
+
+def load_run(repo: Path, run_id: str | None = None) -> tuple[Path, dict]:
+    rdir = resolve_run_dir(repo, run_id)
+    return rdir, json.loads((rdir / "run.json").read_text(encoding="utf-8"))
+
+
+def append_jsonl(path: Path, record: dict) -> None:
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, sort_keys=True) + "\n")
+
+
+def extract_dot_path(obj: object, path: str) -> object:
+    cur = obj
+    for part in path.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
+            cur = cur[int(part)]
+        else:
+            raise KeyError(path)
+    return cur
+
+
+def cmd_launch(args: argparse.Namespace) -> int:
+    repo = repo_root()
+    vroot = verify_root(repo)
+    vroot.mkdir(parents=True, exist_ok=True)
+
+    cur_file = vroot / ".current"
+    if cur_file.exists():
+        existing_id = cur_file.read_text(encoding="utf-8").strip()
+        existing_meta = vroot / existing_id / "run.json"
+        if existing_meta.exists():
+            meta = json.loads(existing_meta.read_text(encoding="utf-8"))
+            if pid_matches(int(meta.get("standin_pid", 0)), meta.get("standin_start_time", "")):
+                print(
+                    f"ERROR: run {existing_id} is still running (PID {meta['standin_pid']}). Run cleanup first.",
+                    file=sys.stderr,
+                )
+                return 1
+
+    free, reason = port_25565_free()
+    if not free:
+        details = lsof_25565()
+        print(f"ERROR: TCP 127.0.0.1:{MINECRAFT_PORT} is occupied ({reason}). Refusing to launch or kill.", file=sys.stderr)
+        if details:
+            print(details, file=sys.stderr)
+        return 1
+
+    run_id = args.run or (dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2))
+    rdir = vroot / run_id
+    rdir.mkdir(parents=True, exist_ok=True)
+    scratch = Path(tempfile.mkdtemp(prefix=f"verify-minecraft-{run_id}-"))
+    bin_dir = scratch / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+
+    launcher_bin = bin_dir / "launcher"
+    idlestop_bin = bin_dir / "idlestop"
+    print(f"Building launcher and idlestop into {bin_dir} ...")
+    subprocess.run(
+        ["go", "build", "-tags", "lambda.norpc", "-trimpath", "-buildvcs=false", "-o", str(launcher_bin), "."],
+        cwd=str(repo / "lambda" / "launcher"),
+        check=True,
+    )
+    subprocess.run(
+        ["go", "build", "-tags", "lambda.norpc", "-trimpath", "-buildvcs=false", "-o", str(idlestop_bin), "."],
+        cwd=str(repo / "lambda" / "idlestop"),
+        check=True,
+    )
+
+    standin_py = Path(__file__).resolve().with_name("standin.py")
+    standin_log = open(rdir / "standin.log", "ab")
+    popen = subprocess.Popen(
+        [
+            sys.executable,
+            str(standin_py),
+            "--repo",
+            str(repo),
+            "--state-dir",
+            str(scratch),
+            "--launcher-bin",
+            str(launcher_bin),
+            "--idlestop-bin",
+            str(idlestop_bin),
+            "--ttl",
+            str(args.ttl),
+        ],
+        cwd=str(repo),
+        stdin=subprocess.DEVNULL,
+        stdout=standin_log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    standin_log.close()
+
+    standin_meta_file = scratch / "standin.json"
+    deadline = time.monotonic() + 15.0
+    standin_meta = None
+    while time.monotonic() < deadline:
+        if popen.poll() is not None:
+            print(f"ERROR: standin exited early ({popen.returncode}). Inspect {rdir / 'standin.log'}", file=sys.stderr)
+            shutil.rmtree(scratch, ignore_errors=True)
+            return 1
+        if standin_meta_file.exists():
+            try:
+                standin_meta = json.loads(standin_meta_file.read_text(encoding="utf-8"))
+                ctrl_port = standin_meta["ports"]["control"]
+                st, _, hbody = http_json("GET", f"http://127.0.0.1:{ctrl_port}/__control/health", timeout=2.0)
+                if st == 200 and isinstance(hbody, dict) and hbody.get("ok"):
+                    break
+            except Exception:
+                pass
+        time.sleep(0.1)
+    else:
+        print(f"ERROR: timed out waiting for standin.py startup. Inspect {rdir / 'standin.log'}", file=sys.stderr)
+        try:
+            popen.terminate()
+        except Exception:
+            pass
+        shutil.rmtree(scratch, ignore_errors=True)
+        return 1
+
+    assert standin_meta is not None
+    run_meta = {
+        "run_id": run_id,
+        "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "repo": str(repo),
+        "evidence_dir": str(rdir),
+        "scratch_dir": str(scratch),
+        "standin_pid": standin_meta["pid"],
+        "standin_start_time": standin_meta["start_time"],
+        "ca_crt": standin_meta["ca_crt"],
+        "ping_isolation": standin_meta.get("ping_isolation"),
+        "ports": standin_meta["ports"],
+        "children": standin_meta["children"],
+        "status": "running",
+    }
+    (rdir / "run.json").write_text(json.dumps(run_meta, indent=2) + "\n", encoding="utf-8")
+    cur_file.write_text(run_id + "\n", encoding="utf-8")
+    append_jsonl(rdir / "steps.jsonl", {"ts": time.time(), "step": "launch", "ok": True, "ports": standin_meta["ports"]})
+    print(json.dumps({"run_id": run_id, "evidence_dir": str(rdir), "ports": standin_meta["ports"]}, indent=2))
+    return 0
+
+
+def world_entry(payload: object, world_id: str) -> dict:
+    if isinstance(payload, dict):
+        worlds = payload.get("worlds")
+        if isinstance(worlds, list):
+            for item in worlds:
+                if isinstance(item, dict) and item.get("id") == world_id:
+                    return item
+        elif isinstance(worlds, dict) and isinstance(worlds.get(world_id), dict):
+            return worlds[world_id]
+    return {}
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    repo = repo_root()
+    rdir, meta = load_run(repo, args.run)
+    ctrl_url = f"http://127.0.0.1:{meta['ports']['control']}"
+    local_url = f"http://127.0.0.1:{meta['ports']['local']}"
+    aws_port = meta["ports"]["aws"]
+
+    checks: list[dict] = []
+
+    st, _, health = http_json("GET", f"{ctrl_url}/__control/health")
+    procs_ok = st == 200 and isinstance(health, dict) and bool(health.get("ok"))
+    checks.append({"name": "processes_alive", "ok": procs_ok, "detail": health})
+
+    st_req, _, before_reqs = http_json("GET", f"{ctrl_url}/__control/requests")
+    before_total = before_reqs.get("total", 0) if isinstance(before_reqs, dict) else 0
+
+    st_loc, _, loc_body = http_json("GET", f"{local_url}/server")
+    world_ids = [w.get("id") for w in (loc_body.get("worlds", []) if isinstance(loc_body, dict) and isinstance(loc_body.get("worlds"), list) else [])]
+    loc_ok = st_loc == 200 and all(wid in world_ids for wid in ("survival", "creative", "adventure"))
+    checks.append({"name": "local_get_server", "ok": loc_ok, "status": st_loc, "worlds": world_ids})
+
+    ev = function_url_event("GET", "/server", caller="site")
+    st_lam, _, lam_wrap = http_json("POST", f"{ctrl_url}/__control/invoke", {"target": "launcher", "event": ev})
+    lam_ok = False
+    if st_lam == 200 and isinstance(lam_wrap, dict) and isinstance(lam_wrap.get("body"), dict):
+        fresp = lam_wrap["body"]
+        lam_ok = fresp.get("statusCode") == 200 and "survival" in str(fresp.get("body", ""))
+    checks.append({"name": "lambda_get_server", "ok": lam_ok, "detail": lam_wrap})
+
+    # Verify outbound CONNECT to non-standin host is blocked by proxy.
+    blocked_ok = False
+    try:
+        with socket.create_connection(("127.0.0.1", aws_port), timeout=2.0) as s:
+            s.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            first_line = s.recv(256).decode("latin-1", errors="replace").splitlines()[0]
+            blocked_ok = " 403 " in first_line
+    except Exception as exc:
+        first_line = str(exc)
+    checks.append({"name": "outbound_proxy_blocks_unknown", "ok": blocked_ok, "reply": first_line})
+
+    # Verify 127.0.0.1:25565 is held by our ping stand-in.
+    ping_ok = False
+    try:
+        with socket.create_connection(("127.0.0.1", MINECRAFT_PORT), timeout=1.0):
+            ping_ok = True
+    except OSError:
+        pass
+    checks.append({"name": "minecraft_port_bound", "ok": ping_ok, "port": MINECRAFT_PORT})
+
+    _, _, after_reqs = http_json("GET", f"{ctrl_url}/__control/requests?since={before_total}")
+    new_reqs = after_reqs.get("requests", []) if isinstance(after_reqs, dict) else []
+    bad_ops = [r for r in new_reqs if r.get("service") == "proxy" and r.get("op") == "BLOCKED" and r.get("target") != "example.com:443"]
+    checks.append({"name": "own_reads_only_expected_traffic", "ok": not bad_ops, "observed_count": len(new_reqs)})
+
+    all_ok = all(c["ok"] for c in checks)
+    report = {"ok": all_ok, "checks": checks}
+    (rdir / "doctor.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    append_jsonl(rdir / "steps.jsonl", {"ts": time.time(), "step": "doctor", "ok": all_ok})
+    print(json.dumps(report, indent=2))
+    return 0 if all_ok else 1
+
+
+def function_url_event(method: str, raw_path_with_query: str, *, caller: str = "site", body: str | None = None, headers: dict[str, str] | None = None) -> dict:
+    parsed = urllib.parse.urlparse(raw_path_with_query)
+    hdrs = {"content-type": "application/json"}
+    if headers:
+        for k, v in headers.items():
+            hdrs[k.lower()] = v
+    user_arn = (
+        "arn:aws:sts::123456789012:assumed-role/site-dev-server/verify-site"
+        if caller == "site"
+        else "arn:aws:sts::123456789012:assumed-role/operator-dev/verify-op"
+    )
+    ev: dict = {
+        "version": "2.0",
+        "routeKey": "$default",
+        "rawPath": parsed.path,
+        "rawQueryString": parsed.query,
+        "headers": hdrs,
+        "requestContext": {
+            "accountId": "123456789012",
+            "authorizer": {"iam": {"userArn": user_arn}},
+            "http": {
+                "method": method.upper(),
+                "path": parsed.path,
+                "protocol": "HTTP/1.1",
+                "sourceIp": "127.0.0.1",
+                "userAgent": "verify-minecraft",
+            },
+            "requestId": secrets.token_hex(6),
+        },
+        "isBase64Encoded": False,
+    }
+    if body is not None:
+        ev["body"] = body
+    return ev
+
+
+def check_expectations(status: int, body: object, args: argparse.Namespace) -> list[str]:
+    failures: list[str] = []
+    if args.expect_status is not None and status != args.expect_status:
+        failures.append(f"expected status {args.expect_status}, got {status}")
+    raw_text = body if isinstance(body, str) else json.dumps(body)
+    for substr in args.expect_contains or []:
+        if substr not in raw_text:
+            failures.append(f"response missing substring {substr!r}")
+    for kv in args.expect_json or []:
+        path, _, expected = kv.partition("=")
+        try:
+            actual = extract_dot_path(body, path)
+            if isinstance(actual, bool):
+                exp_val: object = expected.lower() == "true"
+            elif isinstance(actual, int):
+                exp_val = int(expected)
+            else:
+                exp_val = expected
+            if actual != exp_val:
+                failures.append(f"json {path}: expected {exp_val!r}, got {actual!r}")
+        except KeyError:
+            failures.append(f"json {path}: key missing")
+    return failures
+
+
+def cmd_request(args: argparse.Namespace) -> int:
+    repo = repo_root()
+    rdir, meta = load_run(repo, args.run)
+    url = f"http://127.0.0.1:{meta['ports']['local']}{args.path}"
+    hdrs = {}
+    for h in args.header or []:
+        k, _, v = h.partition(":")
+        hdrs[k.strip()] = v.strip()
+    status, _, body = http_json(args.method.upper(), url, body=args.body, headers=hdrs)
+    failures = check_expectations(status, body, args)
+    rec = {"ts": time.time(), "step": args.step or f"request {args.method} {args.path}", "status": status, "failures": failures}
+    append_jsonl(rdir / "steps.jsonl", rec)
+    print(json.dumps({"status": status, "body": body, "failures": failures}, indent=2))
+    return 1 if failures else 0
+
+
+def cmd_invoke(args: argparse.Namespace) -> int:
+    repo = repo_root()
+    rdir, meta = load_run(repo, args.run)
+    ctrl_url = f"http://127.0.0.1:{meta['ports']['control']}"
+    hdrs = {}
+    for h in args.header or []:
+        k, _, v = h.partition(":")
+        hdrs[k.strip()] = v.strip()
+    ev = function_url_event(args.method, args.path, caller=args.caller, body=args.body, headers=hdrs)
+    st, _, wrap = http_json("POST", f"{ctrl_url}/__control/invoke", {"target": "launcher", "event": ev}, timeout=35.0)
+    if st != 200 or not isinstance(wrap, dict) or wrap.get("status") != "response":
+        print(json.dumps({"invoke_error": wrap}, indent=2), file=sys.stderr)
+        return 1
+    fresp = wrap["body"]
+    fn_status = int(fresp.get("statusCode", 0))
+    raw_body = fresp.get("body", "")
+    if fresp.get("isBase64Encoded") and isinstance(raw_body, str):
+        raw_body = base64.b64decode(raw_body).decode("utf-8", errors="replace")
+    try:
+        parsed_body: object = json.loads(raw_body) if raw_body else {}
+    except json.JSONDecodeError:
+        parsed_body = raw_body
+    failures = check_expectations(fn_status, parsed_body, args)
+    rec = {"ts": time.time(), "step": args.step or f"invoke {args.caller} {args.method} {args.path}", "status": fn_status, "failures": failures}
+    append_jsonl(rdir / "steps.jsonl", rec)
+    print(json.dumps({"caller": args.caller, "status": fn_status, "body": parsed_body, "failures": failures}, indent=2))
+    return 1 if failures else 0
+
+
+def cmd_invoke_idlestop(args: argparse.Namespace) -> int:
+    repo = repo_root()
+    rdir, meta = load_run(repo, args.run)
+    ctrl_url = f"http://127.0.0.1:{meta['ports']['control']}"
+    st, _, wrap = http_json("POST", f"{ctrl_url}/__control/invoke", {"target": "idlestop", "event": {"world": args.world}}, timeout=35.0)
+    if st != 200 or not isinstance(wrap, dict):
+        print(json.dumps({"invoke_error": wrap}, indent=2), file=sys.stderr)
+        return 1
+    failures: list[str] = []
+    if args.expect_error:
+        err_text = str(wrap.get("error") or wrap.get("body") or "")
+        if wrap.get("status") != "error" or args.expect_error not in err_text:
+            failures.append(f"expected error containing {args.expect_error!r}, got {wrap}")
+    else:
+        if wrap.get("status") != "response":
+            failures.append(f"unexpected error: {wrap}")
+        body = wrap.get("body") if isinstance(wrap.get("body"), dict) else {}
+        if args.expect_action and body.get("action") != args.expect_action:
+            failures.append(f"expected action {args.expect_action!r}, got {body.get('action')!r}")
+        if args.expect_players is not None and body.get("players") != args.expect_players:
+            failures.append(f"expected players {args.expect_players}, got {body.get('players')!r}")
+    append_jsonl(rdir / "steps.jsonl", {"ts": time.time(), "step": args.step or f"idlestop {args.world}", "result": wrap, "failures": failures})
+    print(json.dumps({"result": wrap, "failures": failures}, indent=2))
+    return 1 if failures else 0
+
+
+def cmd_state(args: argparse.Namespace) -> int:
+    repo = repo_root()
+    rdir, meta = load_run(repo, args.run)
+    ctrl_url = f"http://127.0.0.1:{meta['ports']['control']}"
+    sub = args.state_cmd
+    if sub == "show":
+        _, _, st_obj = http_json("GET", f"{ctrl_url}/__control/state")
+        print(json.dumps(st_obj["worlds"][args.world] if args.world else st_obj, indent=2))
+        return 0
+    payload: dict = {}
+    if sub == "reset":
+        payload = {"reset": True}
+    elif sub == "ec2":
+        updates: dict = {"ec2": args.ec2_state}
+        if args.hold is not None:
+            updates["hold_ec2"] = args.hold
+        if args.has_ip is not None:
+            updates["has_public_ip"] = args.has_ip
+        if args.fault is not None:
+            updates["ec2_fault"] = None if args.fault == "none" else args.fault
+        payload = {"world": args.world, "updates": updates}
+    elif sub == "ssm":
+        updates = {"ping_status": args.ping_status}
+        if args.fault is not None:
+            updates["ssm_fault"] = None if args.fault == "none" else args.fault
+        payload = {"world": args.world, "updates": updates}
+    elif sub == "game":
+        updates = {}
+        for k in ("application", "backup"):
+            val = getattr(args, k)
+            if val is not None:
+                updates[k] = val
+        for k in ("ready", "draining", "provisioned"):
+            val = getattr(args, k)
+            if val is not None:
+                updates[k] = val.lower() == "true"
+        payload = {"world": args.world, "updates": updates}
+    elif sub == "command":
+        payload = {"world": args.world, "updates": {"command_mode": args.mode}}
+    elif sub == "dns":
+        payload = {"world": args.world, "updates": {"dns_ip": args.ip}}
+    elif sub == "ping":
+        ping_upd: dict = {"mode": args.mode}
+        if args.world is not None:
+            ping_upd["world"] = args.world
+        if args.players is not None:
+            ping_upd["players"] = args.players
+        if args.locked is not None:
+            ping_upd["locked"] = args.locked
+        payload = {"ping": ping_upd}
+    elif sub == "archive":
+        if args.archive_op == "clear":
+            payload = {"archive": {"world": args.world, "clear": True}}
+        else:
+            key = args.key if args.key.startswith("instances/") else f"instances/{args.world}/crafty/{args.key}.tar.gz"
+            payload = {"archive": {"world": args.world, "key": key, "size": args.size}}
+    elif sub == "idle":
+        payload = {"idle": {"world": args.world, "empty_minutes": args.empty_minutes, "blocked": args.blocked or "", "clear": args.clear}}
+    elif sub in ("mojang", "geyser", "cloudflare", "s3"):
+        if sub == "mojang" and getattr(args, "add", None):
+            name, uuid = args.add
+            payload = {"mojang_add": {"name": name, "id": uuid}}
+        else:
+            payload = {"faults": {sub: None if args.fault == "none" else args.fault}}
+    st, _, resp = http_json("POST", f"{ctrl_url}/__control/state", payload)
+    append_jsonl(rdir / "steps.jsonl", {"ts": time.time(), "step": f"state {sub}", "payload": payload, "status": st})
+    print(json.dumps(resp, indent=2))
+    return 0 if st == 200 else 1
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    repo = repo_root()
+    _, meta = load_run(repo, args.run)
+    local_url = f"http://127.0.0.1:{meta['ports']['local']}"
+    ctrl_url = f"http://127.0.0.1:{meta['ports']['control']}"
+    deadline = time.monotonic() + args.timeout
+    st_srv, st_ctrl = 0, 0
+    w_srv: dict = {}
+    w_ctrl: dict = {}
+    while time.monotonic() < deadline:
+        st_srv, _, srv = http_json("GET", f"{local_url}/server")
+        st_ctrl, _, ctrl = http_json("GET", f"{ctrl_url}/__control/state")
+        w_srv = world_entry(srv, args.world) if st_srv == 200 else {}
+        w_ctrl = (
+            ctrl.get("worlds", {}).get(args.world, {})
+            if st_ctrl == 200 and isinstance(ctrl, dict) and isinstance(ctrl.get("worlds"), dict)
+            else {}
+        )
+        state_val = w_srv.get("state")
+        ok = st_srv == 200 and st_ctrl == 200 and bool(w_srv) and bool(w_ctrl) and state_val in VALID_WORLD_STATES
+        if ok and args.status and state_val != args.status:
+            ok = False
+        if ok and args.ec2 and w_ctrl.get("ec2") != args.ec2:
+            ok = False
+        if ok and args.dns and w_ctrl.get("dns_ip") != args.dns:
+            ok = False
+        if ok and args.application and w_ctrl.get("application") != args.application:
+            ok = False
+        if ok and args.settled and state_val not in SETTLED_WORLD_STATES:
+            ok = False
+        if ok:
+            print(json.dumps({"world": args.world, "server": w_srv, "standin": w_ctrl}, indent=2))
+            return 0
+        time.sleep(0.1)
+    print(
+        json.dumps(
+            {
+                "timeout": True,
+                "world": args.world,
+                "server_status": st_srv,
+                "control_status": st_ctrl,
+                "last_server": w_srv,
+                "last_standin": w_ctrl,
+            },
+            indent=2,
+        ),
+        file=sys.stderr,
+    )
+    return 1
+
+
+def cmd_expect(args: argparse.Namespace) -> int:
+    repo = repo_root()
+    rdir, meta = load_run(repo, args.run)
+    local_url = f"http://127.0.0.1:{meta['ports']['local']}"
+    ctrl_url = f"http://127.0.0.1:{meta['ports']['control']}"
+
+    st_srv, _, srv = http_json("GET", f"{local_url}/server")
+    st_mods, _, mods_resp = http_json("GET", f"{local_url}/mods")
+    st_allow, _, allow_resp = http_json("GET", f"{local_url}/server/allowlist")
+    st_ops, _, ops_resp = http_json("GET", f"{local_url}/server/operators")
+    st_ctrl, _, ctrl = http_json("GET", f"{ctrl_url}/__control/state")
+    st_reqs, _, reqs = http_json("GET", f"{ctrl_url}/__control/requests")
+
+    results: list[dict] = []
+    read_errors: list[dict] = []
+    ctrl_worlds = ctrl.get("worlds") if st_ctrl == 200 and isinstance(ctrl, dict) and isinstance(ctrl.get("worlds"), dict) else None
+
+    def check(name: str, passed: bool, detail: object) -> None:
+        results.append({"check": name, "passed": bool(passed), "detail": detail})
+
+    def require_ctrl_world(world_id: str, cname: str) -> dict | None:
+        if ctrl_worlds is None or not isinstance(ctrl_worlds.get(world_id), dict):
+            read_errors.append({"check": cname, "endpoint": "/__control/state", "status": st_ctrl, "world": world_id})
+            return None
+        return ctrl_worlds[world_id]
+
+    for spec in args.status_world or []:
+        w, _, want = spec.partition("=")
+        cname = f"state:{w}={want}"
+        w_srv = world_entry(srv, w) if st_srv == 200 else {}
+        if st_srv != 200 or not w_srv or not isinstance(w_srv.get("state"), str):
+            read_errors.append({"check": cname, "endpoint": "/server", "status": st_srv, "world": w})
+            check(cname, False, {"error": "server read failed", "status": st_srv})
+            continue
+        got = w_srv.get("state")
+        check(cname, got == want, {"got": got})
+
+    for spec in args.ec2 or []:
+        w, _, want = spec.partition("=")
+        cname = f"ec2:{w}={want}"
+        w_ctrl = require_ctrl_world(w, cname)
+        if w_ctrl is None:
+            check(cname, False, {"error": "control state read failed", "status": st_ctrl})
+            continue
+        got = w_ctrl.get("ec2")
+        check(cname, got == want, {"got": got})
+
+    for spec in args.dns or []:
+        w, _, want = spec.partition("=")
+        cname = f"dns:{w}={want}"
+        w_ctrl = require_ctrl_world(w, cname)
+        if w_ctrl is None:
+            check(cname, False, {"error": "control state read failed", "status": st_ctrl})
+            continue
+        got = w_ctrl.get("dns_ip")
+        check(cname, got == want, {"got": got})
+
+    for spec in args.mod or []:
+        wmod, _, want_s = spec.partition("=")
+        w, _, mod = wmod.partition(":")
+        want = want_s.lower() == "true"
+        cname = f"mod:{w}:{mod}={want}"
+        w_mods = world_entry(mods_resp, w) if st_mods == 200 else {}
+        if st_mods != 200 or not w_mods or not isinstance(w_mods.get("mods"), list):
+            read_errors.append({"check": cname, "endpoint": "/mods", "status": st_mods, "world": w})
+            check(cname, False, {"error": "mods read failed", "status": st_mods})
+            continue
+        got = None
+        for item in w_mods["mods"]:
+            if isinstance(item, dict) and item.get("id") == mod:
+                got = bool(item.get("enabled"))
+        check(cname, got == want, {"got": got})
+
+    allow_valid = st_allow == 200 and isinstance(allow_resp, dict) and isinstance(allow_resp.get("players"), list)
+    allow_names = [str(e.get("name", "")) for e in (allow_resp["players"] if allow_valid else []) if isinstance(e, dict)]
+
+    for spec in args.allowlist or []:
+        if "=" in spec:
+            w, _, want_name = spec.partition("=")
+            cname = f"allowlist:{w}+={want_name}"
+            w_ctrl = require_ctrl_world(w, cname)
+            if not allow_valid or w_ctrl is None or not isinstance(w_ctrl.get("allowlist"), list):
+                if not allow_valid:
+                    read_errors.append({"check": cname, "endpoint": "/server/allowlist", "status": st_allow})
+                check(cname, False, {"error": "allowlist read failed", "status": st_allow, "control_status": st_ctrl})
+                continue
+            host_names = [str(e.get("name", "")) for e in w_ctrl["allowlist"] if isinstance(e, dict)]
+            ok = (want_name in allow_names) and (want_name in host_names)
+            check(cname, ok, {"api": allow_names, "host": host_names})
+        else:
+            cname = f"allowlist+={spec}"
+            if not allow_valid:
+                read_errors.append({"check": cname, "endpoint": "/server/allowlist", "status": st_allow})
+                check(cname, False, {"error": "allowlist read failed", "status": st_allow})
+                continue
+            check(cname, spec in allow_names, {"api": allow_names})
+
+    for spec in args.allowlist_absent or []:
+        if "=" in spec:
+            w, _, absent_name = spec.partition("=")
+            cname = f"allowlist:{w}-={absent_name}"
+            w_ctrl = require_ctrl_world(w, cname)
+            if not allow_valid or w_ctrl is None or not isinstance(w_ctrl.get("allowlist"), list):
+                if not allow_valid:
+                    read_errors.append({"check": cname, "endpoint": "/server/allowlist", "status": st_allow})
+                check(cname, False, {"error": "allowlist read failed", "status": st_allow, "control_status": st_ctrl})
+                continue
+            host_names = [str(e.get("name", "")) for e in w_ctrl["allowlist"] if isinstance(e, dict)]
+            ok = (absent_name not in allow_names) and (absent_name not in host_names)
+            check(cname, ok, {"api": allow_names, "host": host_names})
+        else:
+            cname = f"allowlist-={spec}"
+            if not allow_valid:
+                read_errors.append({"check": cname, "endpoint": "/server/allowlist", "status": st_allow})
+                check(cname, False, {"error": "allowlist read failed", "status": st_allow})
+                continue
+            check(cname, spec not in allow_names, {"api": allow_names})
+
+    def read_world_operators(w: str, cname: str) -> list[str] | None:
+        w_ops = world_entry(ops_resp, w) if st_ops == 200 else {}
+        if st_ops != 200 or not w_ops or not isinstance(w_ops.get("operators"), list):
+            read_errors.append({"check": cname, "endpoint": "/server/operators", "status": st_ops, "world": w})
+            return None
+        return [str(e.get("name", "")) for e in w_ops["operators"] if isinstance(e, dict)]
+
+    for spec in args.operator or []:
+        w, _, want_name = spec.partition("=")
+        cname = f"operator:{w}+={want_name}"
+        names = read_world_operators(w, cname)
+        if names is None:
+            check(cname, False, {"error": "operators read failed", "status": st_ops})
+            continue
+        check(cname, want_name in names, {"operators": names})
+
+    for spec in args.operator_absent or []:
+        w, _, absent_name = spec.partition("=")
+        cname = f"operator:{w}-={absent_name}"
+        names = read_world_operators(w, cname)
+        if names is None:
+            check(cname, False, {"error": "operators read failed", "status": st_ops})
+            continue
+        check(cname, absent_name not in names, {"operators": names})
+
+    if args.ping_mode:
+        if "=" in args.ping_mode:
+            w, _, want_pm = args.ping_mode.partition("=")
+            cname = f"ping_mode:{w}={want_pm}"
+            w_ctrl = require_ctrl_world(w, cname)
+            if w_ctrl is None or not isinstance(w_ctrl.get("ping"), dict):
+                check(cname, False, {"error": "control ping read failed", "status": st_ctrl})
+            else:
+                got = w_ctrl["ping"].get("mode")
+                check(cname, got == want_pm, {"got": got})
+        else:
+            cname = f"ping_mode={args.ping_mode}"
+            if st_ctrl != 200 or not isinstance(ctrl, dict) or not isinstance(ctrl.get("ping"), dict):
+                read_errors.append({"check": cname, "endpoint": "/__control/state", "status": st_ctrl})
+                check(cname, False, {"error": "control ping read failed", "status": st_ctrl})
+            else:
+                got = ctrl["ping"].get("mode")
+                check(cname, got == args.ping_mode, {"got": got})
+
+    for spec in args.restored or []:
+        w, _, substr = spec.partition("=")
+        cname = f"restored:{w}~={substr}"
+        w_ctrl = require_ctrl_world(w, cname)
+        if w_ctrl is None:
+            check(cname, False, {"error": "control state read failed", "status": st_ctrl})
+            continue
+        got = str(w_ctrl.get("restored_key") or "")
+        check(cname, substr in got, {"got": got})
+
+    for spec in args.request_seen or []:
+        parts = spec.split(":", 2)
+        svc, op = parts[0], parts[1]
+        tgt = parts[2] if len(parts) > 2 else ""
+        cname = f"request_seen:{spec}"
+        if st_reqs != 200 or not isinstance(reqs, dict) or not isinstance(reqs.get("requests"), list):
+            read_errors.append({"check": cname, "endpoint": "/__control/requests", "status": st_reqs})
+            check(cname, False, {"error": "requests read failed", "status": st_reqs})
+            continue
+        matched = [
+            r for r in reqs["requests"]
+            if r.get("service") == svc and r.get("op") == op and (not tgt or tgt in str(r.get("target", "")))
+        ]
+        check(cname, bool(matched), {"count": len(matched)})
+
+    if not results:
+        print("ERROR: no assertions passed to expect", file=sys.stderr)
+        return 1
+
+    if read_errors:
+        ok = False
+        summary = {
+            "mode": "control" if args.control else "assert",
+            "ok": False,
+            "read_errors": read_errors,
+            "checks": results,
+        }
+    elif args.control:
+        # In --control mode, every assertion MUST fail to prove the check detects absence before action.
+        unexpected_passes = [r["check"] for r in results if r["passed"]]
+        ok = len(unexpected_passes) == 0
+        summary = {"mode": "control", "ok": ok, "unexpected_passes": unexpected_passes, "checks": results}
+    else:
+        failed = [r["check"] for r in results if not r["passed"]]
+        ok = len(failed) == 0
+        summary = {"mode": "assert", "ok": ok, "failed": failed, "checks": results}
+
+    append_jsonl(rdir / "expect.jsonl", {"ts": time.time(), "step": args.step or ("control" if args.control else "expect"), **summary})
+    append_jsonl(rdir / "steps.jsonl", {"ts": time.time(), "step": f"expect:{args.step or summary['mode']}", "ok": ok})
+    print(json.dumps(summary, indent=2))
+    return 0 if ok else 1
+
+
+def cmd_cli(args: argparse.Namespace) -> int:
+    repo = repo_root()
+    rdir, meta = load_run(repo, args.run)
+    ctrl_url = f"http://127.0.0.1:{meta['ports']['control']}"
+    pins_port = meta["ports"]["pins"]
+
+    step_label = args.step
+    extra = list(args.extra or [])
+    remaining_extra: list[str] = []
+    idx = 0
+    while idx < len(extra):
+        if extra[idx] == "--step" and idx + 1 < len(extra):
+            step_label = extra[idx + 1]
+            idx += 2
+        else:
+            remaining_extra.append(extra[idx])
+            idx += 1
+
+    if args.cli_tool == "check-pins":
+        corrupt_sha = bool(args.corrupt_sha or ("--corrupt-sha" in remaining_extra))
+        unexpected = [tok for tok in remaining_extra if tok != "--corrupt-sha"]
+        if unexpected:
+            print(json.dumps({"error": f"unrecognized extra arguments for check-pins: {unexpected}"}), file=sys.stderr)
+            return 1
+        fixture_dir = Path(meta["scratch_dir"]) / "pins-fixture"
+        fixture_dir.mkdir(parents=True, exist_ok=True)
+        payload = b"verify-minecraft-synthetic-jar-bytes"
+        digest = hashlib.sha256(payload).hexdigest()
+        if corrupt_sha:
+            digest = "0" * 64
+        url_path = "/pins/verify-mod-1.0.0.jar"
+        http_json(
+            "POST",
+            f"{ctrl_url}/__control/pins",
+            {"path": url_path, "body_b64": base64.b64encode(payload).decode("ascii")},
+        )
+        base_manifest = json.loads((repo / "runtime" / "crafty" / "server.json").read_text(encoding="utf-8"))
+
+        def rewrite_pins(node: object) -> None:
+            if isinstance(node, dict):
+                if isinstance(node.get("url"), str) and isinstance(node.get("sha256"), str):
+                    node["url"] = f"https://127.0.0.1:{pins_port}{url_path}"
+                    node["sha256"] = digest
+                for child in node.values():
+                    rewrite_pins(child)
+            elif isinstance(node, list):
+                for child in node:
+                    rewrite_pins(child)
+
+        rewrite_pins(base_manifest)
+        mpath = fixture_dir / "server.json"
+        mpath.write_text(json.dumps(base_manifest, indent=2), encoding="utf-8")
+        env = os.environ.copy()
+        env["SSL_CERT_FILE"] = meta["ca_crt"]
+        env["NO_PROXY"] = "127.0.0.1,127.0.0.2,127.0.0.3,localhost"
+        res = subprocess.run(
+            [sys.executable, str(repo / "scripts" / "check_pins.py"), "--manifest", str(mpath)],
+            cwd=str(repo),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        ok = (
+            (res.returncode == 0)
+            if not corrupt_sha
+            else (res.returncode != 0 and "MISMATCH" in res.stdout and "download failed" not in res.stdout)
+        )
+        append_jsonl(rdir / "steps.jsonl", {"ts": time.time(), "step": step_label or "cli check-pins", "rc": res.returncode, "ok": ok})
+        print(json.dumps({"rc": res.returncode, "ok": ok, "corrupt_sha": corrupt_sha, "stdout": res.stdout.strip(), "stderr": res.stderr.strip()}, indent=2))
+        return 0 if ok else 1
+
+    if remaining_extra:
+        print(json.dumps({"error": f"unrecognized extra arguments for cli {args.cli_tool}: {remaining_extra}"}), file=sys.stderr)
+        return 1
+
+    scripts_dir = str(repo / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+
+    checks: list[dict] = []
+
+    def record_check(name: str, passed: bool, detail: object = None) -> None:
+        checks.append({"check": name, "passed": bool(passed), "detail": detail})
+
+    if args.cli_tool == "content":
+        import minecraft_content  # type: ignore[import-not-found]
+
+        g11 = minecraft_content._approved_geyser(11, dual_transport=False)
+        record_check("geyser-v11-raknet", g11.get("bedrock", {}).get("transport") == "raknet" and "motd" not in g11, g11)
+
+        v12_rejected = False
+        try:
+            minecraft_content._approved_geyser(12, dual_transport=False)
+        except ValueError:
+            v12_rejected = True
+        record_check("geyser-v12-rejects-raknet-alone", v12_rejected)
+
+        g12 = minecraft_content._approved_geyser(12, dual_transport=True, webrtc_port=19133)
+        record_check(
+            "geyser-v12-dual-transport-and-motd",
+            g12.get("bedrock", {}).get("transport") == "both"
+            and g12.get("bedrock", {}).get("webrtc-port") == 19133
+            and g12.get("motd") == minecraft_content.FAMILY_MOTD,
+            g12,
+        )
+
+        props_bytes = minecraft_content._managed_file_bytes({"format": "properties-v1", "content": {"pvp": False, "motd": "Family Minecraft"}})
+        record_check("properties-v1-canonical-bytes", props_bytes == b"motd=Family Minecraft\npvp=false\n", props_bytes.decode("utf-8"))
+
+        bad_prop_rejected = False
+        try:
+            minecraft_content._managed_file_bytes({"format": "properties-v1", "content": {"bad_key": "ok"}})
+        except ValueError:
+            bad_prop_rejected = True
+        record_check("properties-v1-rejects-invalid-key", bad_prop_rejected)
+
+        json_bytes = minecraft_content._managed_file_bytes({"format": "canonical-json-v1", "content": {"b": 1, "a": True}})
+        record_check("canonical-json-v1-bytes", json_bytes == b'{"a":true,"b":1}\n', json_bytes.decode("utf-8"))
+
+        ok = all(c["passed"] for c in checks)
+        append_jsonl(rdir / "steps.jsonl", {"ts": time.time(), "step": step_label or "cli content", "ok": ok, "checks": checks})
+        print(json.dumps({"tool": "minecraft_content", "ok": ok, "checks": checks}, indent=2))
+        return 0 if ok else 1
+
+    import minecraft_access  # type: ignore[import-not-found]
+
+    class _StandinMachine:
+        def __init__(self) -> None:
+            self.allowlist: dict[str, list[dict]] = {"survival": []}
+            self.operators: dict[str, list[dict]] = {"survival": []}
+            self.commands: list[tuple[str, str]] = []
+            self._now = 0.0
+
+        def read_allowlist(self, instance: str) -> list[dict]:
+            return [dict(e) for e in self.allowlist[instance]]
+
+        def read_operators(self, instance: str) -> list[dict]:
+            return [dict(e) for e in self.operators[instance]]
+
+        def monotonic(self) -> float:
+            return self._now
+
+        def sleep(self, secs: float) -> None:
+            self._now += secs
+
+        def rcon(self, instance: str, command: str) -> None:
+            self.commands.append((instance, command))
+            if command.startswith("whitelist add "):
+                name = command[len("whitelist add "):]
+                self.allowlist[instance].append({"uuid": "11111111-1111-4111-8111-111111111111", "name": name})
+            elif command.startswith("whitelist remove "):
+                name = command[len("whitelist remove "):]
+                self.allowlist[instance] = [e for e in self.allowlist[instance] if e["name"] != name]
+            elif command.startswith("fwhitelist add "):
+                name = command[len("fwhitelist add "):].strip('"')
+                self.allowlist[instance].append({"uuid": "22222222-2222-4222-8222-222222222222", "name": name})
+            elif command.startswith("fwhitelist remove "):
+                name = command[len("fwhitelist remove "):].strip('"')
+                self.allowlist[instance] = [e for e in self.allowlist[instance] if e["name"] != name]
+            elif command.startswith("op "):
+                target = command[len("op "):]
+                uid = "22222222-2222-4222-8222-222222222222" if target.startswith(".") else "11111111-1111-4111-8111-111111111111"
+                self.operators[instance].append({"uuid": uid, "name": target})
+            elif command.startswith("deop "):
+                target = command[len("deop "):]
+                self.operators[instance] = [e for e in self.operators[instance] if e["name"] != target]
+
+    machine = _StandinMachine()
+    java_player = {"uuid": "11111111-1111-4111-8111-111111111111", "name": "AlexTest"}
+    bedrock_player = {"uuid": "22222222-2222-4222-8222-222222222222", "name": "Bedrock Two"}
+
+    res_add = minecraft_access.change_allowlist(machine, "survival", "add", "java", java_player)
+    res_dup = minecraft_access.change_allowlist(machine, "survival", "add", "java", java_player)
+    res_rem = minecraft_access.change_allowlist(machine, "survival", "remove", "java", java_player)
+    record_check(
+        "java-allowlist-add-idempotent-remove",
+        res_add.get("allowlist") == "updated"
+        and res_dup.get("allowlist") == "unchanged"
+        and res_rem.get("allowlist") == "updated"
+        and machine.commands[:2] == [("survival", "whitelist add AlexTest"), ("survival", "whitelist remove AlexTest")]
+        and machine.allowlist["survival"] == [],
+        {"add": res_add, "dup": res_dup, "rem": res_rem},
+    )
+
+    res_bed = minecraft_access.change_allowlist(machine, "survival", "add", "bedrock", bedrock_player)
+    record_check(
+        "bedrock-allowlist-quotes-spaces",
+        res_bed.get("allowlist") == "updated" and ('survival', 'fwhitelist add "Bedrock Two"') in machine.commands,
+        machine.commands[-1:],
+    )
+
+    op_java_add = minecraft_access.change_operators(machine, "survival", "add", "java", java_player)
+    op_java_rem = minecraft_access.change_operators(machine, "survival", "remove", "java", java_player)
+    op_bed_add = minecraft_access.change_operators(machine, "survival", "add", "bedrock", bedrock_player)
+    record_check(
+        "operators-java-and-floodgate-bedrock",
+        op_java_add.get("operators") == "updated"
+        and op_java_rem.get("operators") == "updated"
+        and op_bed_add.get("operators") == "updated"
+        and ("survival", "op .Bedrock_Two") in machine.commands,
+        machine.commands[-3:],
+    )
+
+    invalid_uuid_rejected = False
+    try:
+        minecraft_access.change_allowlist(machine, "survival", "add", "java", {"uuid": "not-a-uuid", "name": "AlexTest"})
+    except minecraft_access.AccessError as err:
+        invalid_uuid_rejected = "AlexTest" not in str(err)
+    record_check("invalid-uuid-rejected-without-player-leak", invalid_uuid_rejected)
+
+    ok = all(c["passed"] for c in checks)
+    append_jsonl(rdir / "steps.jsonl", {"ts": time.time(), "step": step_label or "cli access", "ok": ok, "checks": checks})
+    print(json.dumps({"tool": "minecraft_access", "ok": ok, "checks": checks}, indent=2))
+    return 0 if ok else 1
+
+
+def collect_logs(meta: dict, rdir: Path) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for name, info in meta.get("children", {}).items():
+        src = Path(info["log_path"])
+        dst = rdir / f"{name}.log"
+        if src.exists():
+            shutil.copy2(src, dst)
+        if dst.exists():
+            counts[dst.name] = len(dst.read_text(encoding="utf-8", errors="replace").splitlines())
+    return counts
+
+
+def cmd_evidence(args: argparse.Namespace) -> int:
+    repo = repo_root()
+    rdir, meta = load_run(repo, args.run)
+    ctrl_url = f"http://127.0.0.1:{meta['ports']['control']}"
+
+    st, _, state_obj = http_json("GET", f"{ctrl_url}/__control/state")
+    if st == 200:
+        (rdir / "state.json").write_text(json.dumps(state_obj, indent=2) + "\n", encoding="utf-8")
+
+    st_r, _, req_obj = http_json("GET", f"{ctrl_url}/__control/requests")
+    req_rows = req_obj.get("requests", []) if st_r == 200 and isinstance(req_obj, dict) else []
+    (rdir / "requests.jsonl").write_text(
+        "".join(json.dumps(r, sort_keys=True) + "\n" for r in req_rows),
+        encoding="utf-8",
+    )
+
+    log_counts = collect_logs(meta, rdir)
+
+    expects = []
+    if (rdir / "expect.jsonl").exists():
+        expects = [json.loads(line) for line in (rdir / "expect.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    steps = []
+    if (rdir / "steps.jsonl").exists():
+        steps = [json.loads(line) for line in (rdir / "steps.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    blocked = [r for r in req_rows if r.get("service") == "proxy" and r.get("op") == "BLOCKED"]
+    lines = [
+        f"# verify-minecraft evidence ({meta['run_id']})",
+        "",
+        f"- Started: `{meta['started_at']}`",
+        f"- Ports: `{json.dumps(meta['ports'], sort_keys=True)}`",
+        f"- Steps recorded: `{len(steps)}`",
+        f"- Requests recorded: `{len(req_rows)}` (blocked proxy attempts: `{len(blocked)}`)",
+        "",
+        "## Expectation checks",
+        "",
+    ]
+    for ex in expects:
+        lines.append(f"- `{ex.get('step')}` ({ex.get('mode')}): `ok={ex.get('ok')}`")
+    lines.extend(["", "## Collected logs", ""])
+    for fname, nlines in sorted(log_counts.items()):
+        lines.append(f"- `{fname}`: `{nlines}` lines")
+    (rdir / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(json.dumps({"evidence_dir": str(rdir), "summary": str(rdir / "summary.md"), "logs": log_counts}, indent=2))
+    return 0
+
+
+def cmd_runs(args: argparse.Namespace) -> int:
+    repo = repo_root()
+    vroot = verify_root(repo)
+    if not vroot.exists():
+        print("[]")
+        return 0
+    rows = []
+    for entry in sorted(vroot.iterdir()):
+        rfile = entry / "run.json"
+        if rfile.exists():
+            meta = json.loads(rfile.read_text(encoding="utf-8"))
+            alive = pid_matches(int(meta.get("standin_pid", 0)), meta.get("standin_start_time", ""))
+            rows.append({
+                "run_id": meta["run_id"],
+                "started_at": meta.get("started_at"),
+                "alive": alive,
+                "status": meta.get("status"),
+                "evidence_dir": str(entry),
+            })
+    print(json.dumps(rows, indent=2))
+    return 0
+
+
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    repo = repo_root()
+    rdir, meta = load_run(repo, args.run)
+    ctrl_port = meta["ports"]["control"]
+
+    collect_logs(meta, rdir)
+
+    try:
+        http_json("POST", f"http://127.0.0.1:{ctrl_port}/__control/shutdown", {}, timeout=2.0)
+    except Exception:
+        pass
+
+    pid = int(meta.get("standin_pid", 0))
+    start_time = meta.get("standin_start_time", "")
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline and pid_matches(pid, start_time):
+        time.sleep(0.1)
+
+    if pid_matches(pid, start_time):
+        try:
+            os.kill(pid, signal.SIGTERM)
+            time.sleep(0.5)
+        except OSError:
+            pass
+    if pid_matches(pid, start_time):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    for child in meta.get("children", {}).values():
+        cpid = int(child.get("pid", 0))
+        cstart = child.get("start_time", "")
+        if pid_matches(cpid, cstart):
+            try:
+                os.kill(cpid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    scratch = Path(meta.get("scratch_dir", ""))
+    if scratch.exists() and scratch.name.startswith("verify-minecraft-"):
+        shutil.rmtree(scratch, ignore_errors=True)
+
+    meta["status"] = "cleaned"
+    meta["cleaned_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+    (rdir / "run.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    cur = verify_root(repo) / ".current"
+    if cur.exists() and cur.read_text(encoding="utf-8").strip() == meta["run_id"]:
+        cur.unlink()
+
+    free, reason = port_25565_free()
+    print(json.dumps({
+        "run_id": meta["run_id"],
+        "evidence_preserved": str(rdir),
+        "scratch_removed": not scratch.exists(),
+        "port_25565_free": free,
+        "port_note": reason,
+    }, indent=2))
+    return 0 if free else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="control-minecraft", description="Drive verify-minecraft stand-in")
+    p.add_argument("--run", help="Run ID under .verify/ (defaults to current run)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pl = sub.add_parser("launch", help="Build and start local stand-ins and launcher/idlestop")
+    pl.add_argument("--ttl", type=int, default=1800)
+
+    sub.add_parser("doctor", help="Check stand-in processes, local/lambda /server, outbound guard, and port 25565")
+
+    ps = sub.add_parser("state", help="Inspect or change stand-in AWS/game/profile state")
+    ps_sub = ps.add_subparsers(dest="state_cmd", required=True)
+    ps_show = ps_sub.add_parser("show")
+    ps_show.add_argument("world", nargs="?")
+    ps_sub.add_parser("reset")
+
+    ps_ec2 = ps_sub.add_parser("ec2")
+    ps_ec2.add_argument("world", choices=["survival", "creative", "adventure"])
+    ps_ec2.add_argument("ec2_state", choices=["stopped", "pending", "running", "stopping"])
+    ps_ec2.add_argument("--hold", dest="hold", action="store_true", default=None)
+    ps_ec2.add_argument("--no-hold", dest="hold", action="store_false")
+    ps_ec2.add_argument("--ip", dest="has_ip", action="store_true", default=None)
+    ps_ec2.add_argument("--no-ip", dest="has_ip", action="store_false")
+    ps_ec2.add_argument("--fault", choices=["none", "describe-error", "start-error", "stop-error"])
+
+    ps_ssm = ps_sub.add_parser("ssm")
+    ps_ssm.add_argument("world", choices=["survival", "creative", "adventure"])
+    ps_ssm.add_argument("ping_status", choices=["Online", "ConnectionLost", "absent"])
+    ps_ssm.add_argument("--fault", choices=["none", "send-error"])
+
+    ps_game = ps_sub.add_parser("game")
+    ps_game.add_argument("world", choices=["survival", "creative", "adventure"])
+    ps_game.add_argument("--application", choices=["stopped", "running"])
+    ps_game.add_argument("--backup", choices=["complete", "pending", "failed", "not-required"])
+    ps_game.add_argument("--ready", choices=["true", "false"])
+    ps_game.add_argument("--draining", choices=["true", "false"])
+    ps_game.add_argument("--provisioned", choices=["true", "false"])
+
+    ps_cmd = ps_sub.add_parser("command")
+    ps_cmd.add_argument("world", choices=["survival", "creative", "adventure"])
+    ps_cmd.add_argument("mode", choices=["auto", "fail", "timed-out", "in-progress", "invocation-missing", "bad-drain"])
+
+    ps_dns = ps_sub.add_parser("dns")
+    ps_dns.add_argument("world", choices=["survival", "creative", "adventure"])
+    ps_dns.add_argument("ip")
+
+    ps_ping = ps_sub.add_parser("ping")
+    ps_ping.add_argument("mode", choices=["up", "down", "hang", "bad-json"])
+    ps_ping.add_argument("--world", choices=["survival", "creative", "adventure"])
+    ps_ping.add_argument("--players", type=int)
+    ps_ping.add_argument("--locked", dest="locked", action="store_true", default=None)
+    ps_ping.add_argument("--unlocked", dest="locked", action="store_false")
+
+    ps_arch = ps_sub.add_parser("archive")
+    ps_arch.add_argument("archive_op", choices=["add", "clear"])
+    ps_arch.add_argument("world", choices=["survival", "creative", "adventure"])
+    ps_arch.add_argument("key", nargs="?", default="20261201T000000Z")
+    ps_arch.add_argument("--size", type=int, default=1048576)
+
+    ps_idle = ps_sub.add_parser("idle")
+    ps_idle.add_argument("world", choices=["survival", "creative", "adventure"])
+    ps_idle.add_argument("--empty-minutes", type=int)
+    ps_idle.add_argument("--blocked", default="")
+    ps_idle.add_argument("--clear", action="store_true")
+
+    for svc, choices in [
+        ("mojang", ["none", "503", "429"]),
+        ("geyser", ["none", "503", "429"]),
+        ("cloudflare", ["none", "500", "429"]),
+        ("s3", ["none", "500", "head-missing"]),
+    ]:
+        pf = ps_sub.add_parser(svc)
+        pf.add_argument("--fault", choices=choices, default="none")
+        if svc == "mojang":
+            pf.add_argument("--add", nargs=2, metavar=("NAME", "UUID"))
+
+    pr = sub.add_parser("request", help="Send direct HTTP request to launcher-local")
+    pr.add_argument("method")
+    pr.add_argument("path")
+    pr.add_argument("--body")
+    pr.add_argument("--header", action="append")
+    pr.add_argument("--expect-status", type=int)
+    pr.add_argument("--expect-contains", action="append")
+    pr.add_argument("--expect-json", action="append")
+    pr.add_argument("--step")
+
+    pi = sub.add_parser("invoke", help="Invoke launcher Lambda via Function URL event")
+    pi.add_argument("method")
+    pi.add_argument("path")
+    pi.add_argument("--caller", choices=["site", "operator"], default="site")
+    pi.add_argument("--body")
+    pi.add_argument("--header", action="append")
+    pi.add_argument("--expect-status", type=int)
+    pi.add_argument("--expect-contains", action="append")
+    pi.add_argument("--expect-json", action="append")
+    pi.add_argument("--step")
+
+    pidle = sub.add_parser("invoke-idlestop", help="Invoke idlestop Lambda for a world")
+    pidle.add_argument("world", choices=["survival", "creative", "adventure"])
+    pidle.add_argument("--expect-action")
+    pidle.add_argument("--expect-players", type=int)
+    pidle.add_argument("--expect-error")
+    pidle.add_argument("--step")
+
+    pw = sub.add_parser("wait", help="Poll until world reaches expected state")
+    pw.add_argument("--world", required=True, choices=["survival", "creative", "adventure"])
+    pw.add_argument("--status")
+    pw.add_argument("--ec2")
+    pw.add_argument("--dns")
+    pw.add_argument("--application")
+    pw.add_argument("--settled", action="store_true")
+    pw.add_argument("--timeout", type=float, default=15.0)
+
+    pe = sub.add_parser("expect", help="Assert live launcher and stand-in state")
+    pe.add_argument("--control", action="store_true", help="Invert check: pass only if ALL assertions fail")
+    pe.add_argument("--step")
+    pe.add_argument("--status-world", action="append")
+    pe.add_argument("--ec2", action="append")
+    pe.add_argument("--dns", action="append")
+    pe.add_argument("--mod", action="append")
+    pe.add_argument("--allowlist", action="append")
+    pe.add_argument("--allowlist-absent", action="append")
+    pe.add_argument("--operator", action="append")
+    pe.add_argument("--operator-absent", action="append")
+    pe.add_argument("--ping-mode")
+    pe.add_argument("--restored", action="append")
+    pe.add_argument("--request-seen", action="append")
+
+    pcli = sub.add_parser("cli", help="Run repo offline CLI scripts in isolated stand-in env")
+    pcli.add_argument("cli_tool", choices=["check-pins", "access", "content"])
+    pcli.add_argument("--corrupt-sha", action="store_true")
+    pcli.add_argument("--step")
+    pcli.add_argument("extra", nargs=argparse.REMAINDER)
+
+    sub.add_parser("evidence", help="Capture final state, requests, logs, and summary.md under .verify/<run>")
+    sub.add_parser("runs", help="List recorded runs under .verify/")
+    sub.add_parser("cleanup", help="Stop stand-in processes, remove scratch, and preserve .verify/<run>")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    dispatch = {
+        "launch": cmd_launch,
+        "doctor": cmd_doctor,
+        "request": cmd_request,
+        "invoke": cmd_invoke,
+        "invoke-idlestop": cmd_invoke_idlestop,
+        "state": cmd_state,
+        "wait": cmd_wait,
+        "expect": cmd_expect,
+        "cli": cmd_cli,
+        "evidence": cmd_evidence,
+        "runs": cmd_runs,
+        "cleanup": cmd_cleanup,
+    }
+    return dispatch[args.cmd](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -25,3 +25,7 @@ Use `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, and `won
 ### Domain docs
 
 Use a single-context layout: root `CONTEXT.md` and `docs/adr/`. See `docs/agents/domain.md`.
+
+### Verification
+
+Use the `verify-minecraft` skill to prove changes to the Launcher (`lambda/launcher/`), the idle-stop function (`lambda/idlestop/`), or the offline host/pin scripts (`scripts/`) against local stand-ins for AWS, Cloudflare, Mojang, GeyserMC, and Minecraft Server List Ping on `127.0.0.1:25565`. Evidence is kept in `.verify/`, which Git ignores. See [.agents/skills/verify-minecraft/SKILL.md](.agents/skills/verify-minecraft/SKILL.md).
