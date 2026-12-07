@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib
 import io
 import json
@@ -18,6 +19,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+
+import minecraft_content as content  # noqa: E402
 
 ACCOUNT = "793680745829"
 HOST_ID = "i-0123456789abcdef0"
@@ -57,6 +60,21 @@ class FakeAWS:
 
 def host(state="running", **extra):
     return {"instance_id": HOST_ID, "state": state, "public_ipv4": HOST_IP, **extra}
+
+
+def transport_manifest():
+    return json.loads((ROOT / "runtime/crafty/server.json").read_text())
+
+
+def pin_geyser(managed, configuration):
+    managed["content"] = configuration
+    managed["sha256"] = hashlib.sha256(content._managed_file_bytes(managed)).hexdigest()
+
+
+def render_compose(manifest):
+    return subprocess.run([sys.executable, str(ROOT / "scripts/minecraft_crafty.py"), "render-compose",
+                           "--manifest", str(manifest), "--data-root", "/srv/minecraft"],
+                          capture_output=True, text=True, check=False)
 
 
 def varint(value):
@@ -360,23 +378,95 @@ class MinecraftHealthTests(unittest.TestCase):
         code, report, _ = self.observe(FakeAWS([host()]), signaling_failure=ConnectionRefusedError(SECRET))
         self.assertEqual((code, report["failure"]), (1, "nethernet_signaling_failed"))
 
-    def test_a_raknet_only_server_is_not_asked_for_signaling(self):
-        manifest = json.loads((ROOT / "runtime" / "crafty" / "server.json").read_text())
-        for loader in manifest["loaders"].values():
-            for key in ("transport", "webrtc-port", "signaling"):
-                loader["managed_files"][0]["content"]["bedrock"].pop(key, None)
+    def test_compose_ports_and_health_probes_follow_the_same_approved_transport(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "server.json"
+            for version, dual in ((8, False), (8, True), (11, False), (11, True), (12, True)):
+                with self.subTest(version=version, dual=dual):
+                    manifest = transport_manifest()
+                    for loader in manifest["loaders"].values():
+                        pin_geyser(loader["managed_files"][0], content._approved_geyser(version, dual_transport=dual))
+                    path.write_text(json.dumps(manifest))
+                    compose = render_compose(path)
+                    self.assertEqual(compose.returncode, 0, compose.stdout)
+                    self.assertIn('"19132:19132/udp"', compose.stdout)
+                    for port in ('"19132:19132/tcp"', '"19133:19133/udp"'):
+                        self.assertEqual(port in compose.stdout, dual)
+                    with mock.patch.object(self.reporter(), "MANIFEST", path):
+                        code, report, (_, tcp, udp) = self.observe(FakeAWS([host()]))
+                    self.assertEqual((code, report["status"], report["bedrock_discovery_ok"]), (0, "healthy", True))
+                    self.assertIs(report["nethernet_signaling_ok"], True if dual else None)
+                    self.assertEqual([call.args[0][1] for call in tcp.call_args_list], [25565, 19132] if dual else [25565])
+                    udp.assert_called_once_with(socket.AF_INET, socket.SOCK_DGRAM)
+
+    def assert_health_rejects_manifest(self, path):
+        for arguments in ([], ["survival"], ["--check-manifest"]):
+            with self.subTest(arguments=arguments), mock.patch.object(self.reporter(), "MANIFEST", path):
+                aws = FakeAWS([host()])
+                code, report, network = self.observe(aws, arguments=arguments)
+                self.assertEqual((code, report.get("failure"), aws.calls), (1, "manifest_unreadable", []))
+                for probe in network:
+                    probe.assert_not_called()
+
+    def test_invalid_geyser_pins_stop_compose_and_health_before_observation(self):
+        def fixtures():
+            mixed = transport_manifest()
+            pin_geyser(mixed["loaders"]["fabric"]["managed_files"][0], content._approved_geyser(11))
+            yield "conflicting transports", mixed
+            mixed["loaders"] = dict(reversed(mixed["loaders"].items()))
+            yield "conflicting transports, reversed loaders", mixed
+            for name in ("fabric", "neoforge"):
+                stale = transport_manifest()
+                stale["loaders"][name]["managed_files"][0]["sha256"] = "0" * 64
+                yield f"stale {name} digest", stale
+            missing = transport_manifest()
+            missing["loaders"]["neoforge"]["managed_files"].pop(0)
+            yield "missing Geyser configuration", missing
+            duplicate = transport_manifest()
+            managed = duplicate["loaders"]["neoforge"]["managed_files"]
+            managed.append(managed[0])
+            yield "duplicate Geyser configuration", duplicate
+            swapped = transport_manifest()
+            fabric = swapped["loaders"]["fabric"]["managed_files"][0]
+            neoforge = swapped["loaders"]["neoforge"]["managed_files"][0]
+            fabric["path"], neoforge["path"] = neoforge["path"], fabric["path"]
+            yield "Geyser paths swapped between loaders", swapped
+            unsupported_format = transport_manifest()
+            unsupported_format["loaders"]["fabric"]["managed_files"][0]["format"] = "unknown"
+            yield "unsupported Geyser file format", unsupported_format
+            unapproved = transport_manifest()
+            geyser = unapproved["loaders"]["neoforge"]["managed_files"][0]
+            geyser["content"]["bedrock"]["signaling"]["mode"] = "xbox"
+            pin_geyser(geyser, geyser["content"])
+            yield "unapproved configuration with matching digest", unapproved
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "server.json"
+            for case, manifest in fixtures():
+                with self.subTest(case=case):
+                    path.write_text(json.dumps(manifest))
+                    compose = render_compose(path)
+                    self.assertEqual(compose.returncode, 1)
+                    self.assertIn("error", json.loads(compose.stdout))
+                    self.assert_health_rejects_manifest(path)
+
+    def test_missing_manifest_stops_health_before_observation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assert_health_rejects_manifest(Path(directory) / "missing.json")
+
+    def test_health_preflight_checks_only_the_content_needed_to_observe_worlds(self):
+        manifest = transport_manifest()
+        manifest["mods"]["sit"]["sha256"] = "invalid"
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "server.json"
             path.write_text(json.dumps(manifest))
-            with mock.patch.object(self.reporter(), "MANIFEST", path):
-                code, report, (_, tcp, _) = self.observe(FakeAWS([host()]))
-            self.assertEqual((code, report["status"], report["nethernet_signaling_ok"]), (0, "healthy", None))
-            self.assertEqual(tcp.call_args_list, [mock.call((HOST_IP, 25565), timeout=self.reporter().NETWORK_TIMEOUT)])
-            # The worlds come from the manifest, so without it nothing is read at all.
-            with mock.patch.object(self.reporter(), "MANIFEST", Path(directory) / "missing.json"):
-                aws = FakeAWS([host()])
-                code, report, _ = self.observe(aws)
-            self.assertEqual((code, report["failure"], aws.calls), (1, "manifest_unreadable", []))
+            self.assertEqual(render_compose(path).returncode, 1)
+            reporter, output = self.reporter(), io.StringIO()
+            with mock.patch.object(reporter, "MANIFEST", path), mock.patch.object(reporter, "aws_read") as aws, \
+                    contextlib.redirect_stdout(output):
+                self.assertEqual(reporter.main(["--check-manifest"]), 0)
+            aws.assert_not_called()
+            self.assertEqual(output.getvalue(), "")
 
     def test_transitional_host_states_fail_without_any_network_or_operational_retries(self):
         for state in ("pending", "stopping", "shutting-down"):
