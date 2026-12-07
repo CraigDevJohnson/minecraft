@@ -44,19 +44,15 @@ import urllib.request
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from minecraft_content import RAKNET_ALONE_LAST_VERSION, _approved_geyser, _managed_file_bytes  # noqa: E402  (approved Geyser configs and their bytes)
+from minecraft_content import (  # noqa: E402
+    _managed_file_bytes, loader_bedrock_transport, manifest_bedrock_transport, verified_managed_file_bytes,
+)
 
 # The pinned server content the launcher installs beside the adapter, and the Compose file each start renders from it.
 MANIFEST = Path(__file__).resolve().parent / "server.json"
 COMPOSE = Path("/opt/minecraft-crafty/compose.yaml")
 # What a world host's user data writes last, once Docker, the folders and minecraft-crafty.service are in place.
 BOOTSTRAPPED = Path("/var/lib/minecraft/bootstrapped")
-# Geyser's configuration in the server folder, under the name its Fabric or NeoForge build keeps it.
-GEYSER_CONFIG = re.compile(r"config/Geyser-(?:Fabric|NeoForge)/config\.yml")
-# Geyser 2.11 reads config version 8; 2.12, the first with Bedrock 26.60, adds keys the family server leaves at their
-# defaults and would rewrite an older file, so a manifest pins the version its Geyser build writes: 11 until 2.12.1
-# build 1280, 12 from it.
-GEYSER_CONFIG_VERSIONS = (8, 11, 12)
 # NetherNet's WebRTC candidates carry the host's public address, which changes with every EC2 start.
 ADVERTISE = re.compile(r" -DgeyserAdvertiseAddresses=\S*")
 # What Paper keeps under a world's overworld and the game itself keeps in the world's data folder.
@@ -1679,17 +1675,19 @@ def load_manifest(path: Path) -> dict:
         if (not isinstance(needs, list) or not set(needs) <= set(mods)
                 or any(mods[need].get("needs") or not set(mod["loaders"]) <= set(mods[need]["loaders"]) for need in needs)):
             raise CraftyError("a mod may need only catalog mods that run on its loaders and need nothing themselves")
-    for managed in [*(item for loader in loaders.values() for item in loader.get("managed_files", [])),
-                    *(item for mod in mods.values() for item in mod.get("managed_files", []))]:
-        # Written under sudo, so only plain relative paths inside the server folder are accepted.
-        if not re.fullmatch(r"(?:[A-Za-z0-9][A-Za-z0-9._-]*/)*[A-Za-z0-9][A-Za-z0-9._-]*", str(managed.get("path", ""))):
-            raise CraftyError("managed file paths must be plain relative paths")
-        try:
-            rendered = _managed_file_bytes(managed)
-        except ValueError as exc:
-            raise CraftyError(f"managed configuration cannot be written: {exc}") from exc
-        if hashlib.sha256(rendered).hexdigest() != managed.get("sha256"):
-            raise CraftyError("managed configuration checksum mismatch")
+    for entry in [*loaders.values(), *mods.values()]:
+        files = entry.get("managed_files", [])
+        if not isinstance(files, list):
+            raise CraftyError("managed files must be a list")
+        for managed in files:
+            # Written under sudo, so only plain relative paths inside the server folder are accepted.
+            if not isinstance(managed, dict) or not re.fullmatch(
+                    r"(?:[A-Za-z0-9][A-Za-z0-9._-]*/)*[A-Za-z0-9][A-Za-z0-9._-]*", str(managed.get("path", ""))):
+                raise CraftyError("managed file paths must be plain relative paths")
+            try:
+                verified_managed_file_bytes(managed)
+            except ValueError as exc:
+                raise CraftyError(str(exc)) from exc
     if not isinstance(base.get("server_properties"), dict) or type(base["server_properties"].get("server-port")) is not int:
         raise CraftyError("manifest must include server properties with the Java port")
     ids = set()
@@ -1705,8 +1703,10 @@ def load_manifest(path: Path) -> dict:
             raise CraftyError("every world needs a unique id, a name, a loader, server properties of its own and mods "
                               "from the catalog that run on its loader")
         ids.add(world["id"])
-    if len({bedrock_transport(loader) for loader in loaders.values()}) != 1:
-        raise CraftyError("every loader's Geyser configuration must select the same Bedrock transport")
+    try:
+        manifest_bedrock_transport(manifest)
+    except ValueError as exc:
+        raise CraftyError(str(exc)) from exc
     return manifest
 
 
@@ -1730,15 +1730,11 @@ def world_content(manifest: dict, world: str, mods: list | None = None) -> dict:
 
 
 def bedrock_transport(manifest: dict) -> str:
-    """The Bedrock transport the manifest's Geyser configuration selects, which must be one Craig approved (#30):
-    RakNet alone, or both, which adds NetherNet's built-in signaling on TCP 19132 and WebRTC on UDP 19133."""
-    configs = [item.get("content") for item in manifest.get("managed_files", []) if GEYSER_CONFIG.fullmatch(str(item.get("path")))]
-    for version in GEYSER_CONFIG_VERSIONS:
-        if version <= RAKNET_ALONE_LAST_VERSION and configs == [_approved_geyser(version)]:
-            return "raknet"
-        if configs == [_approved_geyser(version, dual_transport=True)]:
-            return "both"
-    raise CraftyError("the Geyser configuration must be one of the approved Bedrock transports")
+    """The approved Bedrock transport for this world's pinned content."""
+    try:
+        return loader_bedrock_transport(manifest)
+    except ValueError as exc:
+        raise CraftyError(str(exc)) from exc
 
 
 def render_compose(manifest: dict, crafty_root: Path) -> bytes:

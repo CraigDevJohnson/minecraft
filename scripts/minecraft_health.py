@@ -16,6 +16,8 @@ import sys
 import threading
 import time
 
+from minecraft_content import manifest_bedrock_transport
+
 ACCOUNT = "793680745829"
 REGION = "us-west-2"
 HOSTNAME = "mc.craigdevjohnson.com"
@@ -208,17 +210,13 @@ def bedrock_discovery(address: str) -> dict:
 
 
 def pinned_content() -> tuple[list[str], bool]:
-    """The worlds the pinned content names, in its order, and whether its Geyser configuration, which every
-    world shares, adds NetherNet's built-in signaling and WebRTC to RakNet."""
+    """The worlds in display order and whether their shared Bedrock transport requires a signaling probe."""
     try:
         manifest = json.loads(MANIFEST.read_text())
         worlds = [world["id"] for world in manifest["worlds"]]
-        # Every loader's Geyser configuration selects the same transport (the adapter refuses a manifest otherwise).
-        bedrock = [item["content"]["bedrock"] for loader in manifest["loaders"].values() for item in loader["managed_files"]
-                   if re.fullmatch(r"config/Geyser-(?:Fabric|NeoForge)/config\.yml", item["path"])][0]
         if not worlds or not all(isinstance(world, str) and re.fullmatch(WORLD_ID, world) for world in worlds):
             raise ValueError
-        return worlds, bedrock.get("transport") == "both"
+        return worlds, manifest_bedrock_transport(manifest) == "both"
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         raise HealthError("manifest_unreadable") from None
 
@@ -366,9 +364,15 @@ def observe(report: dict, arguments: list[str]) -> None:
 
 
 def main(arguments: list[str] | None = None) -> int:
+    if arguments is None:
+        arguments = sys.argv[1:]
     report = {"status": "failed", "identity_verified": False, "worlds": {}}
     try:
-        observe(report, arguments if arguments is not None else sys.argv[1:])
+        if arguments == ["--check-manifest"]:
+            # The workflow runs this before assuming the health role. Only failures produce a report here.
+            pinned_content()
+            return 0
+        observe(report, arguments)
     except HealthError as error:
         report["failure"] = str(error)
     except Exception:

@@ -35,6 +35,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check the pinned transport before requesting AWS credentials
+        run: python3 scripts/minecraft_health.py --check-manifest > "$RUNNER_TEMP/minecraft-health.json"
       - name: Mask AWS role metadata
         env:
           HEALTH_ROLE_ID: ${{ secrets.MINECRAFT_HEALTH_ROLE_ID }}
@@ -76,7 +78,7 @@ jobs:
       - name: Publish sanitized observation
         if: always()
         run: |
-          if test -f "$RUNNER_TEMP/minecraft-health.json"; then
+          if test -s "$RUNNER_TEMP/minecraft-health.json"; then
             cat "$RUNNER_TEMP/minecraft-health.json"
             {
               printf '### Minecraft health\n\n```json\n'
