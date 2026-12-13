@@ -2,6 +2,12 @@
 
 Notable changes to the family's Minecraft worlds and the tooling around them, newest first. The repository publishes no releases, so entries are grouped by the month they merged to `main`, with the pull request in brackets. Routine dependency updates are left out; the [commit history](https://github.com/CraigDevJohnson/minecraft/commits/main) has them.
 
+## December 2026
+
+### Changed
+
+- Each world keeps its 14 most recent backups plus the newest one from each of the last four completed UTC weeks. A busy day of play can no longer push every recent weekend out of the restore list. This takes effect on the next Launcher deploy (refs #124).
+
 ## November 2026
 
 ### Added

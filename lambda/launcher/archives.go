@@ -11,8 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
-// maxArchives is how many of a world's archives GET /server/archives lists, the newest first. The host adapter
-// keeps fourteen, so the list is normally whole.
+// maxArchives is how many of a world's archives GET /server/archives lists, the newest first.
 const maxArchives = 50
 
 // ArchiveList is the answer to GET /server/archives: one world's archives in the backup bucket, newest first.

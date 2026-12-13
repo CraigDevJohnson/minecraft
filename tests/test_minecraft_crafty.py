@@ -958,6 +958,172 @@ INSTALLED_COMPOSE = """services:
         max-file: "3"
 """
 
+def utc(stamp: str) -> datetime.datetime:
+    return datetime.datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+
+
+class RetentionTests(unittest.TestCase):
+
+    CHECKSUM = b"c" * 90
+    PREFIX = "instances/family/crafty/"
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        server_dir = self.root / "crafty" / "servers" / SERVER_ID
+        (server_dir / "survival").mkdir(parents=True)
+        (server_dir / "survival" / "level.dat").write_bytes(b"world")
+        provisioned(self.root)
+        self.api = FakeAPI(running=True)
+        self.host = FakeHost(self.api)
+        self.adapter = crafty.Adapter(config(self.root), self.api, self.host)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def store(self, stamp: str, size: int = 1, verified: bool = True, world: str = "family") -> str:
+        key = f"instances/{world}/crafty/{stamp}.tar.gz"
+        self.host.stored[key] = b"a" * size
+        if verified:
+            self.host.stored[key + ".sha256"] = self.CHECKSUM
+        return key
+
+    def drain_at(self, stamp: str) -> str:
+        self.host.now = lambda: utc(stamp)
+        self.api.is_running = True
+        with contextlib.redirect_stderr(io.StringIO()) as warnings:
+            result = self.adapter.host_drain()
+        self.warnings = warnings.getvalue()
+        self.assertEqual(result["instances"]["family"]["backup"], "complete")
+        return f"{self.PREFIX}{stamp}.tar.gz"
+
+    def recovery_points(self) -> list[str]:
+        return sorted(key for key in self.host.stored
+                      if key.startswith(self.PREFIX) and key.endswith(".tar.gz") and key + ".sha256" in self.host.stored)
+
+    def pair_bytes(self, keys) -> int:
+        return sum(len(self.host.stored[key]) + len(self.host.stored[key + ".sha256"]) for key in keys)
+
+    def test_a_busy_day_keeps_the_two_weekends_before_it(self):
+        weekends = [self.store("20261121T150000Z"), self.store("20261128T150000Z")]
+        busy = [self.store(f"20261209T{hour:02d}0000Z") for hour in range(6, 19)]
+        newest = self.drain_at("20261209T200000Z")
+        self.assertEqual(self.recovery_points(), weekends + busy + [newest])
+
+    def test_each_week_keeps_only_its_newest_archive_with_a_checksum(self):
+        week_1 = [self.store("20261130T000000Z"), self.store("20261205T120000Z")]
+        unverified = self.store("20261206T235959Z", verified=False)
+        week_2 = [self.store("20261123T000000Z"), self.store("20261129T235959Z")]
+        recent = [self.store(f"20261209T{hour:02d}0000Z") for hour in range(6, 19)]
+        incomplete = self.store("20261209T190000Z", verified=False)
+        newest = self.drain_at("20261209T200000Z")
+        self.assertEqual(self.recovery_points(), [week_2[1], week_1[1]] + recent + [newest])
+        self.assertNotIn(unverified, self.host.stored)
+        self.assertIn(incomplete, self.host.stored)
+        self.assertNotIn(week_1[0] + ".sha256", self.host.stored)
+
+    def test_the_week_in_progress_and_weeks_without_play_keep_nothing_more(self):
+        outside_window = [self.store("20261031T120000Z"), self.store("20261107T120000Z")]
+        week_4, week_2 = self.store("20261112T120000Z"), self.store("20261125T120000Z")
+        this_week = [self.store(f"202612{day:02d}T{hour:02d}0000Z") for day in (7, 8) for hour in range(8, 18)]
+        newest = self.drain_at("20261209T200000Z")
+        self.assertEqual(self.recovery_points(), [week_4, week_2] + this_week[-13:] + [newest])
+        for key in outside_window + this_week[:-13]:
+            self.assertNotIn(key, self.host.stored)
+
+    def test_weeks_are_utc_calendar_weeks_across_a_month_and_a_year(self):
+        week_1 = [self.store("20261228T000000Z"), self.store("20261231T235959Z"), self.store("20270103T235959Z")]
+        week_2 = [self.store("20261221T000000Z"), self.store("20261227T235959Z")]
+        week_4 = self.store("20261207T000000Z")
+        week_5 = [self.store("20261130T120000Z"), self.store("20261206T235959Z")]
+        recent = [self.store(f"20270104T0000{second:02d}Z") for second in range(13)]
+        newest = self.drain_at("20270104T000030Z")
+        self.assertEqual(self.recovery_points(), [week_4, week_2[1], week_1[2]] + recent + [newest])
+        for key in week_1[:2] + week_2[:1] + week_5:
+            self.assertNotIn(key, self.host.stored)
+
+    def test_weekly_archives_among_the_newest_14_keep_nothing_more(self):
+        last = datetime.date(2026, 12, 5)
+        saturdays = [self.store(f"{last - datetime.timedelta(weeks=n):%Y%m%d}T120000Z") for n in range(20, -1, -1)]
+        newest = self.drain_at("20261209T200000Z")
+        kept = self.recovery_points()
+        self.assertEqual(kept, saturdays[-13:] + [newest])
+        self.assertEqual(len(set(kept)), crafty.KEEP_ARCHIVES)
+
+    def test_the_weekly_archives_add_at_most_four_pairs_of_bytes(self):
+        sizes = {"20261110T120000Z": 4000, "20261114T120000Z": 4100, "20261117T120000Z": 3000,
+                 "20261122T120000Z": 3100, "20261124T120000Z": 2000, "20261129T120000Z": 2100,
+                 "20261201T120000Z": 1000, "20261206T120000Z": 1100}
+        for stamp, size in sizes.items():
+            self.store(stamp, size=size)
+        recent = [self.store(f"20261209T{hour:02d}0000Z", size=500) for hour in range(6, 19)]
+        newest = self.drain_at("20261209T200000Z")
+        kept = self.recovery_points()
+        previous_policy = recent + [newest]
+        self.assertEqual(kept[-crafty.KEEP_ARCHIVES:], previous_policy)
+        extra = kept[:-crafty.KEEP_ARCHIVES]
+        self.assertEqual(extra, [f"{self.PREFIX}{stamp}.tar.gz" for stamp in
+                                 ("20261114T120000Z", "20261122T120000Z", "20261129T120000Z", "20261206T120000Z")])
+        self.assertEqual(self.pair_bytes(kept) - self.pair_bytes(previous_policy), 4100 + 3100 + 2100 + 1100 + 4 * len(self.CHECKSUM))
+
+    def test_repeated_stops_retain_at_most_eighteen_pairs(self):
+        stop = utc("20261209T200000Z")
+        for days_ago in range(7 * 10):
+            for hour in (8, 11, 14, 17, 19):
+                day = stop - datetime.timedelta(days=days_ago)
+                self.store(f"{day:%Y%m%d}T{hour:02d}0000Z")
+        self.drain_at("20261209T200000Z")
+        self.assertEqual(len(self.recovery_points()), 18)
+        self.assertEqual(len(self.host.stored), 36)
+
+    def test_invalid_timestamps_never_displace_a_weekly_recovery_point(self):
+        november_31 = self.store("20261131T120000Z")
+        invalid_hour = self.store("20261206T250000Z")
+        sunday = self.store("20261206T235959Z")
+        recent = [self.store(f"20261209T{hour:02d}0000Z") for hour in range(6, 19)]
+        newest = self.drain_at("20261209T200000Z")
+        self.assertEqual(self.recovery_points(), [sunday] + recent + [newest])
+        for invalid in (november_31, invalid_hour):
+            self.assertNotIn(invalid, self.host.stored)
+            self.assertNotIn(invalid + ".sha256", self.host.stored)
+
+    def test_a_failed_cleanup_keeps_every_retained_archive_and_the_next_stop_finishes_it(self):
+        outside_window = [self.store("20261031T120000Z"), self.store("20261107T120000Z")]
+        week_4, week_2 = self.store("20261112T120000Z"), self.store("20261125T120000Z")
+        this_week = [self.store(f"202612{day:02d}T{hour:02d}0000Z") for day in (7, 8) for hour in range(8, 18)]
+        original, deletes = self.host.aws, []
+
+        def aws(region, *arguments):
+            if arguments[1] == "delete-object":
+                deletes.append(arguments)
+                if len(deletes) == 3:
+                    raise crafty.CraftyError("AWS delete-object failed")
+            return original(region, *arguments)
+
+        self.host.aws = aws
+        first = self.drain_at("20261209T200000Z")
+        self.assertIn("could not prune old archives", self.warnings)
+        self.assertNotIn(outside_window[0], self.host.stored)
+        for key in [outside_window[1], week_4, week_2, first] + this_week:
+            self.assertIn(key, self.recovery_points())
+        second = self.drain_at("20261209T210000Z")
+        self.assertEqual(self.warnings, "")
+        self.assertEqual(self.recovery_points(), [week_4, week_2] + this_week[-12:] + [first, second])
+
+    def test_each_world_keeps_its_own_weeks(self):
+        for stamp in ("20261103T120000Z", "20261112T120000Z", "20261118T120000Z", "20261125T120000Z", "20261202T120000Z"):
+            self.store(stamp, world="creative")
+        for hour in range(6, 21):
+            self.store(f"20261208T{hour:02d}0000Z", world="creative")
+        before = {key: value for key, value in self.host.stored.items() if "/creative/" in key}
+        older = self.store("20261024T120000Z")
+        recent = [self.store(f"20261209T{hour:02d}0000Z") for hour in range(6, 19)]
+        newest = self.drain_at("20261209T200000Z")
+        self.assertEqual(self.recovery_points(), recent + [newest])
+        self.assertNotIn(older, self.host.stored)
+        self.assertEqual({key: value for key, value in self.host.stored.items() if "/creative/" in key}, before)
+
+
 # Where the Fabric worlds' Geyser keeps its configuration; the tests run the survival world.
 GEYSER_CONFIG = "config/Geyser-Fabric/config.yml"
 ADVERTISED = "java -Xms1024M -Xmx5120M -DgeyserAdvertiseAddresses=34.212.10.20 -jar fabric-server-launch.jar nogui"
@@ -2530,6 +2696,19 @@ class ProvisionTests(unittest.TestCase):
         self.assertFalse((self.server / "mods" / "Old.jar").exists())
         self.assertEqual(json.loads((self.server / "whitelist.json").read_text()), [JAVA])
         self.assertEqual(len(self.api.created), 1)
+
+    def test_a_replaced_host_brings_back_the_newest_archive_after_weekly_pruning(self):
+        weekends = [self.archive("20261121T150000Z", b"a weekend"), self.archive("20261128T150000Z", b"a weekend")]
+        older = self.archive("20261031T150000Z", b"long ago")
+        busy = [self.archive(f"20261209T{hour:02d}0000Z", b"a busy day") for hour in range(6, 20)]
+        newest = self.archive("20261209T200000Z", b"the last session")
+        self.host.now = lambda: datetime.datetime(2026, 12, 9, 20, 0, tzinfo=datetime.timezone.utc)
+        self.adapter().prune(self.config["backup"], "instances/survival/crafty/")
+        self.assertNotIn(older, self.host.stored)
+        self.assertTrue(all(key in self.host.stored for key in weekends + busy[1:]))
+        self.assertTrue(self.adapter().start("survival")["ready"])
+        self.assertEqual((self.server / "survival" / "level.dat").read_bytes(), b"the last session")
+        self.assertEqual(json.loads(self.marker.read_text()), {"restored": newest})
 
     def test_objects_without_a_verified_archive_fail_the_start(self):
         # A world existed here: starting a fresh one would bury it under new archives.

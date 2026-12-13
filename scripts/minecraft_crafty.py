@@ -73,6 +73,7 @@ SHARED_PROPERTIES = {"server-port", "online-mode", "white-list", "enforce-whitel
 MAX_MEMORY_GB = 5
 STATE_DIR = "state"
 KEEP_ARCHIVES = 14
+KEEP_WEEKS = 4
 STORAGE_FIELDS = ("size_bytes", "available_bytes", "used_percent")
 # Upper bounds on what the allowlist and operator actions read.
 PLAYER_FILE_LIMIT = 4096
@@ -955,13 +956,14 @@ class Adapter:
 
     def prune(self, backup: dict, prefix: str) -> None:
         present, keys = self.stored(backup, prefix)
-        # Only an archive with its checksum is a recovery point, so only those count toward the kept
-        # number. Anything older than the oldest one kept goes, with or without a checksum.
-        verified = [key for key in keys if f"{key}.sha256" in present]
-        if len(verified) <= KEEP_ARCHIVES:
+        recovery_points = [key for key in keys if f"{key}.sha256" in present]
+        if len(recovery_points) <= KEEP_ARCHIVES:
             return
-        oldest_kept = verified[-KEEP_ARCHIVES]
-        for key in (key for key in keys if key < oldest_kept):
+        oldest_recent = recovery_points[-KEEP_ARCHIVES]
+        weekly = weekly_archives(recovery_points, self.host.now())
+        for key in keys:
+            if key >= oldest_recent or key in weekly:
+                continue
             self.host.aws(backup["region"], "s3api", "delete-object", "--bucket", backup["bucket"], "--key", key)
             self.host.aws(backup["region"], "s3api", "delete-object", "--bucket", backup["bucket"], "--key", f"{key}.sha256")
 
@@ -1518,6 +1520,25 @@ class _ServerFolder:
             raise CraftyError(f"{path} could not be removed from the server folder") from exc
         finally:
             os.close(folder)
+
+
+def archive_week(key: str) -> tuple[int, int] | None:
+    try:
+        stamp = datetime.datetime.strptime(Path(key).name, "%Y%m%dT%H%M%SZ.tar.gz")
+    except ValueError:
+        return None
+    return stamp.isocalendar()[:2]
+
+
+def weekly_archives(recovery_points: list[str], now: datetime.datetime) -> set[str]:
+    today = now.astimezone(datetime.timezone.utc).date()
+    completed = {(today - datetime.timedelta(weeks=n)).isocalendar()[:2] for n in range(1, KEEP_WEEKS + 1)}
+    newest = {}
+    for key in recovery_points:
+        week = archive_week(key)
+        if week in completed:
+            newest[week] = max(key, newest.get(week, ""))
+    return set(newest.values())
 
 
 def read_private(path: Path, limit: int, name: str):
