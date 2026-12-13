@@ -57,7 +57,7 @@ func TestArchivesListsAtMostFifty(t *testing.T) {
 	}
 	w.bucket.pages = [][]s3types.Object{page}
 	list, err := w.worlds.Archives(context.Background(), "survival")
-	if err != nil || len(list.Archives) != maxArchives {
+	if err != nil || len(list.Archives) != 50 {
 		t.Fatalf("%d archives, err %v", len(list.Archives), err)
 	}
 	if newest := now.Add(-24 * time.Hour).Format("20060102T150405Z"); list.Archives[0].Name != newest+".tar.gz" {
