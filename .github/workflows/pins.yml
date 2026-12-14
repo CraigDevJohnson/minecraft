@@ -1,7 +1,5 @@
 name: Pins
 
-# The validation gate runs offline, so it can only tell that a pin is well formed. This downloads every file the
-# pinned server content names and checks its SHA-256, whenever that content changes.
 on:
   pull_request:
     paths:
@@ -14,8 +12,14 @@ on:
       - runtime/crafty/server.json
       - scripts/check_pins.py
       - .github/workflows/pins.yml
+  schedule:
+    - cron: '17 15 * * 1'
   workflow_dispatch:
     inputs:
+      readiness:
+        description: Report readiness for a Java Edition version (for example 26.4 or latest). Leave blank to check hashes only.
+        required: false
+        type: string
       modrinth_version:
         description: Print the pin for this Modrinth version id, instead of checking the pinned content
         required: false
@@ -38,11 +42,17 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Download every pinned file and check its SHA-256
-        if: ${{ inputs.modrinth_version == '' }}
-        run: python3 scripts/check_pins.py
-      - name: Print the pin for a Modrinth version
-        if: ${{ inputs.modrinth_version != '' }}
+      - name: Check pinned downloads or look up a Modrinth version
+        shell: bash
         env:
+          READINESS: ${{ inputs.readiness }}
           MODRINTH_VERSION: ${{ inputs.modrinth_version }}
-        run: python3 scripts/check_pins.py --modrinth-version "$MODRINTH_VERSION"
+        run: |
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" || -n "$READINESS" ]]; then
+            args+=("--readiness=$READINESS")
+          fi
+          if [[ -n "$MODRINTH_VERSION" ]]; then
+            args+=("--modrinth-version=$MODRINTH_VERSION")
+          fi
+          python3 scripts/check_pins.py "${args[@]}"

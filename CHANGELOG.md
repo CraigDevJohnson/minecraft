@@ -4,6 +4,10 @@ Notable changes to the family's Minecraft worlds and the tooling around them, ne
 
 ## December 2026
 
+### Added
+
+- The weekly Pins report lists which mods have a build for the next Minecraft Java release and flags new Bedrock or Java support in Geyser (#133).
+
 ### Changed
 
 - Both loaders now pin Geyser 2.12.2 build 1335 for Bedrock 26.70. Each world picks up the new jar on its first start after Deploy (refs #132).
