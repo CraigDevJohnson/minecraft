@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "revision": "mods-2026-11-13d",
+  "revision": "geyser-2026-12-14-1335",
   "crafty": {
     "image": "registry.gitlab.com/crafty-controller/crafty-4@sha256:7b6e87514259549647e15ceeaf73d238792e6d77e2c79fc744d5badc8d6e997c",
     "version": "4.11.0"
@@ -45,11 +45,11 @@
         },
         {
           "name": "geyser-fabric",
-          "version": "2.12.1",
-          "build": 1288,
+          "version": "2.12.2",
+          "build": 1335,
           "path": "mods/Geyser-Fabric.jar",
-          "url": "https://download.geysermc.org/v2/projects/geyser/versions/2.12.1/builds/1288/downloads/fabric",
-          "sha256": "b7a607e89f8608938bbccabd15a470f9b8f3f7ec4c1a6b98db27ef671cf89bb6"
+          "url": "https://download.geysermc.org/v2/projects/geyser/versions/2.12.2/builds/1335/downloads/fabric",
+          "sha256": "23eea9341597ccef0bbc42cab93a263043225c0bb304322e9e1fafcbc0d128c5"
         },
         {
           "name": "floodgate-fabric",
@@ -110,11 +110,11 @@
         },
         {
           "name": "geyser-neoforge",
-          "version": "2.12.1",
-          "build": 1288,
+          "version": "2.12.2",
+          "build": 1335,
           "path": "mods/Geyser-NeoForge.jar",
-          "url": "https://download.geysermc.org/v2/projects/geyser/versions/2.12.1/builds/1288/downloads/neoforge",
-          "sha256": "7871694f22808de7e663c78dbe8b3f296cecb4da1d868ed3bacb454eaeb0479d"
+          "url": "https://download.geysermc.org/v2/projects/geyser/versions/2.12.2/builds/1335/downloads/neoforge",
+          "sha256": "3225b602141202632fa2c1d3e158e0b0cd21ac75192d021fa938b0f6f2debeab"
         },
         {
           "name": "floodgate-neoforge",

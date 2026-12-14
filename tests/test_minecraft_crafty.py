@@ -1146,6 +1146,7 @@ class ContentTests(unittest.TestCase):
         (self.server / "config" / "Geyser-Fabric").mkdir(parents=True)
         for artifact in self.raknet["artifacts"]:
             (self.server / artifact["path"]).write_bytes(jar(artifact))
+        self.original_geyser_jar = (self.server / "mods" / "Geyser-Fabric.jar").read_bytes()
         (self.server / GEYSER_CONFIG).write_bytes(crafty._managed_file_bytes(self.raknet["managed_files"][0]))
         provisioned(self.root)
 
@@ -1321,7 +1322,7 @@ class ContentTests(unittest.TestCase):
         host.failing_downloads = {manifest["artifacts"][2]["url"]}
         with self.assertRaises(crafty.CraftyError):
             adapter.start("family")
-        self.assertEqual((self.server / "mods" / "Geyser-Fabric.jar").read_bytes(), b"geyser-fabric 2.12.1")
+        self.assertEqual((self.server / "mods" / "Geyser-Fabric.jar").read_bytes(), self.original_geyser_jar)
         self.assertEqual(self.geyser_config(), crafty._managed_file_bytes(self.raknet["managed_files"][0]))
         self.assertEqual(list((self.root / "crafty" / "staging").iterdir()), [])
         self.assertEqual(api.log, [])
@@ -1336,7 +1337,7 @@ class ContentTests(unittest.TestCase):
         host.fetch = lambda *args: (fetch(*args), setattr(api, "is_running", True))
         with self.assertRaisesRegex(crafty.CraftyError, "while its content was downloading"):
             adapter.start("family")
-        self.assertEqual((self.server / "mods" / "Geyser-Fabric.jar").read_bytes(), b"geyser-fabric 2.12.1")
+        self.assertEqual((self.server / "mods" / "Geyser-Fabric.jar").read_bytes(), self.original_geyser_jar)
         self.assertEqual(self.geyser_config(), crafty._managed_file_bytes(self.raknet["managed_files"][0]))
         self.assertEqual(api.log, [])
 
@@ -1374,7 +1375,7 @@ class ContentTests(unittest.TestCase):
         self.assertFalse(config_path.is_symlink())
         self.assertEqual(config_path.read_bytes(), crafty._managed_file_bytes(self.manifest["managed_files"][0]))
         self.assertFalse(jar_path.is_symlink())
-        self.assertEqual(jar_path.read_bytes(), b"geyser-fabric 2.12.1")
+        self.assertEqual(jar_path.read_bytes(), self.original_geyser_jar)
 
     def test_a_folder_swapped_for_a_link_fails_the_start(self):
         elsewhere = self.root / "elsewhere"

@@ -6,6 +6,7 @@ Notable changes to the family's Minecraft worlds and the tooling around them, ne
 
 ### Changed
 
+- Both loaders now pin Geyser 2.12.2 build 1335 for Bedrock 26.70. Each world picks up the new jar on its first start after Deploy (refs #132).
 - Each world keeps its 14 most recent backups plus the newest one from each of the last four completed UTC weeks. A busy day of play can no longer push every recent weekend out of the restore list. This takes effect on the next Launcher deploy (refs #124).
 
 ## November 2026
