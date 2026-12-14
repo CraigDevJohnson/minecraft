@@ -51,6 +51,25 @@ World and mod ids match `^[a-z][a-z0-9-]{0,31}$`, because they travel unquoted i
 
 Only a mod a world lists can be switched on for it. The mods list the Launcher answers carries each mod's `source`, its page on Modrinth, which the Launcher works out from the pinned `url`; the site links the mod's name to it. A Member with the site's `minecraft-admin` grant switches mods on the site; an operator can use the [Server control workflow](cloud-controls.md#the-server-control-workflow) or `task server:mod-on` and `task server:mod-off`. The Launcher keeps only the switches that differ from the defaults, in `/<resource_prefix>/launcher/mods`, and a switch applies at that world's next start. At that start the adapter downloads and checks any jar it lacks, writes the managed files of the mods that are on, and removes every other jar directly in `mods/`. A mod's own configuration under `config/` and its data in the world folder stay, so switching a mod back on brings its data back.
 
+## Check a Minecraft update
+
+Every Monday at 15:17 UTC, [Pins](https://github.com/CraigDevJohnson/minecraft/actions/workflows/pins.yml) verifies every download and reports readiness for Mojang's latest Java Edition release. To check another release, choose **Run workflow**, set `readiness` to a version such as `26.4`, and leave `modrinth_version` blank. Use `latest` for the weekly report. Leave both inputs blank for the usual SHA-256 check.
+
+To run the report locally, use `python3 scripts/check_pins.py --readiness 26.4`. Omit `26.4` to check the latest release. Neither the workflow nor the command edits the manifest.
+
+The summary lists the pinned Geyser build and the game versions [GeyserMC supports](https://geysermc.org/wiki/geyser/supported-versions/). The table shows each pin once per loader, with unknown results and blockers first. Check **required** rows first. A missing Floodgate build blocks Bedrock on that loader. For a **catalog** mod, check the world's switches and dependencies before deciding whether it can stay off.
+
+| Status | What to do |
+| --- | --- |
+| blocking | Modrinth returned no match for that file, loader, and release. Check the requested version and the mod page before ruling out an upgrade. |
+| check upstream | Check the publisher's releases directly, including the NeoForge installer for the new Java version. |
+| available | Review the newest match. Pins labels alpha and beta builds. Use the Modrinth ID in a separate run to get the file URL and checksum. |
+| unknown | Check the reported download or upstream error and rerun Pins. |
+
+Missing builds alone leave the run green. Pins fails on a bad download, an inconclusive check, or new Bedrock or Java support beyond the pinned Geyser build. A newer build with unchanged support is informational.
+
+When changing Geyser, record the build and supported versions in [client compatibility readiness](client-compatibility-readiness.md). Update the matching constants in [check_pins.py](../../scripts/check_pins.py) in the same PR. GeyserMC's support page describes current releases and does not preserve the old build's coverage.
+
 ## Add a mod
 
 A mod is added by pull request. Nothing reaches a world that is not pinned here.
