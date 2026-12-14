@@ -1,10 +1,10 @@
+# Source: CraigDevJohnson/workspace/fleet/dependabot-auto-merge.yml
 # Dependabot auto-merge. Minor and patch updates merge on their own once every
 # required check on main passes. Craig reviews the rest by hand: major
 # updates, minor updates of a 0.x dependency (which can break), updates whose
 # type Dependabot does not report, and any update while main has no
 # required status checks (auto-merge would then not wait for CI).
 # A manual update to a Dependabot branch can replace its signed commit.
-# The auto-merge job only runs on events triggered by Dependabot.
 # GitHub Actions updates are always held: they skip the auto-merge job
 # entirely, so a new action release never runs here with write access before
 # Craig has read it.
@@ -26,7 +26,7 @@ jobs:
     if: >-
       github.event.sender.login == 'dependabot[bot]' &&
       github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.repository == 'CraigDevJohnson/minecraft' &&
+      github.repository_owner == 'CraigDevJohnson' &&
       !startsWith(github.head_ref, 'dependabot/github_actions/')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -92,7 +92,12 @@ jobs:
 
   hold-actions:
     name: Hold GitHub Actions update
-    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.repository == 'CraigDevJohnson/minecraft' && startsWith(github.head_ref, 'dependabot/github_actions/') && github.event.action == 'opened'
+    if: >-
+      github.event.sender.login == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.repository_owner == 'CraigDevJohnson' &&
+      startsWith(github.head_ref, 'dependabot/github_actions/') &&
+      github.event.action == 'opened'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
