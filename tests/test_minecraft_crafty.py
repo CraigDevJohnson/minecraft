@@ -330,8 +330,11 @@ class AdapterTests(unittest.TestCase):
 
     def test_drain_blocks_starts_until_the_host_reboots(self):
         api = FakeAPI(running=True)
+        api.crash_detection = True
         adapter, host = self.adapter(api)
         adapter.host_drain()
+        self.assertEqual(api.log, ["stop_server", "settings", "patch", "settings"])
+        self.assertIs(api.crash_detection, False)
         self.assertTrue(adapter.host_status()["draining"])
         with self.assertRaises(crafty.CraftyError):
             adapter.start("family")
@@ -339,13 +342,98 @@ class AdapterTests(unittest.TestCase):
         host.boot = "boot-2"
         self.assertFalse(adapter.host_status()["draining"])
         self.assertTrue(adapter.start("family")["ready"])
+        self.assertEqual(api.patches, [{"crash_detection": False}, {"crash_detection": True}])
+        self.assertIs(api.crash_detection, True)
+
+    def pending_restart_on_storage(self, api, host):
+        # Crafty's watcher checks the current setting when it handles the crash.
+        api.crash_detection = True
+        aws = host.aws
+
+        def check_crash_then_aws(*arguments):
+            host.aws = aws
+            if api.crash_detection:
+                api.is_running = True
+            return aws(*arguments)
+
+        host.aws = check_crash_then_aws
+
+    def test_stop_disarms_a_pending_restart_before_archiving_an_already_crashed_game(self):
+        api = FakeAPI()
+        adapter, host = self.adapter(api)
+        self.pending_restart_on_storage(api, host)
+        self.assertEqual(adapter.stop("family")["backup"], "complete")
+        self.assertEqual(api.log, ["settings", "patch", "settings"])
+        self.assertEqual(api.patches, [{"crash_detection": False}])
+        self.assertFalse(api.is_running)
+        self.assertIn("instances/family/crafty/20261010T180000Z.tar.gz.sha256", host.stored)
+
+    def test_a_watcher_retires_even_if_the_reply_to_disabling_it_is_lost(self):
+        api = FakeAPI()
+        adapter, host = self.adapter(api)
+        self.archived(adapter, host)
+        key = "instances/family/crafty/20261010T180000Z.tar.gz"
+        api.crash_detection = True
+        checks = []
+        request = api.request
+
+        def lose_reply(method, path, body=None):
+            reply = request(method, path, body)
+            if method == "PATCH":
+                raise crafty.CraftyError("lost reply")
+            return reply
+
+        def tick(seconds):
+            FakeHost.sleep(host, seconds)
+            if host.monotonic() >= 30 and not checks:
+                checks.append(api.crash_detection)
+
+        host.sleep = tick
+        api.request = lose_reply
+        with self.assertRaisesRegex(crafty.CraftyError, "lost reply"):
+            adapter.restore("family", key)
+        api.request = request
+        adapter.restore("family", key)
+        self.assertTrue(adapter.start("family")["ready"])
+        self.assertEqual(checks, [False])
+        self.assertIs(api.crash_detection, True)
+        self.assertEqual(api.actions, ["start_server"])
+
+    def test_drain_requires_a_boolean_false_before_archiving(self):
+        api = FakeAPI(running=True)
+        api.crash_detection = True
+        api.patch_overrides["crash_detection"] = 0
+        adapter, host = self.adapter(api)
+        with self.assertRaisesRegex(crafty.CraftyError, "crash detection"):
+            adapter.host_drain()
+        self.assertEqual(api.log, ["stop_server", "settings", "patch", "settings"])
+        self.assertIs(api.patches[0]["crash_detection"], False)
+        self.assertEqual(host.calls, [])
+        self.assertTrue(adapter.draining())
+        api.patch_overrides.clear()
+        self.assertEqual(adapter.host_drain()["instances"]["family"]["backup"], "complete")
+        self.assertIs(api.crash_detection, False)
+        self.assertEqual(api.actions, ["stop_server"])
 
     def test_shutdown_drain_after_an_operator_stop_does_not_archive_again(self):
         api = FakeAPI(running=True)
         adapter, host = self.adapter(api)
         adapter.host_drain()
         stored = dict(host.stored)
+        barrier = self.root / "crafty" / "state" / "host-drain.json"
+        before = barrier.stat()
+        api.crash_detection = True
+        api.patch_overrides["crash_detection"] = True
+        with self.assertRaisesRegex(crafty.CraftyError, "crash detection"):
+            adapter.host_drain()
+        api.patch_overrides.clear()
         result = adapter.host_drain()
+        self.assertIs(api.crash_detection, False)
+        self.assertEqual(api.patches, [{"crash_detection": False}] * 2)
+        self.assertEqual(adapter.host_drain(), result)
+        self.assertEqual(len(api.patches), 2)
+        self.assertTrue(os.path.samestat(before, barrier.stat()))
+        self.assertEqual(sum(call[:2] == ("s3", "cp") for call in host.calls), 1)
         self.assertEqual(host.stored, stored)
         self.assertEqual(result["instances"]["family"], {"instance": "family", "application": "stopped", "backup": "complete"})
 
@@ -382,11 +470,36 @@ class AdapterTests(unittest.TestCase):
         (folder / "stray.txt").write_bytes(b"x")
         result = adapter.restore("family", key)
         self.assertEqual((folder / "level.dat").read_bytes(), b"first session")
-        self.assertEqual(api.log, ["stop_server"])
+        self.assertEqual(api.log, ["stop_server", "settings", "patch", "settings", "settings"])
         self.assertFalse(api.is_running)
         self.assertFalse((folder / "stray.txt").exists())
         self.assertEqual(result["restored"], key)
         self.assertEqual((Path(result["replaced"]) / "level.dat").read_bytes(), b"corrupted")
+
+    def test_restore_disarms_a_pending_restart_before_reading_the_archive(self):
+        folder = self.played_server()
+        api = FakeAPI(running=True)
+        adapter, host = self.adapter(api)
+        self.archived(adapter, host)
+        (folder / "level.dat").write_bytes(b"current")
+        adapter.manifest = content_manifest()
+        api.command = "custom launch"
+        api.log.clear()
+        host.calls.clear()
+        self.pending_restart_on_storage(api, host)
+        key = "instances/family/crafty/20261010T180000Z.tar.gz"
+        api.patch_overrides["crash_detection"] = True
+        with self.assertRaisesRegex(crafty.CraftyError, "crash detection"):
+            adapter.restore("family", key)
+        self.assertEqual(host.calls, [])
+        self.assertEqual((folder / "level.dat").read_bytes(), b"current")
+        api.patch_overrides.clear()
+        adapter.restore("family", key)
+        self.assertEqual(api.log, ["settings", "patch", "settings"] * 2)
+        self.assertEqual(api.patches, [{"crash_detection": False}] * 2)
+        self.assertEqual(api.command, "custom launch")
+        self.assertFalse(api.is_running)
+        self.assertEqual((folder / "level.dat").read_bytes(), b"first session")
 
     def test_restore_reads_the_checksum_older_archives_keep_in_metadata(self):
         folder = self.played_server()
@@ -402,10 +515,12 @@ class AdapterTests(unittest.TestCase):
     def test_restore_refuses_a_running_server_a_bad_checksum_or_a_foreign_key(self):
         folder = self.played_server()
         api = FakeAPI(running=True)
+        api.crash_detection = True
         adapter, host = self.adapter(api)
         key = "instances/family/crafty/20261010T180000Z.tar.gz"
         with self.assertRaisesRegex(crafty.CraftyError, "stop the server"):
             adapter.restore("family", key)  # still running
+        self.assertEqual(api.log, [])
         self.archived(adapter, host)
         (folder / "level.dat").write_bytes(b"current")
         with self.assertRaisesRegex(crafty.CraftyError, "this instance's archives"):
@@ -416,6 +531,23 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual((folder / "level.dat").read_bytes(), b"current")
         self.assertEqual(list((self.root / "crafty" / "staging").glob("restore-*")), [])
 
+    def test_a_game_visible_only_on_the_host_keeps_its_watcher(self):
+        api = FakeAPI()
+        adapter, host = self.adapter(api)
+        self.archived(adapter, host)
+        host.calls.clear()
+        host.now = lambda: datetime.datetime(2026, 10, 10, 19, 0, tzinfo=datetime.timezone.utc)
+        api.crash_detection = True
+        info = self.played_server().stat()
+        host.working.add((info.st_dev, info.st_ino))
+        with self.assertRaises(crafty.CraftyError):
+            adapter.restore("family", "instances/family/crafty/20261010T180000Z.tar.gz")
+        self.assertEqual(host.calls, [])
+        with self.assertRaises(crafty.CraftyError):
+            adapter.stop("family")
+        self.assertEqual(api.patches, [])
+        self.assertEqual(host.calls, [])
+
     def test_retried_drain_archives_a_server_that_has_no_recorded_state(self):
         self.played_server()
         api = FakeAPI()  # already stopped: the first drain was interrupted after Crafty's UI session
@@ -423,6 +555,37 @@ class AdapterTests(unittest.TestCase):
         crafty.write_durably(self.root / "crafty" / "state" / "host-drain.json", {"boot_id": "boot-1"})
         self.assertEqual(adapter.host_drain()["instances"]["family"]["backup"], "complete")
         self.assertEqual(sum(call[:2] == ("s3", "cp") for call in host.calls), 1)
+
+    def test_a_restart_already_in_flight_blocks_stop_restore_and_repeat_drain(self):
+        folder = self.played_server()
+        api = FakeAPI(running=True)
+        adapter, host = self.adapter(api)
+        adapter.host_drain()
+        stored = dict(host.stored)
+        host.now = lambda: datetime.datetime(2026, 10, 10, 19, 0, tzinfo=datetime.timezone.utc)
+        request = api.request
+
+        def restart_during_patch(method, path, *args):
+            if method == "PATCH":
+                # The watcher committed to a restart just before the PATCH. Stats and the port still look down.
+                info = folder.stat()
+                host.working.add((info.st_dev, info.st_ino))
+            return request(method, path, *args)
+
+        api.request = restart_during_patch
+        key = "instances/family/crafty/20261010T180000Z.tar.gz"
+        for action, args in ((adapter.host_drain, ()), (adapter.stop, ("family",)), (adapter.restore, ("family", key))):
+            with self.subTest(action=action.__name__):
+                api.crash_detection = True
+                host.calls.clear()
+                host.working.clear()
+                host.boot = "boot-1" if action == adapter.host_drain else "boot-2"
+                with self.assertRaises(crafty.CraftyError):
+                    action(*args)
+                self.assertIs(api.crash_detection, False)
+                self.assertEqual(host.calls, [])
+                self.assertEqual(host.stored, stored)
+                self.assertEqual((folder / "level.dat").read_bytes(), b"first session")
 
     def test_an_upload_that_cannot_be_verified_is_removed_from_s3(self):
         self.played_server()
@@ -669,8 +832,14 @@ class AdapterTests(unittest.TestCase):
                 adapter, host = self.adapter(api)
                 self.archived(adapter, host)
                 if case == "only the host sees it":
-                    info = folder.stat()
-                    host.working.add((info.st_dev, info.st_ino))
+                    download = host.download
+
+                    def started_during_download(*arguments):
+                        download(*arguments)
+                        info = folder.stat()
+                        host.working.add((info.st_dev, info.st_ino))
+
+                    host.download = started_during_download
                 else:
                     unchanged = adapter.unchanged
 
@@ -844,6 +1013,24 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(adapter.backup_state("family"), "failed")
         self.assertEqual(host.stored, {})  # the doubtful upload is not left as a recovery point
 
+    def test_a_game_process_during_upload_prevents_a_recovery_point_even_before_stats_catch_up(self):
+        folder = self.played_server()
+        api = FakeAPI()
+        api.crash_detection = True
+        adapter, host = self.adapter(api)
+        upload = host.upload
+
+        def upload_then_started(*arguments):
+            upload(*arguments)
+            info = folder.stat()
+            host.working.add((info.st_dev, info.st_ino))
+
+        host.upload = upload_then_started
+        with self.assertRaisesRegex(crafty.CraftyError, "changed while it was being archived"):
+            adapter.host_drain()
+        self.assertEqual(adapter.backup_state("family"), "failed")
+        self.assertEqual(host.stored, {})
+
     def test_failed_prune_keeps_the_verified_backup(self):
         api = FakeAPI(running=True)
         adapter, host = self.adapter(api)
@@ -871,9 +1058,11 @@ class AdapterTests(unittest.TestCase):
 
     def test_server_that_never_stops_is_not_archived(self):
         api = FakeAPI(running=True, stop_after=10_000)
+        api.crash_detection = True
         adapter, host = self.adapter(api)
         with self.assertRaises(crafty.CraftyError):
             adapter.host_drain()
+        self.assertEqual(api.log, ["stop_server"])
         self.assertFalse(host.stored)
 
     def test_prune_keeps_the_newest_archives(self):
