@@ -92,7 +92,7 @@ jobs:
             printf '::add-mask::%s\n' "$player"
           fi
       - name: Obtain the server control role's credentials
-        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ vars.AWS_SERVER_CONTROL_ROLE_ARN }}
           aws-region: us-west-2
