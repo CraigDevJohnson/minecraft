@@ -76,6 +76,16 @@ Then the launcher stops EC2 and parks DNS. If the archive fails, EC2 is not stop
 
 The archive matters: the world lives on its host's root disk, which goes when the host is replaced, so the newest archive is the only copy that outlives the host.
 
+## When the game crashes
+
+When the launcher starts a world, the adapter turns on Crafty's crash detection if needed. If Crafty does not keep the setting, the start fails.
+
+Crafty checks the game process every 30 seconds. After a crash it tries up to four consecutive restarts using the mods and allowlist already on disk. A check that finds the game running resets the count. Crafty treats exit code 0 as a clean exit.
+
+When Crafty stops a running game, it removes the watcher first. If the game has already crashed, a restart can still be pending. Before forcing a stop or restoring an archive, wait for the world to return to `ready` or for Crafty's log to say `not restarting` for this crash. Allow time for the game to boot between checks.
+
+If the world stays in `maintenance` after those retries, confirm nobody is playing. In the [Server control workflow](cloud-controls.md#the-server-control-workflow), choose `stop` and tick `nobody_playing` to force a stop. Wait for `stopped`, then start the world again.
+
 ## How players join
 
 Each world has its own address: `survival.<the public hostname>`, `creative.<the public hostname>` and `adventure.<the public hostname>`. A player adds each world they play as its own server, and changes world by joining another one. The `/minecraft` page shows each world's address while it is ready.

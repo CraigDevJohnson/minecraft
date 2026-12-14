@@ -58,8 +58,9 @@ class FakeAPI:
         self.console = []
         self.on_console = None
         self.command = "java -Xms1024M -Xmx5120M -jar fabric-server-launch.jar nogui"
+        self.crash_detection = False
         self.patches = []
-        self.keeps_patches = True
+        self.patch_overrides = {}
         self.log = []
 
     def request(self, method, path, body=None, text=None):
@@ -94,12 +95,15 @@ class FakeAPI:
             self.pending = (action, self.start_after if action == "start_server" else self.stop_after)
             return {"status": "ok"}
         if path == f"/api/v2/servers/{SERVER_ID}" and method == "GET":
-            return {"status": "ok", "data": {"server_id": SERVER_ID, "execution_command": self.command}}
+            self.log.append("settings")
+            return {"status": "ok", "data": {"server_id": SERVER_ID, "execution_command": self.command,
+                                             "crash_detection": self.crash_detection}}
         if path == f"/api/v2/servers/{SERVER_ID}" and method == "PATCH":
             self.patches.append(body)
             self.log.append("patch")
-            if self.keeps_patches:
-                self.command = body["execution_command"]
+            stored = body | self.patch_overrides
+            self.command = stored.get("execution_command", self.command)
+            self.crash_detection = stored.get("crash_detection", self.crash_detection)
             return {"status": "ok"}
         raise AssertionError(path)
 
@@ -257,15 +261,38 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(result["backup"], "pending")
         self.assertEqual(result["storage"]["used_percent"], 40)
 
+    def test_start_without_a_manifest_enables_crash_detection_and_leaves_the_command_alone(self):
+        api = FakeAPI()
+        api.command = "custom launch"
+        adapter, _ = self.adapter(api)
+        adapter.start("family")
+        self.assertEqual(api.patches, [{"crash_detection": True}])
+        self.assertEqual(api.log, ["settings", "patch", "settings", "start_server"])
+        self.assertEqual(api.command, "custom launch")
+        api.is_running = False
+        api.log.clear()
+        adapter.start("family")
+        self.assertEqual(api.log, ["settings", "start_server"])
+
+    def test_start_requires_crafty_to_keep_crash_detection_as_a_boolean(self):
+        api = FakeAPI()
+        api.crash_detection = 1
+        api.patch_overrides["crash_detection"] = 1
+        adapter, _ = self.adapter(api)
+        with self.assertRaisesRegex(crafty.CraftyError, "crash detection"):
+            adapter.start("family")
+        self.assertEqual(api.log, ["settings", "patch", "settings"])
+        self.assertIs(api.patches[0]["crash_detection"], True)
+
     def test_start_waits_for_crafty_to_boot(self):
         api = FakeAPI()
         original, attempts = api.request, []
 
-        def request(method, path):
+        def request(method, path, *rest):
             attempts.append(path)
             if len(attempts) < 3:
                 raise crafty.CraftyError("Crafty API GET request failed")
-            return original(method, path)
+            return original(method, path, *rest)
 
         api.request = request
         adapter, _ = self.adapter(api)
@@ -275,7 +302,7 @@ class AdapterTests(unittest.TestCase):
         api = FakeAPI(running=True)
         adapter, _ = self.adapter(api)
         adapter.start("family")
-        self.assertEqual(api.actions, [])
+        self.assertEqual(api.log, [])
 
     def test_start_times_out_without_reporting_ready(self):
         api = FakeAPI(start_after=10_000)
@@ -347,6 +374,7 @@ class AdapterTests(unittest.TestCase):
     def test_restore_replaces_the_server_folder_with_a_verified_archive(self):
         folder = self.played_server()
         api = FakeAPI(running=True)
+        api.crash_detection = True
         adapter, host = self.adapter(api)
         self.archived(adapter, host)
         key = "instances/family/crafty/20261010T180000Z.tar.gz"
@@ -354,6 +382,8 @@ class AdapterTests(unittest.TestCase):
         (folder / "stray.txt").write_bytes(b"x")
         result = adapter.restore("family", key)
         self.assertEqual((folder / "level.dat").read_bytes(), b"first session")
+        self.assertEqual(api.log, ["stop_server"])
+        self.assertFalse(api.is_running)
         self.assertFalse((folder / "stray.txt").exists())
         self.assertEqual(result["restored"], key)
         self.assertEqual((Path(result["replaced"]) / "level.dat").read_bytes(), b"corrupted")
@@ -1177,7 +1207,8 @@ class ContentTests(unittest.TestCase):
         for port in ('"25565:25565/tcp"', '"19132:19132/udp"', '"19132:19132/tcp"', '"19133:19133/udp"', '"127.0.0.1:8443:8443/tcp"'):
             self.assertIn(port, compose)
         self.assertEqual(api.command, ADVERTISED)
-        self.assertEqual(api.log, ["patch", "start_server"])
+        self.assertEqual(api.patches, [{"execution_command": ADVERTISED, "crash_detection": True}])
+        self.assertEqual(api.log, ["settings", "patch", "settings", "start_server"])
         # The jars already match, so nothing is downloaded.
         self.assertEqual(self.changes(host), [("imds",), ("compose", "write"), ("compose", "up")])
 
@@ -1190,15 +1221,17 @@ class ContentTests(unittest.TestCase):
         api.log.clear()
         adapter.start("family")
         self.assertEqual(self.changes(host), [("imds",)])
-        self.assertEqual(api.log, ["start_server"])
+        self.assertEqual(api.log, ["settings", "start_server"])
         self.assertEqual((self.server / GEYSER_CONFIG).stat().st_ino, config_inode)
 
     def test_a_new_address_replaces_the_one_crafty_launched_with(self):
         api = FakeAPI()
+        api.crash_detection = True
         api.command = "java -Xms1024M -Xmx5120M -DgeyserAdvertiseAddresses=34.1.2.3 -jar fabric-server-launch.jar nogui"
         adapter, api, host = self.adapter(api)
         adapter.start("family")
         self.assertEqual(api.command, ADVERTISED)
+        self.assertEqual(api.patches, [{"execution_command": ADVERTISED}])
 
     def test_a_failed_address_lookup_refuses_the_start_and_changes_nothing(self):
         adapter, api, host = self.adapter()
@@ -1471,10 +1504,20 @@ class ContentTests(unittest.TestCase):
 
     def test_crafty_must_keep_the_new_launch_command(self):
         api = FakeAPI()
-        api.keeps_patches = False
+        api.patch_overrides["execution_command"] = api.command
         adapter, api, host = self.adapter(api)
-        with self.assertRaises(crafty.CraftyError):
+        with self.assertRaisesRegex(crafty.CraftyError, "launch command"):
             adapter.start("family")
+        self.assertIs(api.crash_detection, True)
+        self.assertEqual(api.actions, [])
+
+    def test_a_launch_command_change_must_leave_crash_detection_on(self):
+        adapter, api, _ = self.adapter()
+        api.crash_detection = True
+        api.patch_overrides["crash_detection"] = False
+        with self.assertRaisesRegex(crafty.CraftyError, "crash detection"):
+            adapter.start("family")
+        self.assertEqual(api.patches, [{"execution_command": ADVERTISED}])
         self.assertEqual(api.actions, [])
 
     def test_a_running_server_keeps_its_content(self):
@@ -1630,7 +1673,7 @@ class ContentTests(unittest.TestCase):
         code, answer, api, host = self.cli_start()
         self.assertEqual(code, 0)
         self.assertEqual((answer["instance"], answer["application"], answer["ready"]), ("survival", "running", True))
-        self.assertEqual(api.log, ["patch", "start_server"])
+        self.assertEqual(api.log, ["settings", "patch", "settings", "start_server"])
 
     def plugins(self) -> list:
         return sorted(path.name for path in (self.server / "mods").iterdir() if path.suffix == ".jar")
@@ -2661,6 +2704,9 @@ class ProvisionTests(unittest.TestCase):
         self.assertFalse(self.creds.exists())
         # One server named for the world, created from the staged content, which is then cleared away.
         (body,) = self.api.created
+        self.assertIs(body["crash_detection"], True)
+        self.assertIs(self.api.crash_detection, True)
+        self.assertEqual(self.api.log, ["settings", "patch", "settings", "start_server"])
         imported = body["minecraft_java_create_data"]["import_server_create_data"]
         self.assertEqual((body["name"], imported["archive_name"], imported["mem_max"], imported["server_properties_port"]),
                          ("survival", "survival.zip", 5, 25565))
@@ -2680,6 +2726,19 @@ class ProvisionTests(unittest.TestCase):
         self.adapter().start("survival")
         self.assertNotIn(("service", "start"), self.host.calls)
         self.assertEqual(len(self.api.created), 1)
+
+    def test_a_retry_after_import_repairs_only_the_setting_crafty_dropped(self):
+        self.api.patch_overrides["crash_detection"] = False
+        with self.assertRaisesRegex(crafty.CraftyError, "crash detection"):
+            self.adapter().start("survival")
+        self.assertEqual(self.api.command, ADVERTISED)
+        self.assertEqual(self.api.log, ["settings", "patch", "settings"])
+        self.api.patch_overrides.clear()
+        self.api.log.clear()
+        self.adapter().start("survival")
+        self.assertEqual(len(self.api.created), 1)
+        self.assertEqual(self.api.patches[-1], {"crash_detection": True})
+        self.assertEqual(self.api.log, ["settings", "patch", "settings", "start_server"])
 
     def test_a_replaced_host_brings_back_the_newest_archive_with_its_checksum(self):
         self.archive("20261009T180000Z", b"an earlier session")

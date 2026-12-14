@@ -490,10 +490,11 @@ class Adapter:
             if (self.server_dir(server) / self.manifest["jar"]).is_file() and not self._importing(server):
                 raise CraftyError(f"Crafty already has a server named {settings['server_name']}")
             return self._await_import(instance, server)
+        # Crafty 4.11.0 leaves crash detection off on import, so even the first start must check it.
         created = self.api.request("POST", "/api/v2/servers", {
             "name": settings["server_name"], "roles": [], "monitoring_type": "minecraft_java",
             "minecraft_java_monitoring_data": {"host": "127.0.0.1", "port": settings["java_port"]},
-            "create_type": "minecraft_java",
+            "create_type": "minecraft_java", "crash_detection": True,
             "minecraft_java_create_data": {"create_type": "import_server", "import_server_create_data": {
                 "archive_name": archive_name, "archive_internal_path": "", "jarfile": self.manifest["jar"],
                 "mem_min": 1, "mem_max": max_memory_gb, "server_properties_port": settings["java_port"]}},
@@ -726,8 +727,7 @@ class Adapter:
         server = self.server(instance)
         port = self.config["instances"][instance]["java_port"]
         if not self.running(server):
-            if self.manifest is not None:
-                server = self.apply_content(instance, server)
+            server = self.prepare_server(instance, server)
             if allowlist is not None:
                 self.apply_allowlist(server, allowlist)
             if operators is not None:
@@ -989,20 +989,19 @@ class Adapter:
 
     # Pinned server content (docs/adr/0008-the-adapter-applies-the-pinned-server-content.md) ----
 
-    def apply_content(self, instance: str, server: dict) -> dict:
-        """Bring the stopped server to the manifest: its jars and managed files, Crafty's published ports, and the
-        launch command's NetherNet address. Answers the server as Crafty reports it afterwards."""
-        # A NetherNet start needs the host's address; without it nothing changes and the start fails.
-        address = self.host.public_ipv4() if bedrock_transport(self.manifest) == "both" else None
-        self.apply_files(instance, server)
-        if self.apply_compose():
-            # Docker recreated Crafty's container to publish the new ports; its API answers before it lists the server.
-            self.wait(lambda: self.listed(instance), self.timeouts["start"], "Crafty did not come back after its ports changed")
-            server = self.server(instance)
-            if self.running(server):
-                raise CraftyError("the server started while Crafty restarted; stop it, then start it again")
-        self.apply_launch_command(server, address)
-        # A server started from Crafty meanwhile runs the previous launch command, with a stale or no address.
+    def prepare_server(self, instance: str, server: dict) -> dict:
+        address = None
+        if self.manifest is not None:
+            # A NetherNet start needs the host's address; without it nothing changes and the start fails.
+            address = self.host.public_ipv4() if bedrock_transport(self.manifest) == "both" else None
+            self.apply_files(instance, server)
+            if self.apply_compose():
+                # Docker recreated Crafty's container to publish the new ports; its API answers before it lists the server.
+                self.wait(lambda: self.listed(instance), self.timeouts["start"], "Crafty did not come back after its ports changed")
+                server = self.server(instance)
+                if self.running(server):
+                    raise CraftyError("the server started while Crafty restarted; stop it, then start it again")
+        self.apply_start_settings(server, address)
         if self.running(server):
             raise CraftyError("the server started while its content was being applied; stop it, then start it again")
         return server
@@ -1103,19 +1102,29 @@ class Adapter:
         write_durably(record, wanted)
         return True
 
-    def apply_launch_command(self, server: dict, address: str | None) -> None:
-        """Have Crafty launch the server with the host's current NetherNet address, or with none for RakNet alone."""
+    def apply_start_settings(self, server: dict, address: str | None) -> None:
         path = f"/api/v2/servers/{server['server_id']}"
-        current = self.api.request("GET", path).get("data")
-        current = current.get("execution_command") if isinstance(current, dict) else None
-        if not isinstance(current, str):
-            raise CraftyError("Crafty did not report the server's launch command")
-        wanted = launch_command(current, address, self.manifest["jar"])
-        if wanted == current:
+        settings = self.api.request("GET", path).get("data")
+        if not isinstance(settings, dict):
+            raise CraftyError("Crafty did not report the server's settings")
+        changes = {}
+        if settings.get("crash_detection") is not True:
+            changes["crash_detection"] = True
+        wanted_command = None
+        if self.manifest is not None:
+            current = settings.get("execution_command")
+            if not isinstance(current, str):
+                raise CraftyError("Crafty did not report the server's launch command")
+            wanted_command = launch_command(current, address, self.manifest["jar"])
+            if wanted_command != current:
+                changes["execution_command"] = wanted_command
+        if not changes:
             return
-        self.api.request("PATCH", path, {"execution_command": wanted})
+        self.api.request("PATCH", path, changes)
         stored = self.api.request("GET", path).get("data")
-        if not isinstance(stored, dict) or stored.get("execution_command") != wanted:
+        if not isinstance(stored, dict) or stored.get("crash_detection") is not True:
+            raise CraftyError("Crafty did not keep crash detection enabled")
+        if wanted_command is not None and stored.get("execution_command") != wanted_command:
             raise CraftyError("Crafty did not keep the server's new launch command")
 
     # Allowlist ------------------------------------------------------------------------------
