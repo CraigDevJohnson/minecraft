@@ -78,11 +78,13 @@ The archive matters: the world lives on its host's root disk, which goes when th
 
 ## When the game crashes
 
-When the launcher starts a world, the adapter turns on Crafty's crash detection if needed. If Crafty does not keep the setting, the start fails.
+Before starting a stopped game, the adapter turns on Crafty's crash detection if needed. If Crafty does not keep the setting, the start fails. A start request for a running game changes nothing.
 
 Crafty checks the game process every 30 seconds. After a crash it tries up to four consecutive restarts using the mods and allowlist already on disk. A check that finds the game running resets the count. Crafty treats exit code 0 as a clean exit.
 
-When Crafty stops a running game, it removes the watcher first. If the game has already crashed, a restart can still be pending. Before forcing a stop or restoring an archive, wait for the world to return to `ready` or for Crafty's log to say `not restarting` for this crash. Allow time for the game to boot between checks.
+On a normal stop, Crafty removes the watcher before it tells the game to stop. If the game already crashed, a restart can still be pending. Before archiving or restoring, the adapter turns off crash detection and verifies the setting. If verification fails or the game starts again, the operation fails. The next start turns detection back on.
+
+When a stop or restore turns detection off and the host will stay up, the adapter allows 35 seconds for the old watcher to retire. A host drain skips that wait because it blocks starts until the host reboots.
 
 If the world stays in `maintenance` after those retries, confirm nobody is playing. In the [Server control workflow](cloud-controls.md#the-server-control-workflow), choose `stop` and tick `nobody_playing` to force a stop. Wait for `stopped`, then start the world again.
 

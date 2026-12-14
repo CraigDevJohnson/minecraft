@@ -74,6 +74,8 @@ MAX_MEMORY_GB = 5
 STATE_DIR = "state"
 KEEP_ARCHIVES = 14
 KEEP_WEEKS = 4
+CRASH_CHECK_SECONDS = 30
+POLL_SECONDS = 5
 STORAGE_FIELDS = ("size_bytes", "available_bytes", "used_percent")
 # Upper bounds on what the allowlist and operator actions read.
 PLAYER_FILE_LIMIT = 4096
@@ -617,14 +619,14 @@ class Adapter:
     # Drain barrier: once a drain starts, no session may start again until the host reboots,
     # so a caller that drained can stop EC2 without racing a new start.
 
-    def draining(self) -> bool:
+    def draining(self, *, if_unreadable: bool = True) -> bool:
         try:
             state = json.loads((self.root / "crafty" / STATE_DIR / "host-drain.json").read_text())
         except FileNotFoundError:
             return False
         except (OSError, ValueError):
-            return True
-        return not isinstance(state, dict) or state.get("boot_id") == self.host.boot_id()
+            return if_unreadable
+        return state.get("boot_id") == self.host.boot_id() if isinstance(state, dict) else if_unreadable
 
     def lifecycle(self):
         return self.host.lock(self.root / "crafty" / STATE_DIR / "lifecycle.lock")
@@ -636,7 +638,7 @@ class Adapter:
         while not predicate():
             if self.host.monotonic() >= deadline:
                 raise CraftyError(failure)
-            self.host.sleep(5)
+            self.host.sleep(POLL_SECONDS)
 
     def status(self, instance: str) -> dict:
         if not self.provisioned(instance).exists():
@@ -743,18 +745,32 @@ class Adapter:
         with self.lifecycle():
             return self._stop(instance)
 
-    def _stop(self, instance: str) -> dict:
+    def stopped(self, instance: str, server: dict) -> bool:
+        # Crafty's stats can lag a restart. The game works in its folder before it answers on the Java port.
+        folder = self.server_dir(server)
+        port = self.config["instances"][instance]["java_port"]
+        return not (self.running(server) or self.host.port_open(port) or (folder.exists() and self.host.works_in(folder)))
+
+    def _stop(self, instance: str, *, repeat_drain: bool = False) -> dict:
         if not self.provisioned(instance).exists():
             # Nothing to archive, and a server created but not yet restored must never become the newest archive.
             return {"instance": instance, "application": "stopped", "backup": "not-required"}
         server = self.server(instance)
-        port = self.config["instances"][instance]["java_port"]
-        if self.running(server):
+        was_running = self.running(server)
+        if was_running:
             self.action(server, "stop_server")
-        self.wait(lambda: not self.running(server) and not self.host.port_open(port), self.timeouts["stop"],
+        self.wait(lambda: self.stopped(instance, server), self.timeouts["stop"],
                   "the server did not stop; inspect its Crafty console")
-        # Always archive: the server may also have been started and stopped from the Crafty UI,
-        # so the only safe evidence that the latest play is stored is a fresh archive.
+        # Crafty removes the watcher on a normal stop only while detection is enabled. If the game crashed
+        # first, the pending watcher checks the setting again before it restarts the game.
+        self.apply_server_settings(server, crash_detection=False)
+        # EC2 shutdown repeats the operator's drain. Only an unchanged folder rules out play from Crafty's UI.
+        reuse = repeat_drain and not was_running and self.backup_state(instance) == "complete" and self.unchanged(instance)
+        if not self.stopped(instance, server):
+            raise CraftyError("the server restarted during the stop; repeat the stop")
+        result = {"instance": instance, "application": "stopped", "backup": "complete"}
+        if reuse:
+            return result
         try:
             source = self.server_dir(server)
             before = fingerprint(source) if source.is_dir() and not source.is_symlink() else None
@@ -762,12 +778,12 @@ class Adapter:
             # inconsistent and the session must not be cut off, so the stop fails and is repeated.
             # The check runs before the upload gets its checksum, so it never becomes a recovery point.
             stored = self.archive(instance, server,
-                                  settled=lambda: not self.running(server) and fingerprint(source) == before)
+                                  settled=lambda: fingerprint(source) == before and self.stopped(instance, server))
         except Exception:
             self.record(instance, backup="failed", boot_id=self.host.boot_id())
             raise
         self.record(instance, backup="complete", **stored, boot_id=self.host.boot_id(), fingerprint=before)
-        return {"instance": instance, "application": "stopped", "backup": "complete"}
+        return result
 
     def unchanged(self, instance: str) -> bool:
         """Whether the stopped server folder is exactly as it was when its last archive was stored."""
@@ -798,8 +814,11 @@ class Adapter:
         # The launcher restores right after an EC2 start, while Crafty's container may still be booting.
         self.wait(self.api_ready, self.timeouts["start"], "Crafty's API did not come up; check minecraft-crafty.service")
         server = self.server(instance)
-        if self.running(server):
+        if not self.stopped(instance, server):
             raise CraftyError("stop the server before restoring it")
+        self.apply_server_settings(server, crash_detection=False)
+        if not self.stopped(instance, server):
+            raise CraftyError("the server was started during the restore; stop it and restore again")
         target, backup = self.server_dir(server), self.config["backup"]
         staging = self.root / "crafty" / "staging"
         staging.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -845,7 +864,7 @@ class Adapter:
             # Crafty's own UI could have started the server while the archive unpacked, or while the check above
             # read the world, so this is the last look before the swap. Crafty reports a start only once it has
             # sampled the game's CPU for half a second, so the host is asked too: a game works in its folder.
-            if self.running(server) or (target.exists() and self.host.works_in(target)):
+            if not self.stopped(instance, server):
                 raise CraftyError("the server was started during the restore; stop it and restore again")
             replaced = None
             if target.exists():
@@ -865,7 +884,7 @@ class Adapter:
             # launcher's 200 bytes with the longest instance name.
             if replaced is not None:
                 try:
-                    started = self.host.works_in(replaced) or self.running(server)
+                    started = self.host.works_in(replaced) or not self.stopped(instance, server)
                 except (CraftyError, OSError):
                     started = True
                 if started:
@@ -973,18 +992,10 @@ class Adapter:
 
     def host_drain(self) -> dict:
         with self.lifecycle():
-            if self.draining():
-                # The operator's stop already drained this boot; EC2's shutdown runs the drain again.
-                # Archive only if something has run since, so one session is not stored twice.
-                current = {name: self.status(name) for name in sorted(self.config["instances"])}
-                # A session run from Crafty's own UI bypasses this adapter's state, so only a folder
-                # that is exactly as archived counts. Missing state proves nothing and is archived.
-                if all(value["application"] == "stopped" and value["backup"] == "complete" and self.unchanged(name)
-                       for name, value in current.items()):
-                    return {"draining": True, "instances": {name: {key: value[key] for key in ("instance", "application", "backup")}
-                                                            for name, value in current.items()}}
-            write_durably(self.root / "crafty" / STATE_DIR / "host-drain.json", {"boot_id": self.host.boot_id()})
-            results = {name: self._stop(name) for name in sorted(self.config["instances"])}
+            repeat = self.draining(if_unreadable=False)
+            if not repeat:
+                write_durably(self.root / "crafty" / STATE_DIR / "host-drain.json", {"boot_id": self.host.boot_id()})
+            results = {name: self._stop(name, repeat_drain=repeat) for name in sorted(self.config["instances"])}
         return {"draining": True, "instances": results}
 
     # Pinned server content (docs/adr/0008-the-adapter-applies-the-pinned-server-content.md) ----
@@ -1001,7 +1012,8 @@ class Adapter:
                 server = self.server(instance)
                 if self.running(server):
                     raise CraftyError("the server started while Crafty restarted; stop it, then start it again")
-        self.apply_start_settings(server, address)
+        self.apply_server_settings(server, crash_detection=True, address=address,
+                                   jar=self.manifest["jar"] if self.manifest is not None else None)
         if self.running(server):
             raise CraftyError("the server started while its content was being applied; stop it, then start it again")
         return server
@@ -1102,28 +1114,35 @@ class Adapter:
         write_durably(record, wanted)
         return True
 
-    def apply_start_settings(self, server: dict, address: str | None) -> None:
+    def apply_server_settings(self, server: dict, *, crash_detection: bool, address: str | None = None,
+                              jar: str | None = None) -> None:
         path = f"/api/v2/servers/{server['server_id']}"
         settings = self.api.request("GET", path).get("data")
         if not isinstance(settings, dict):
             raise CraftyError("Crafty did not report the server's settings")
         changes = {}
-        if settings.get("crash_detection") is not True:
-            changes["crash_detection"] = True
+        if settings.get("crash_detection") is not crash_detection:
+            changes["crash_detection"] = crash_detection
         wanted_command = None
-        if self.manifest is not None:
+        if jar is not None:
             current = settings.get("execution_command")
             if not isinstance(current, str):
                 raise CraftyError("Crafty did not report the server's launch command")
-            wanted_command = launch_command(current, address, self.manifest["jar"])
+            wanted_command = launch_command(current, address, jar)
             if wanted_command != current:
                 changes["execution_command"] = wanted_command
         if not changes:
             return
-        self.api.request("PATCH", path, changes)
+        try:
+            self.api.request("PATCH", path, changes)
+        finally:
+            # Crafty 4.11 retires the watcher on its next check. A start on this boot reuses its job ID.
+            # The PATCH can take effect even if the reply is lost.
+            if not crash_detection and not self.draining():
+                self.host.sleep(CRASH_CHECK_SECONDS + POLL_SECONDS)
         stored = self.api.request("GET", path).get("data")
-        if not isinstance(stored, dict) or stored.get("crash_detection") is not True:
-            raise CraftyError("Crafty did not keep crash detection enabled")
+        if not isinstance(stored, dict) or stored.get("crash_detection") is not crash_detection:
+            raise CraftyError(f"Crafty did not keep crash detection {'enabled' if crash_detection else 'disabled'}")
         if wanted_command is not None and stored.get("execution_command") != wanted_command:
             raise CraftyError("Crafty did not keep the server's new launch command")
 
