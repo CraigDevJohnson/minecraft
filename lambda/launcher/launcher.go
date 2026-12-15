@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"regexp"
 	"strconv"
@@ -32,7 +33,8 @@ const (
 )
 
 const (
-	javaPort = 25565
+	javaPort           = 25565
+	diskWarningPercent = 80
 	// remoteCommand is the same host interface the idle stop uses.
 	remoteCommand = "/usr/local/sbin/minecraft-instance --config /etc/minecraft/operator.json"
 	// startDeadline bounds a start this function began. A start still unfinished after it is reported failed,
@@ -141,6 +143,7 @@ type Endpoint struct {
 // Launcher runs one world. It reports the world's state to the site and the operator's workflow, and starts,
 // stops and restores its host and game the way the workstation and host commands do.
 type Launcher struct {
+	Log    *slog.Logger
 	Config Config
 	EC2    EC2API
 	SSM    SSMAPI
@@ -540,11 +543,11 @@ func (l *Launcher) FinishStart(ctx context.Context) error {
 	if err := l.waitSSM(ctx); err != nil {
 		return l.fail(ctx, session, err)
 	}
-	kept, err := l.startGame(ctx)
+	started, err := l.startGame(ctx)
 	if err != nil {
 		return l.fail(ctx, session, err)
 	}
-	session.KeptArchive = kept
+	session.KeptArchive = started.keptArchive
 	session.Phase = Ready
 	session.Detail = ""
 	if err := l.saveOwned(ctx, session); errors.Is(err, errFinished) {
@@ -552,8 +555,25 @@ func (l *Launcher) FinishStart(ctx context.Context) error {
 	} else if err != nil {
 		return err
 	}
+	var dnsErr error
 	if session.DNS == "failed" {
-		return errors.New("the game started but DNS was not updated")
+		dnsErr = errors.New("the game started but DNS was not updated")
+	}
+	return errors.Join(dnsErr, l.reportDiskUsage(ctx, started.usedPercent))
+}
+
+func (l *Launcher) reportDiskUsage(ctx context.Context, used *int) error {
+	log := l.Log
+	if log == nil {
+		log = slog.Default()
+	}
+	var percent any
+	if used != nil {
+		percent = *used
+	}
+	log.InfoContext(ctx, "start disk usage", "world", l.Config.Instance, "used_percent", percent)
+	if used != nil && *used >= diskWarningPercent {
+		return fmt.Errorf("disk at %d%% on %s", *used, l.Config.Instance)
 	}
 	return nil
 }
@@ -673,33 +693,38 @@ func (l *Launcher) waitSSM(ctx context.Context) error {
 	}
 }
 
-func (l *Launcher) startGame(ctx context.Context) (string, error) {
+type startResult struct {
+	keptArchive string
+	usedPercent *int
+}
+
+func (l *Launcher) startGame(ctx context.Context) (startResult, error) {
 	// Delivery and execution together end before this run's deadline, so the remote start never outlives the
 	// start it belongs to and overlaps a retry.
 	timeout := 600
 	if deadline, ok := ctx.Deadline(); ok {
 		timeout = int(time.Until(deadline).Seconds()) - commandDelivery - 15
 		if timeout < 30 {
-			return "", errors.New("too little time is left to start the game")
+			return startResult{}, errors.New("too little time is left to start the game")
 		}
 	}
 	// The mods, the allowlist and the operators are read now, so a switch or a change made up to this moment
 	// reaches the game.
 	mods, err := l.Mods(ctx)
 	if err != nil {
-		return "", err
+		return startResult{}, err
 	}
 	whitelist, err := l.Whitelist(ctx)
 	if err != nil {
-		return "", err
+		return startResult{}, err
 	}
 	ops, err := l.Ops(ctx)
 	if err != nil {
-		return "", err
+		return startResult{}, err
 	}
 	id, err := l.sendCommand(ctx, l.onHost(startScript(l.Config.Instance, mods, whitelist, ops)), "minecraft launcher start", timeout)
 	if err != nil {
-		return "", fmt.Errorf("send game start: %w", err)
+		return startResult{}, fmt.Errorf("send game start: %w", err)
 	}
 	for {
 		invocation, err := l.SSM.GetCommandInvocation(ctx, &ssm.GetCommandInvocationInput{CommandId: aws.String(id), InstanceId: aws.String(l.Config.HostID)})
@@ -707,15 +732,15 @@ func (l *Launcher) startGame(ctx context.Context) (string, error) {
 		switch {
 		case errors.As(err, &missing):
 		case err != nil:
-			return "", fmt.Errorf("follow game start: %w", err)
+			return startResult{}, fmt.Errorf("follow game start: %w", err)
 		case invocation.Status == ssmtypes.CommandInvocationStatusSuccess:
 			return l.checkStarted(aws.ToString(invocation.StandardOutputContent), invocation.ResponseCode)
 		case invocation.Status == ssmtypes.CommandInvocationStatusPending, invocation.Status == ssmtypes.CommandInvocationStatusInProgress, invocation.Status == ssmtypes.CommandInvocationStatusDelayed:
 		default:
-			return "", fmt.Errorf("game start ended with status %s", invocation.Status)
+			return startResult{}, fmt.Errorf("game start ended with status %s", invocation.Status)
 		}
 		if err := l.pause(ctx, "the game start did not finish"); err != nil {
-			return "", err
+			return startResult{}, err
 		}
 	}
 }
@@ -765,24 +790,38 @@ func (l *Launcher) validKeptArchive(key string) bool {
 }
 
 // checkStarted applies the workstation start's rule: the adapter reports the instance running and ready.
-func (l *Launcher) checkStarted(output string, code int32) (string, error) {
+func (l *Launcher) checkStarted(output string, code int32) (startResult, error) {
 	if code != 0 {
-		return "", errors.New("the host's adapter refused the start")
+		return startResult{}, errors.New("the host's adapter refused the start")
 	}
 	var result struct {
-		Instance    string `json:"instance"`
-		Application string `json:"application"`
-		Ready       *bool  `json:"ready"`
-		KeptArchive string `json:"kept_archive"`
+		Instance    string          `json:"instance"`
+		Application string          `json:"application"`
+		Ready       *bool           `json:"ready"`
+		KeptArchive string          `json:"kept_archive"`
+		Storage     json.RawMessage `json:"storage"`
 	}
 	if json.Unmarshal([]byte(output), &result) != nil || result.Instance != l.Config.Instance ||
 		(result.KeptArchive != "" && !l.validKeptArchive(result.KeptArchive)) {
-		return "", errors.New("the host's adapter returned invalid completion evidence")
+		return startResult{}, errors.New("the host's adapter returned invalid completion evidence")
 	}
 	if result.Application != "running" || result.Ready == nil || !*result.Ready {
-		return "", errors.New("the game did not report ready after start")
+		return startResult{}, errors.New("the game did not report ready after start")
 	}
-	return result.KeptArchive, nil
+	return startResult{keptArchive: result.KeptArchive, usedPercent: diskUsedPercent(result.Storage)}, nil
+}
+
+func diskUsedPercent(raw json.RawMessage) *int {
+	var storage struct {
+		UsedPercent *int `json:"used_percent"`
+	}
+	if json.Unmarshal(raw, &storage) != nil || storage.UsedPercent == nil {
+		return nil
+	}
+	if percent := *storage.UsedPercent; percent < 0 || percent > 100 {
+		return nil
+	}
+	return storage.UsedPercent
 }
 
 func (l *Launcher) pause(ctx context.Context, timeout string) error {

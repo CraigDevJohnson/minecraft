@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -196,6 +199,7 @@ type rig struct {
 	ec2      *fakeEC2
 	ssm      *fakeSSM
 	launcher *Launcher
+	logged   *bytes.Buffer
 	gameUp   bool
 	players  int
 	pinged   []string
@@ -220,13 +224,16 @@ func newRig(state ec2types.InstanceStateName, launchedAgo time.Duration) *rig {
 // newWorldRig is one world's Launcher with a host, a hostname and a record of its own.
 func newWorldRig(world, name, host string, state ec2types.InstanceStateName, launchedAgo time.Duration) *rig {
 	record := "/minecraft-test/launcher/worlds/" + world + "/state"
+	log, logged := quiet()
 	r := &rig{
+		logged:    logged,
 		ec2:       &fakeEC2{host: host, states: []ec2types.InstanceStateName{state}, launch: now.Add(-launchedAgo), ip: address},
 		ssm:       &fakeSSM{host: host, writable: []string{record}, params: map[string]string{record: "{}"}},
 		whitelist: "[]",
 		ops:       "[]",
 	}
 	r.launcher = &Launcher{
+		Log:    log,
 		Config: Config{HostID: host, Instance: world, ServerName: name, PublicHostname: world + ".mc.example.com", BedrockPort: 19132, StateParameter: record},
 		EC2:    r.ec2,
 		SSM:    r.ssm,
@@ -780,11 +787,165 @@ func TestFinishStartRunsTheWorkstationSteps(t *testing.T) {
 	}
 }
 
+func readyWithDisk(percent int) string {
+	return strings.Replace(readyOutput, "{}", fmt.Sprintf(`{"used_percent":%d}`, percent), 1)
+}
+
+func (r *rig) checkDiskLog(t *testing.T, world, percent string) {
+	t.Helper()
+	var reading struct {
+		World       string          `json:"world"`
+		UsedPercent json.RawMessage `json:"used_percent"`
+	}
+	if err := json.Unmarshal(r.logged.Bytes(), &reading); err != nil {
+		t.Fatal(err)
+	}
+	if reading.World != world || string(reading.UsedPercent) != percent || strings.Contains(r.logged.String(), "private") {
+		t.Fatalf("disk log %s, want %s at %s", r.logged, world, percent)
+	}
+}
+
+func TestFinishStartReportsDiskUseAfterReady(t *testing.T) {
+	const key = "instances/survival/crafty/keep/" + archiveFile
+	for _, tc := range []struct {
+		name, storage, logged, warning string
+	}{
+		{"empty disk", `{"used_percent":0}`, "0", ""},
+		{"below threshold", `{"used_percent":79}`, "79", ""},
+		{"threshold", `{"used_percent":80}`, "80", "disk at 80% on survival"},
+		{"high", `{"used_percent":85,"other":"private"}`, "85", "disk at 85% on survival"},
+		{"full", `{"used_percent":100}`, "100", "disk at 100% on survival"},
+		{"absent", "", "null", ""},
+		{"wrong shape", `"private"`, "null", ""},
+		{"null storage", `null`, "null", ""},
+		{"array", `[85]`, "null", ""},
+		{"missing reading", `{}`, "null", ""},
+		{"null", `{"used_percent":null}`, "null", ""},
+		{"string", `{"used_percent":"85"}`, "null", ""},
+		{"fraction", `{"used_percent":85.1}`, "null", ""},
+		{"decimal", `{"used_percent":80.0}`, "null", ""},
+		{"exponent", `{"used_percent":8e1}`, "null", ""},
+		{"overflow", `{"used_percent":1e500}`, "null", ""},
+		{"large integer", `{"used_percent":99999999999999999999}`, "null", ""},
+		{"negative", `{"used_percent":-1}`, "null", ""},
+		{"too high", `{"used_percent":101}`, "null", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := finishRig(t)
+			output := `{"application":"running","instance":"survival","ready":true,"player":"private","kept_archive":"` + key + `"`
+			if tc.storage != "" {
+				output += `,"storage":` + tc.storage
+			}
+			r.ssm.invocation = []ssm.GetCommandInvocationOutput{success(output + "}")}
+			err := r.launcher.FinishStart(t.Context())
+			if tc.warning == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || err.Error() != tc.warning {
+				t.Fatalf("got %v, want %q", err, tc.warning)
+			}
+			if session := r.session(t); session.Phase != Ready || session.KeptArchive != key || session.Detail != "" {
+				t.Fatalf("session %+v", session)
+			}
+			r.gameUp = true
+			status, err := r.launcher.Status(t.Context())
+			if err != nil || status.State != Ready || status.KeptArchive != key || status.Connection.Java == nil {
+				t.Fatalf("status %+v, err %v", status, err)
+			}
+			r.checkDiskLog(t, "survival", tc.logged)
+			visible, err := json.Marshal(status)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, field := range []string{"used_percent", "storage", "private"} {
+				if strings.Contains(string(visible), field) || strings.Contains(r.ssm.params[stateName], field) {
+					t.Fatalf("unexpected %q in state %s or status %s", field, r.ssm.params[stateName], visible)
+				}
+			}
+		})
+	}
+}
+
+func TestFinishStartReportsDiskOnceAfterRestore(t *testing.T) {
+	r := restoreRig(t)
+	if err := r.launcher.FinishStart(t.Context()); err != nil || r.logged.Len() != 0 {
+		t.Fatalf("restore: %v, log %s", err, r.logged)
+	}
+	r.ssm.invocation = []ssm.GetCommandInvocationOutput{success(readyWithDisk(85))}
+	if err := r.launcher.FinishStart(t.Context()); err == nil || err.Error() != "disk at 85% on survival" {
+		t.Fatalf("start: %v", err)
+	}
+	if err := r.launcher.FinishStart(t.Context()); err != nil || len(r.ssm.commands) != 2 {
+		t.Fatalf("repeat: %v, commands %d", err, len(r.ssm.commands))
+	}
+	r.checkDiskLog(t, "survival", "85")
+}
+
+func TestFinishStartLogsNumericDiskUseWithTextLogger(t *testing.T) {
+	r := finishRig(t)
+	r.launcher.Log = slog.New(slog.NewTextHandler(r.logged, nil))
+	r.ssm.invocation = []ssm.GetCommandInvocationOutput{success(readyWithDisk(79))}
+	if err := r.launcher.FinishStart(t.Context()); err != nil || !strings.Contains(r.logged.String(), "used_percent=79") {
+		t.Fatalf("start: %v, log %s", err, r.logged)
+	}
+}
+
+func TestFinishStartWarnsWithoutAnExplicitLogger(t *testing.T) {
+	r := finishRig(t)
+	r.launcher.Log = nil
+	r.ssm.invocation = []ssm.GetCommandInvocationOutput{success(readyWithDisk(80))}
+	if err := r.launcher.FinishStart(t.Context()); err == nil || err.Error() != "disk at 80% on survival" || r.session(t).Phase != Ready {
+		t.Fatalf("start: %v, session %+v", err, r.session(t))
+	}
+}
+
+func TestFinishStartReportsBothDiskAndDNSWarnings(t *testing.T) {
+	w := newWorlds(t)
+	r := w.creative
+	r.ec2.states = []ec2types.InstanceStateName{ec2types.InstanceStateNameRunning}
+	r.ssm.online = []bool{true}
+	r.setSession(t, Session{RequestedAt: now, Phase: Starting})
+	r.dnsErr = errors.New("private")
+	r.ssm.invocation = []ssm.GetCommandInvocationOutput{success(`{"application":"running","instance":"creative","ready":true,"storage":{"used_percent":85}}`)}
+	log, outcome := quiet()
+	err := (task{Task: finishStartTask, World: "creative"}).run(t.Context(), w.worlds, log)
+	if err == nil || !strings.Contains(err.Error(), "disk at 85% on creative") || !strings.Contains(err.Error(), "DNS was not updated") {
+		t.Fatalf("follow-up error %v", err)
+	}
+	r.checkDiskLog(t, "creative", "85")
+	if session := r.session(t); session.Phase != Ready || session.DNS != "failed" || strings.Contains(outcome.String(), "private") {
+		t.Fatalf("session %+v, log %s", session, outcome)
+	}
+}
+
+func TestFinishStartSkipsDiskReportWhenReadyCannotBeSaved(t *testing.T) {
+	writeFailed := errors.New("write failed")
+	for _, tc := range []struct {
+		name      string
+		interrupt func(*rig)
+		want      error
+	}{
+		{"already finished", func(r *rig) { r.setSession(t, Session{RequestedAt: now, Phase: Ready}) }, nil},
+		{"new owner", func(r *rig) { r.setSession(t, Session{RequestedAt: now.Add(time.Minute), Phase: Starting}) }, errSuperseded},
+		{"write failed", func(r *rig) { r.ssm.putErr = writeFailed }, writeFailed},
+	} {
+		r := finishRig(t)
+		r.ssm.invocation = []ssm.GetCommandInvocationOutput{success(readyWithDisk(85))}
+		r.ssm.onInvocation = func() { tc.interrupt(r) }
+		err := r.launcher.FinishStart(t.Context())
+		if !errors.Is(err, tc.want) || r.logged.Len() != 0 || err != nil && strings.Contains(err.Error(), "disk") {
+			t.Fatalf("%s: err=%v, log %s", tc.name, err, r.logged)
+		}
+	}
+}
+
 func TestFinishStartStartsTheGameWhenDNSFails(t *testing.T) {
 	r := finishRig(t)
 	r.dnsErr = errors.New("token missing")
-	if err := r.launcher.FinishStart(context.Background()); err == nil {
-		t.Fatal("a DNS failure must fail the run so its alarm sees it")
+	r.ssm.invocation = []ssm.GetCommandInvocationOutput{success(readyWithDisk(79))}
+	if err := r.launcher.FinishStart(t.Context()); err == nil || err.Error() != "the game started but DNS was not updated" {
+		t.Fatalf("want only the DNS warning, got %v", err)
 	}
 	if len(r.ssm.commands) != 1 {
 		t.Fatal("the game must still start")
@@ -795,18 +956,22 @@ func TestFinishStartStartsTheGameWhenDNSFails(t *testing.T) {
 }
 
 func TestFinishStartRecordsAFailedGame(t *testing.T) {
+	high := readyWithDisk(85)
 	for _, answer := range []ssm.GetCommandInvocationOutput{
-		success(`{"application": "running", "instance": "survival", "ready": false}`),
+		success(strings.Replace(high, "true", "false", 1)),
+		success(strings.Replace(high, "survival", "creative", 1)),
+		success(strings.Replace(high, "running", "stopped", 1)),
+		success(strings.Replace(high, "{", `{"kept_archive":"invalid",`, 1)),
 		success(`{"error": "the server did not become ready; inspect its Crafty console"}`),
 		success(`not json`),
-		{Status: ssmtypes.CommandInvocationStatusSuccess, ResponseCode: 1, StandardOutputContent: aws.String(readyOutput)},
+		{Status: ssmtypes.CommandInvocationStatusSuccess, ResponseCode: 1, StandardOutputContent: aws.String(high)},
 		{Status: ssmtypes.CommandInvocationStatusFailed},
 		{Status: ssmtypes.CommandInvocationStatusTimedOut},
 	} {
 		r := finishRig(t)
 		r.ssm.invocation = []ssm.GetCommandInvocationOutput{answer}
-		if err := r.launcher.FinishStart(context.Background()); err == nil {
-			t.Fatalf("%+v must fail", answer)
+		if err := r.launcher.FinishStart(context.Background()); err == nil || strings.Contains(err.Error(), "disk") || r.logged.Len() != 0 {
+			t.Fatalf("%+v must fail without a disk report, err=%v, log %s", answer, err, r.logged)
 		}
 		if session := r.session(t); session.Phase != Failed || session.Detail == "" || session.LaunchTime.IsZero() {
 			t.Fatalf("session %+v", session)
