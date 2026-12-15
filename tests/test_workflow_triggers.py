@@ -129,6 +129,22 @@ class WorkflowTriggerTests(unittest.TestCase):
                     seen.add((workflow.name, job))
         self.assertEqual(seen, OIDC_JOBS)
 
+    def test_version_reports_keep_security_read_only(self):
+        security = (WORKFLOWS / "security.yml").read_text()
+        self.assertEqual(triggers(security), {"pull_request", "push", "schedule", "workflow_dispatch"})
+        self.assertRegex(security, r"(?m)^permissions:\n  contents: read\n(?:\n|$)")
+        for name, option in [("upstream-drift", "--tools-only"), ("go-toolchains", "--go-only")]:
+            with self.subTest(job=name):
+                job = re.search(rf"(?ms)^  {name}:\n(.*?)(?=^  \S|\Z)", security)
+                self.assertIsNotNone(job)
+                body = job[1]
+                self.assertNotRegex(body, r"(?i)permissions:|github\.token|GH_TOKEN|GITHUB_TOKEN|secrets\.")
+                self.assertIn("persist-credentials: false", body)
+                self.assertIn("github.event_name == 'schedule'", body)
+                self.assertIn("github.event_name == 'workflow_dispatch'", body)
+                self.assertEqual("github.event_name == 'pull_request'" in body, name == "go-toolchains")
+                self.assertIn(f"python3 scripts/check_upstream.py {option}", body)
+
     def test_the_parsers_catch_what_they_guard_against(self):
         self.assertEqual(triggers("on: [push, pull_request_target]\njobs:\n"), {"push", "pull_request_target"})
         self.assertEqual(triggers("on:\n  issue_comment:\n    types: [created]\n  push:\njobs:\n"), {"issue_comment", "push"})

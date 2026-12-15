@@ -35,7 +35,7 @@ python3 scripts/bootstrap_tools.py
 
 These commands may download public tool and provider releases. They do not use AWS credentials, configure a remote backend, apply infrastructure, start Minecraft, or accept its EULA.
 
-The security workflow checks for secrets with Gitleaks, validates GitHub Actions syntax with actionlint, and audits workflows and Dependabot configuration with zizmor. These checks cover the current repository files; add language and dependency scanners when application code and manifests arrive.
+The security workflow checks for secrets with Gitleaks, validates GitHub Actions syntax with actionlint, and audits workflows and Dependabot configuration with zizmor. Its [weekly version report](docs/development.md#check-pinned-releases) flags newer patches for the Go toolchains, build tools, workflow tools, Crafty and the AWS CLI.
 
 The Pins workflow verifies every download against its SHA-256 when `runtime/crafty/server.json` changes. Its [weekly readiness report](docs/operations/worlds.md#check-a-minecraft-update) lists mods that lack a build for the latest Java Edition release and flags new Bedrock or Java support in Geyser.
 

@@ -85,3 +85,40 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: zizmor --strict-collection --no-progress --format=plain .
+
+  upstream-drift:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check pinned tool releases
+        run: python3 scripts/check_upstream.py --tools-only
+
+  go-toolchains:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out source and the first parent of the pull request merge
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check both Lambda toolchains
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            result=0
+            git diff --quiet HEAD^1 HEAD -- lambda/ || result=$?
+            if [[ "$result" == 0 ]]; then
+              echo "No Lambda changes. Skipping the Go release check."
+              exit 0
+            elif [[ "$result" != 1 ]]; then
+              echo "Could not check the changes under lambda/ (git diff exited $result)." >&2
+              exit "$result"
+            fi
+          fi
+          python3 scripts/check_upstream.py --go-only
