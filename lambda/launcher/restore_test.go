@@ -10,6 +10,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
@@ -49,6 +50,15 @@ func TestRestoreAStoppedHostRecordsTheRestoreBeforeEC2(t *testing.T) {
 	r.followErr = errors.New("throttled")
 	if status, started, err := r.launcher.Restore(context.Background(), archiveFile); err == nil || !started || status.State != Starting || r.session(t).Phase != Restoring {
 		t.Fatalf("state=%s started=%v err=%v", status.State, started, err)
+	}
+}
+
+func TestRestoreNeedsAnArchiveCheck(t *testing.T) {
+	r := newRig(ec2types.InstanceStateNameStopped, 0)
+	r.launcher.CheckArchive = nil
+	_, started, err := r.launcher.Restore(t.Context(), archiveFile)
+	if !errors.Is(err, ErrArchivesUnconfirmed) || started || r.ssm.puts != 0 || r.ec2.starts != 0 || r.followUps != 0 {
+		t.Fatalf("restore without an archive check: started=%v writes=%d starts=%d followUps=%d err=%v", started, r.ssm.puts, r.ec2.starts, r.followUps, err)
 	}
 }
 
@@ -301,6 +311,7 @@ func TestKeptRestoreStartsOnlyAfterTheAdapterConfirmsThatKey(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newWorlds(t)
+			w.bucket.pages = [][]s3types.Object{{object(kept, 100, now), object(kept+".sha256", 90, now)}}
 			log, _ := quiet()
 			server := &Server{Launcher: w.worlds, Log: log}
 			if code, _ := serveBody(t, server, "POST", "/server/restore", `{"archive":"instances/creative/crafty/keep/20261016T031500Z.tar.gz"}`); code != 400 || len(w.sent) != 0 {

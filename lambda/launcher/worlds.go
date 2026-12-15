@@ -138,6 +138,13 @@ func (w *Worlds) Add(launcher *Launcher) {
 	launcher.Mods = func(ctx context.Context) ([]string, error) { return w.modsOn(ctx, id) }
 	launcher.Whitelist = w.whitelist
 	launcher.Ops = func(ctx context.Context) ([]byte, error) { return w.opsFile(ctx, id) }
+	launcher.CheckArchive = func(ctx context.Context, archive string) error {
+		pairs, err := w.listArchives(ctx, launcher.restoreKey(""), archive)
+		if err != nil {
+			return err
+		}
+		return pairs[archive].check()
+	}
 	w.Launchers[id] = launcher
 }
 

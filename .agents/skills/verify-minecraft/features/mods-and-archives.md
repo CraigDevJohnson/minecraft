@@ -6,8 +6,8 @@ Reads and updates per-world optional mod toggles in SSM (`MODS_PARAMETER`) for t
 
 - `GET /mods` reads `runtime/crafty/server.json` combined with `MODS_PARAMETER` to report each world's pinned mods, default flag, and enabled state.
 - `POST /mods` updates one mod (`{"world": "creative", "mod": "worldedit", "enabled": false}`) in SSM; disabled/enabled mod lists are delivered via `--mods=` during the host's next `start`.
-- `GET /server/archives?world=<id>` lists S3 objects under `instances/<world>/crafty/`, returning ordinary archives first, then complete `keep/` pairs marked `"kept": true`. Each group is newest first by timestamp.
-- `POST /server/restore` takes `{"world": "<id>", "archive": "YYYYMMDDTHHMMSSZ.tar.gz"}` on a stopped server, boots EC2 if stopped, runs `restore --key ...` then `start`, and rejects malformed archive names (`400 bad_request`).
+- `GET /server/archives?world=<id>` lists ordinary archives before `keep/` copies, newest first in each group. Only ordinary archives dated before 2026-10-11 UTC can appear without a matching `.sha256`.
+- `POST /server/restore` checks the selected archive before recording a restore or starting EC2. Missing archives return `404 archive_not_found`, incomplete pairs return `409 archive_incomplete`, and a failed listing returns `502 archives_unconfirmed`.
 
 ## How to get to it (user POV)
 
@@ -31,9 +31,11 @@ $C wait --world creative --status ready --timeout 20
 $C invoke POST /server/stop --caller site --body '{"world":"creative"}' --expect-status 202 --step stop-creative
 $C wait --world creative --status stopped --timeout 20
 
-# 4. List survival archives and restore an earlier snapshot
+# 4. Refuse a name that exists only on adventure, then restore a survival archive
 $C request GET "/server/archives?world=survival" --expect-status 200 --expect-contains "20261129T120000Z.tar.gz" --step list-archives
 $C expect --control --step survival-not-restored --restored survival=20261129T120000Z.tar.gz
+$C invoke POST /server/restore --caller site --body '{"world":"survival","archive":"20261128T200000Z.tar.gz"}' --expect-status 404 --expect-json code=archive_not_found --step missing-archive
+$C expect --step still-stopped --status-world survival=stopped --ec2 survival=stopped
 $C invoke POST /server/restore --caller site --header "X-Lobby-Member:member@example.test" --body '{"world":"survival","archive":"20261129T120000Z.tar.gz"}' --expect-status 202 --step restore-survival
 $C wait --world survival --status ready --timeout 20
 $C expect --step survival-restored --restored survival=20261129T120000Z.tar.gz

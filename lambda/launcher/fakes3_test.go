@@ -12,24 +12,30 @@ import (
 // fakeS3 answers a listing of the backup bucket from pages of objects, as S3 pages a long listing, and records
 // what it was asked for.
 type fakeS3 struct {
-	mu    sync.Mutex
-	pages [][]s3types.Object
-	err   error
-	asked []s3.ListObjectsV2Input
+	mu           sync.Mutex
+	pages        [][]s3types.Object
+	err          error
+	errPage      int
+	missingToken bool
+	onList       func()
+	asked        []s3.ListObjectsV2Input
 }
 
 func (f *fakeS3) ListObjectsV2(_ context.Context, input *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.asked = append(f.asked, *input)
-	if f.err != nil {
-		return nil, f.err
+	if f.onList != nil {
+		f.onList()
 	}
 	page := 0
 	if input.ContinuationToken != nil {
 		page = len(aws.ToString(input.ContinuationToken))
 	}
-	output := &s3.ListObjectsV2Output{}
+	if f.err != nil && page == f.errPage {
+		return nil, f.err
+	}
+	output := &s3.ListObjectsV2Output{IsTruncated: aws.Bool(f.missingToken)}
 	if page < len(f.pages) {
 		output.Contents = f.pages[page]
 	}

@@ -114,6 +114,7 @@ type fakeSSM struct {
 	params     map[string]string
 	getErr     error
 	putErr     error
+	puts       int
 	online     []bool // successive SSM ping answers; the last repeats
 	commands   []string
 	limits     []string                         // each command's executionTimeout
@@ -145,6 +146,7 @@ func (f *fakeSSM) GetParameter(_ context.Context, input *ssm.GetParameterInput, 
 func (f *fakeSSM) PutParameter(_ context.Context, input *ssm.PutParameterInput, _ ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.puts++
 	if f.putErr != nil {
 		return nil, f.putErr
 	}
@@ -250,6 +252,7 @@ func newWorldRig(world, name, host string, state ec2types.InstanceStateName, lau
 		},
 		FollowUp:     func(context.Context) error { r.followUps++; return r.followErr },
 		FollowUpStop: func(context.Context) error { r.followUpStops++; return r.followStopErr },
+		CheckArchive: func(context.Context, string) error { return nil },
 		Mods:         func(context.Context) ([]string, error) { return r.mods, nil },
 		Whitelist:    func(context.Context) ([]byte, error) { return []byte(r.whitelist), nil },
 		Ops:          func(context.Context) ([]byte, error) { return []byte(r.ops), nil },

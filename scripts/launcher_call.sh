@@ -17,7 +17,7 @@
 # start. The allowlist is one list for every world, so its actions take no world.
 #
 # A restore takes 20261016T031500Z.tar.gz or keep/20261016T031500Z.tar.gz.
-# An S3 key or URI for a kept archive must name the same world as --world.
+# An S3 key or URI requires --world matching the world in the key.
 #
 # LAUNCHER_URL names the Function URL. Credentials come from the environment
 # (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN) or, when they
@@ -74,17 +74,15 @@ case "$action" in
 mods | allowlist-add | allowlist-remove) [[ -z "$world" ]] || usage ;;
 esac
 
-ordinary_archive_for_default_world() {
-	[[ -z "$world" && "$archive" != keep/* ]]
-}
-
 if [[ "$action" == restore ]]; then
 	name='(keep/)?[0-9]{8}T[0-9]{6}Z\.tar\.gz'
 	if [[ "$archive" =~ ^(s3://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]/)?instances/([a-z][a-z0-9-]{0,31})/crafty/($name)$ ]]; then
 		[[ "${BASH_REMATCH[1]}" != *..* ]] || usage
-		owner="${BASH_REMATCH[2]}"
+		if [[ "${BASH_REMATCH[2]}" != "$world" ]]; then
+			printf 'An S3 key or URI requires --world matching the world in the key.\n' >&2
+			exit 2
+		fi
 		archive="${BASH_REMATCH[3]}"
-		[[ "$owner" == "$world" ]] || ordinary_archive_for_default_world || usage
 	elif [[ ! "$archive" =~ ^$name$ ]]; then
 		usage
 	fi
@@ -326,18 +324,22 @@ stop)
 restore)
 	request POST /server/restore "$(object world "$world" archive "$archive")"
 	show request
-	case "$status" in
-	202) follow starting ready 60 ;;
-	409)
-		state="$(field state)"
-		printf 'the restore was refused: %s; the server is %s\n' "$(field code)" "${state:-unread}" >&2
+	if [[ "$status" == 202 ]]; then
+		follow starting ready 60
+	else
+		code="$(field code)"
+		case "$status:$code" in
+		404:archive_not_found) printf 'The archive was not found for this world. Check the world and archive name.\n' >&2 ;;
+		409:archive_incomplete) printf 'The archive is missing its checksum. Choose another archive.\n' >&2 ;;
+		502:archives_unconfirmed) printf 'The launcher could not check the archive in S3. Try again later.\n' >&2 ;;
+		409:*)
+			state="$(field state)"
+			printf 'the restore was refused: %s; the server is %s\n' "$code" "${state:-unread}" >&2
+			;;
+		*) printf 'the launcher answered %s\n' "$status" >&2 ;;
+		esac
 		exit 1
-		;;
-	*)
-		printf 'the launcher answered %s\n' "$status" >&2
-		exit 1
-		;;
-	esac
+	fi
 	;;
 allowlist-add | allowlist-remove)
 	if [[ -z "$edition" || -z "$player" ]]; then
