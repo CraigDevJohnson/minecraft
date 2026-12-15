@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: DEPLOY_DIR=<dir> [APPROVED_PLAN=<digest>] deploy_tofu.sh plan|apply
+# Usage: DEPLOY_DIR=<dir> [APPROVED_PLAN=<digest>] [ALLOW_RUNNING_WORLDS=true] deploy_tofu.sh plan|apply
 #
 # Runs the infra root the way the Deploy workflow does. DEPLOY_DIR holds the
 # private inputs, backend.hcl, which the workflow wrote from its environment
@@ -37,6 +37,11 @@ fi
 approved="${APPROVED_PLAN:-}"
 if [[ "$mode" == apply && ! "$approved" =~ ^[0-9a-f]{16}$ ]]; then
 	printf '::error::An apply run needs the plan digest from the summary of the plan run you read: run Deploy with mode apply and that digest as plan.\n' >&2
+	exit 1
+fi
+allow_running="${ALLOW_RUNNING_WORLDS:-false}"
+if [[ "$allow_running" != true && "$allow_running" != false ]]; then
+	printf '::error::ALLOW_RUNNING_WORLDS must be true or false\n' >&2
 	exit 1
 fi
 for required in deployment.tfvars backend.hcl packages/launcher.zip packages/idle-stop.zip; do
@@ -79,12 +84,29 @@ if [[ "$status" -ne 0 ]]; then
 	printf '::error::tofu plan failed (exit %s); see the messages above\n' "$status" >&2
 	exit "$status"
 fi
-if ! digest="$("$tofu" -chdir="$root_dir/infra" show -json "$deploy_dir/tfplan" | python3 "$root_dir/scripts/plan_digest.py")"; then
-	printf '::error::the saved plan could not be read for its digest\n' >&2
+if ! plan_summary="$("$tofu" -chdir="$root_dir/infra" show -json "$deploy_dir/tfplan" | python3 "$root_dir/scripts/plan_digest.py" --worlds)" || [[ -z "$plan_summary" ]]; then
+	printf '::error::the saved plan could not be read for its digest and host states\n' >&2
 	exit 1
 fi
-printf "\nPlan digest: \`%s\`\n" "$digest" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+hosts=""
+blocked=""
+{
+	read -r digest
+	while read -r world state; do
+		hosts+="- $world: $state"$'\n'
+		if [[ "$state" != stopped && "$state" != new ]]; then
+			blocked+="${blocked:+, }$world ($state)"
+		fi
+	done
+} <<<"$plan_summary"
+{
+	printf "\nPlan digest: \`%s\`\n" "$digest"
+	printf '\n## World hosts\n\n%s\n' "${hosts:-No world hosts in this plan.}"
+} | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 if [[ "$mode" == plan ]]; then
+	if [[ -n "$blocked" ]]; then
+		printf '\nCheck these worlds and stop them before applying: %s.\n' "$blocked" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+	fi
 	printf "\nTo apply exactly this plan, run Deploy again with mode \`apply\` and plan \`%s\`.\n" "$digest" |
 		tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 	exit 0
@@ -93,6 +115,16 @@ if [[ "$digest" != "$approved" ]]; then
 	printf "\nNothing was applied: this plan (digest \`%s\`) is not the plan you approved (\`%s\`), because main, the private inputs or the state changed since. Read the plan above; to apply it, run Deploy with mode \`apply\` and plan \`%s\`.\n" \
 		"$digest" "$approved" "$digest" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 	printf '::error::the plan differs from the approved plan; nothing was applied\n' >&2
+	exit 1
+fi
+
+if [[ "$allow_running" == true ]]; then
+	printf "\n**Deploy skipped the host check because \`allow_running_worlds\` was selected.**\n\n" |
+		tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+elif [[ -n "$blocked" ]]; then
+	message="Nothing was applied. Check these worlds and wait for them to stop before retrying: $blocked."
+	printf '\n%s\n' "$message" >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
+	printf '::error::%s\n' "$message" >&2
 	exit 1
 fi
 

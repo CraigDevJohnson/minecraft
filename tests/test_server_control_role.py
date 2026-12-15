@@ -100,6 +100,9 @@ class ServerControlRoleTests(unittest.TestCase):
         # digest reaches the script through the environment, never the script's text.
         self.assertIn("APPROVED_PLAN: ${{ inputs.plan }}", deploy)
         self.assertEqual(deploy.count("inputs.plan"), 1)
+        self.assertRegex(deploy, r"\n      allow_running_worlds:\n(?:        .*\n)*        type: boolean\n        default: false\n")
+        self.assertIn("ALLOW_RUNNING_WORLDS: ${{ inputs.allow_running_worlds }}", deploy)
+        self.assertEqual(deploy.count("inputs.allow_running_worlds"), 1)
         # The AWS CLI's and OpenTofu's errors reach the log unfiltered, so the bucket's name is masked before the
         # job calls AWS, and the inputs' values once they are read and before OpenTofu runs.
         self.assertEqual(deploy.count("scripts/mask_private_inputs.py"), 2)
