@@ -165,6 +165,16 @@ Run it once for each world after the first Deploy, and again for a new world. Us
 
 Restoring an older archive by hand needs a world host that has finished its first start; on a rebuilt host, start the world once (it restores the newest archive), stop it, then restore. The restore on a rebuilt host is proven the first time a Deploy replaces the world hosts, which any change to the first-boot script causes: after that apply, start the world and check that it is the world from its last stop, not a fresh one.
 
+## Restore drill results
+
+Record each [live restore drill](crafty.md#restore-drill) here. Use the UTC archive name from the Server control summary and elapsed times in seconds. Link the run and note any failure. Leave unmeasured times blank. Keep earlier results when adding a run after a loader change.
+
+| World | Date (UTC) | Archive | Restore to ready | Ready to stopped | Total | Result and run |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| `survival` | | | | | | Pending |
+| `creative` | | | | | | Pending |
+| `adventure` | | | | | | Pending |
+
 ## The move from Paper
 
 The worlds ran Paper until [ADR 0010](../adr/0010-fabric-and-neoforge-worlds.md). The move needs one Deploy, with every world stopped, and then one start of each world. Its plan shows the Launcher functions' new package and nothing about a host.

@@ -1,20 +1,17 @@
 #!/usr/bin/env bash
-# Sends one signed request to the Minecraft launcher's Function URL and, for a
-# start, a stop or a restore, follows that world's server until it settles. The
-# Server control workflow and the Taskfile's server:* targets use it. Nothing runs
-# where it runs: the launcher does the work in AWS. See docs/operations/cloud-controls.md.
-#
 # Usage: launcher_call.sh status [--world ID]
 #        launcher_call.sh start [--world ID]
 #        launcher_call.sh stop [--world ID] [--force]
 #        launcher_call.sh restore --archive NAME [--world ID]
+#        launcher_call.sh archives --world ID
+#        launcher_call.sh drill --world ID
 #        launcher_call.sh mods
 #        launcher_call.sh mod-on|mod-off --world ID --mod ID
 #        launcher_call.sh allowlist-add|allowlist-remove --edition java|bedrock --player NAME
 #
-# Each world has its own host. Without --world the launcher acts on its first
-# world, and status lists every world. A mod switch applies at that world's next
-# start. The allowlist is one list for every world, so its actions take no world.
+# Each world has its own host. The archives and drill actions require --world.
+# Without it, status lists every world and start, stop and restore use the first.
+# A mod switch applies at the next start. The allowlist covers every world.
 #
 # A restore takes 20261016T031500Z.tar.gz or keep/20261016T031500Z.tar.gz.
 # An S3 key or URI requires --world matching the world in the key.
@@ -26,13 +23,21 @@
 set -euo pipefail
 
 usage() {
-	printf 'usage: %s status [--world ID] | start [--world ID] | stop [--world ID] [--force] | restore --archive NAME [--world ID] | mods | mod-on|mod-off --world ID --mod ID | allowlist-add|allowlist-remove --edition java|bedrock --player NAME\n' "${0##*/}" >&2
+	printf 'usage: %s status [--world ID] | start [--world ID] | stop [--world ID] [--force] | restore --archive NAME [--world ID] | archives --world ID | drill --world ID | mods | mod-on|mod-off --world ID --mod ID | allowlist-add|allowlist-remove --edition java|bedrock --player NAME\n' "${0##*/}" >&2
 	exit 2
 }
 
 action="${1:-}"
 [[ -n "$action" ]] || usage
 shift
+case "$action" in
+archives | drill)
+	if [[ $# != 2 || "$1" != --world || -z "$2" || "$2" == none ]]; then
+		printf '%s requires exactly one --world ID. Select a world.\n' "$action" >&2
+		exit 2
+	fi
+	;;
+esac
 force=""
 world=""
 mod=""
@@ -118,12 +123,16 @@ trap 'rm -f "$credentials"' EXIT
 
 status=""
 answer=""
+readonly restore_minutes=60 stop_minutes=80
 
-# request METHOD PATH [BODY]: sends one signed request and sets status (the HTTP status) and answer (the body).
 request() {
 	local method="$1" path="$2" body="${3:-}" output
 	local args=(--silent --show-error --config "$credentials" --aws-sigv4 "aws:amz:$region:lambda"
 		--request "$method" --header "content-type: application/json" --write-out '\n%{http_code}')
+	if [[ -n "${4:-}" ]]; then
+		# --disable must come first so a local curl configuration cannot retry a write.
+		args=(--disable --connect-timeout 15 --max-time "$4" "${args[@]}")
+	fi
 	if [[ -n "$body" && "$body" != "{}" ]]; then
 		args+=(--data "$body")
 	fi
@@ -280,7 +289,157 @@ follow() {
 	done
 }
 
+fail() {
+	printf '%s\n' "$1" >&2
+	exit 1
+}
+
+backup_request() {
+	local remaining=$((deadline - SECONDS)) timeout="Launcher request timed out. Check world status before retrying."
+	((remaining > 0)) || fail "$timeout"
+	if ((remaining > 60)); then
+		remaining=60
+	fi
+	if ! request "$1" "$2" "${3:-}" "$remaining" 2>/dev/null; then
+		status=""
+		answer=""
+	fi
+	((SECONDS < deadline)) || fail "$timeout"
+}
+
+archives() {
+	backup_request GET "/server/archives?world=$world"
+	[[ "$status" == 200 ]] || fail "Could not list archives. Check the world and try again later."
+	printf '%s' "$answer" | python3 -c '
+import datetime, json, re, sys
+action, world = sys.argv[1:]
+try:
+    data = json.load(sys.stdin)
+    rows = data["archives"]
+    if data["world"] != world or not isinstance(rows, list):
+        raise ValueError
+    ordinary = []
+    for row in rows:
+        name, size = row["name"], row["size"]
+        match = re.fullmatch(r"(keep/)?([0-9]{8}T[0-9]{6}Z)\.tar\.gz", name)
+        if not match or type(size) is not int or size < 0:
+            raise ValueError
+        datetime.datetime.strptime(match[2], "%Y%m%dT%H%M%SZ")
+        kept = bool(match[1])
+        if row.get("kept", kept) is not kept:
+            raise ValueError
+        if not kept:
+            ordinary.append(name)
+except (KeyError, TypeError, ValueError, RecursionError):
+    sys.exit("Invalid archive list for this world. Check the Launcher.")
+if action == "drill":
+    if not ordinary:
+        sys.exit("No ordinary archive to restore. Check the backups for this world.")
+    print(max(ordinary))
+elif not rows:
+    print("No archives found.")
+else:
+    for row in rows:
+        print(row["name"], row["size"], "bytes")' "$action" "$world"
+}
+
+drill_state() {
+	printf '%s' "$answer" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    state = data["state"]
+    pending = data.get("start_pending", False)
+    if (state in ("stopped", "starting", "ready", "stopping", "unknown", "failed", "maintenance")
+            and type(pending) is bool and (not pending or state == "ready")
+            and "worlds" not in data and "code" not in data
+            and data.get("world", sys.argv[1]) == sys.argv[1]):
+        print("host_result_pending" if pending else state)
+except (KeyError, TypeError, ValueError, RecursionError):
+    pass' "$world"
+}
+
+drill_wait() {
+	local waiting="$1" want="$2" state
+	while :; do
+		sleep 10
+		backup_request GET "$server"
+		case "$status" in
+		200) ;;
+		"" | 408 | 429 | 5??) continue ;;
+		*) fail "Could not check whether the world reached $want. Check its status before trying again." ;;
+		esac
+		state="$(drill_state)"
+		case "$state" in
+		"$want") return 0 ;;
+		"$waiting" | unknown) continue ;;
+		host_result_pending)
+			[[ "$want" == ready ]] || fail "The world is starting again. Check its status."
+			;;
+		ready) fail "The world is still ready. Someone may have joined. Check status and stop it only when empty." ;;
+		*) fail "Expected $want but the world is ${state:-unconfirmed}. Check its status and the Launcher logs." ;;
+		esac
+	done
+}
+
+check_archive_error() {
+	case "$status:$1" in
+	404:archive_not_found) fail 'The archive was not found for this world. Check the world and archive name.' ;;
+	409:archive_incomplete) fail 'The archive is missing its checksum. Choose another archive.' ;;
+	502:archives_unconfirmed) fail 'The launcher could not check the archive in S3. Try again later.' ;;
+	esac
+}
+
+drill() {
+	local started ready stopped body state code overall=$deadline
+	backup_request GET "$server"
+	[[ "$status" == 200 ]] || fail "Could not confirm a stopped world. Check its status."
+	state="$(drill_state)"
+	[[ "$state" == stopped ]] || fail "The world must be stopped for a drill. Current state is ${state:-unconfirmed}."
+	archive="$(archives)"
+	printf 'Archive: %s\n' "$archive"
+	body="$(object world "$world" archive "$archive")" || fail "Could not prepare the restore request."
+	started=$SECONDS
+	local restore_end=$((started + restore_minutes * 60))
+	deadline=$((restore_end < overall ? restore_end : overall))
+	backup_request POST /server/restore "$body"
+	if [[ "$status" != 202 || "$(drill_state)" != starting ]]; then
+		code="$(field code)"
+		check_archive_error "$code"
+		[[ "$status:$code" != 409:not_stopped ]] || fail "Restore refused. The world is no longer stopped."
+		fail "Restore refused or unconfirmed. Check world status and archives."
+	fi
+	drill_wait starting ready
+	ready=$SECONDS
+	local stop_end=$((ready + stop_minutes * 60))
+	deadline=$((stop_end < overall ? stop_end : overall))
+	printf 'Restore to ready: %d seconds\n' "$((ready - started))"
+
+	body="$(object world "$world")" || fail "Could not prepare the stop request. Check world status."
+	backup_request POST /server/stop "$body"
+	case "$status:$(drill_state)" in
+	202:stopping | 200:stopping) drill_wait stopping stopped ;;
+	200:stopped) ;;
+	409:*)
+		case "$(field code)" in
+		players_online) fail "Stop refused (players_online). Wait for everyone to leave before stopping." ;;
+		players_unknown) fail "Stop refused (players_unknown). Confirm the game is empty before stopping." ;;
+		*) fail "Stop refused. Check world status." ;;
+		esac
+		;;
+	*) fail "Stop unconfirmed. Check world status." ;;
+	esac
+	stopped=$SECONDS
+	printf 'Ready to stopped: %d seconds\nTotal: %d seconds\n' "$((stopped - ready))" "$((stopped - started))"
+}
+
 case "$action" in
+archives | drill)
+	readonly workflow_minutes=90 setup_and_reporting_minutes=5
+	deadline=$((SECONDS + (workflow_minutes - setup_and_reporting_minutes) * 60))
+	printf 'World: %s\n' "$world"
+	"$action"
+	;;
 status)
 	request GET "$server"
 	if [[ -z "$world" && "$status" == 200 ]]; then
@@ -309,8 +468,8 @@ stop)
 	request POST /server/stop "$(object world "$world" force "$force")"
 	printf '%s\n' "$answer"
 	case "$status" in
-	202) follow stopping stopped 80 ;;
-	200) settle stopped stopping 80 ;;
+	202) follow stopping stopped "$stop_minutes" ;;
+	200) settle stopped stopping "$stop_minutes" ;;
 	409)
 		printf 'the stop was refused: %s\n' "$(field code)" >&2
 		exit 1
@@ -325,13 +484,11 @@ restore)
 	request POST /server/restore "$(object world "$world" archive "$archive")"
 	show request
 	if [[ "$status" == 202 ]]; then
-		follow starting ready 60
+		follow starting ready "$restore_minutes"
 	else
 		code="$(field code)"
+		check_archive_error "$code"
 		case "$status:$code" in
-		404:archive_not_found) printf 'The archive was not found for this world. Check the world and archive name.\n' >&2 ;;
-		409:archive_incomplete) printf 'The archive is missing its checksum. Choose another archive.\n' >&2 ;;
-		502:archives_unconfirmed) printf 'The launcher could not check the archive in S3. Try again later.\n' >&2 ;;
 		409:*)
 			state="$(field state)"
 			printf 'the restore was refused: %s; the server is %s\n' "$code" "${state:-unread}" >&2

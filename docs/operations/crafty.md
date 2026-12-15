@@ -98,11 +98,22 @@ Each world has its own address: `survival.<the public hostname>`, `creative.<the
 
 Geyser keeps a server's NetherNet identity in `config/Geyser-Fabric/nethernet/` or `config/Geyser-NeoForge/nethernet/` in the server folder. It creates it at the world's first start, so every archive of the world holds it and a restore, or a replaced host, brings it back. Deleting that folder makes every NetherNet player confirm that world again.
 
+## Restore drill
+
+**A drill replaces the live world with its newest ordinary archive.** Arrange a quiet time and ask everyone to stay out. Run a drill now for each world, again before the move to Java 26.4, and after each loader change. After a loader change, wait for a clean start and stop on the new loader first.
+
+1. In [Server control](cloud-controls.md#the-server-control-workflow), select the world and run `status`. If it is running, wait for everyone to leave and run a normal `stop`.
+2. Run `archives` for the same world. Check that the newest ordinary timestamp matches the last clean stop. Until the Launcher has the [backup checks](launcher.md#how-a-restore-runs) from #128, check for the matching `.sha256` file in S3 too. If a backup is missing or you suspect newer play on disk, investigate before proceeding. The drill never selects a [kept rollback copy](worlds.md#keep-a-rollback-point-before-a-loader-upgrade).
+3. Run `drill` for that world. Leave **archive** blank and **nobody_playing** unticked. The drill requires `stopped` and reads the list again. It restores the newest ordinary archive and waits for `ready`. It then requests a normal stop and waits for `stopped`. The stop creates another backup.
+4. Read the run summary. Record the selected archive, the three elapsed times and the run link in the [worlds runbook](worlds.md#restore-drill-results). Repeat for each remaining world.
+
+If the run fails or times out, check `status` before trying again. If someone joined or the game cannot report the player count, the drill leaves the world running. Wait until the world is empty and use a normal `stop` if needed. For a failed restore, follow [archive recovery](#recover-from-an-archive).
+
 ## Recover from an archive
 
 Every archive is one world's whole server folder: the world, player data, mod settings and the allowlist as it stood. (The next start writes the allowlist of record over the restored one.) The launcher puts one back from the cloud ([ADR 0006](../adr/0006-cloud-controls.md)):
 
-1. **Find the archive's name.** In the AWS console, open S3, the backup bucket, then `instances/<world>/crafty/`. Use the UTC name, such as `20261016T031500Z.tar.gz`, with its `.sha256` beside it. For a [pre-upgrade copy](worlds.md#keep-a-rollback-point-before-a-loader-upgrade), include `keep/` in the name and select the matching world.
+1. **Find the archive's name.** Select the world and run `archives` in Server control. Use the UTC name, such as `20261016T031500Z.tar.gz`. In the S3 backup bucket you can also find the archive beside its `.sha256` file under `instances/<world>/crafty/`. For a [pre-upgrade copy](worlds.md#keep-a-rollback-point-before-a-loader-upgrade), include `keep/` in the name and select the matching world.
 2. **Stop the world** with the [Server control workflow](cloud-controls.md#the-server-control-workflow)'s `stop`, if it is running. A restore runs only on a stopped server, or on a running host whose last start or restore failed.
 3. **Restore it.** Run the Server control workflow with `action` set to `restore`, `world` set to the world and `archive` set to that name, or from a terminal run `WORLD=<world> task server:restore ARCHIVE=20261016T031500Z.tar.gz`. If you paste an S3 URI or key, explicitly select the matching world.
 
@@ -120,7 +131,7 @@ After losing a world's host, or replacing it on purpose, nothing is restored by 
 
 ## Acceptance
 
-Each world is accepted by its own [proof run](worlds.md#the-proof-run-for-a-world): a Java and a Bedrock join at the world's address with an unlisted account refused, the world's game mode and mods, a stop that stores an archive, a start that comes back with the same world, the health workflow's `nethernet_signaling_ok`, and, the first time its host is replaced, the same world restored from its archive. None has been run yet.
+Each world is accepted by its own [proof run](worlds.md#the-proof-run-for-a-world): a Java and a Bedrock join at the world's address with an unlisted account refused, the world's game mode and mods, a stop that stores an archive, a start that comes back with the same world, the health workflow's `nethernet_signaling_ok`, and, the first time its host is replaced, the same world restored from its archive. The [restore drill](#restore-drill) exercises a restore on the existing host. A replacement host still needs its own proof.
 
 The family server passed its own acceptance in October 2026 (#53, #26, #27): joins by both editions, the portal to `creative` with separate inventories, a stop and a start with the same worlds, and a NetherNet join.
 
