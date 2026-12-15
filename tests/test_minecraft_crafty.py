@@ -275,7 +275,10 @@ class AdapterTests(unittest.TestCase):
         api = FakeAPI()
         api.command = "custom launch"
         adapter, _ = self.adapter(api)
-        adapter.start("family")
+        properties = self.root / "crafty" / "servers" / SERVER_ID / "server.properties"
+        properties.write_bytes(b"custom=value")
+        self.assertNotIn("changed_properties", adapter.start("family"))
+        self.assertEqual(properties.read_bytes(), b"custom=value")
         self.assertEqual(api.patches, [{"crash_detection": True}])
         self.assertEqual(api.log, ["settings", "patch", "settings", "start_server"])
         self.assertEqual(api.command, "custom launch")
@@ -1358,6 +1361,43 @@ GEYSER_CONFIG = "config/Geyser-Fabric/config.yml"
 ADVERTISED = "java -Xms1024M -Xmx5120M -DgeyserAdvertiseAddresses=34.212.10.20 -jar fabric-server-launch.jar nogui"
 
 
+class PropertyTests(unittest.TestCase):
+    def test_only_the_effective_entry_changes_and_continuations_belong_to_their_key(self):
+        before = (b" # max-players=1\\\r\n\t! comment\r\n\r\nunknown=\xff\\\n  max-players=7\n"
+                  b"max-players=2\r\nmax-players\\:extra : 5\r\nmotd  A\\: B\\=C\\!\n")
+        old = before + b"  max\\u002dpla\\\r\n\tyers : 4\\\n  2\r\npvp\ttrue\rview-distance=9"
+        wanted = {"max-players": 7, "pvp": False, "motd": "A: B=C!", "view-distance": 8}
+        expected = before + b"max-players=7\r\npvp=false\rview-distance=8"
+        self.assertEqual(crafty.merge_properties(old, wanted), (expected, ["max-players", "pvp", "view-distance"]))
+        self.assertEqual(crafty.merge_properties(expected, wanted), (expected, []))
+
+    def test_equivalent_escapes_and_shadowed_duplicates_stay_byte_for_byte(self):
+        old = (b"motd=no\nmotd = A\\u0020B\\\r\n   \\:C\\ud83c\\udf3f\n\tpvp : tru\\e\nmax\\-players  1\\u0030\n"
+               b"unknown=keep\\\n  max-players=99\nmax-players\\=other=1")
+        self.assertEqual(crafty.merge_properties(old, {"max-players": 10, "motd": "A B:C\U0001f33f", "pvp": True}), (old, []))
+
+    def test_java_can_read_a_new_message_as_bytes_or_utf8(self):
+        values = {"motd": "Caf\u00e9 \U0001f33f"}
+        escaped = b"motd=Caf\\u00e9 \\ud83c\\udf3f\n"
+        self.assertEqual(crafty.render_properties(values), escaped)
+        self.assertEqual(crafty.merge_properties(b"motd=old\n", values), (escaped, ["motd"]))
+        for existing in (escaped, b"motd=Caf\xe9 \\ud83c\\udf3f\n", "motd=Caf\u00e9 \U0001f33f\n".encode()):
+            self.assertEqual(crafty.merge_properties(existing, values), (existing, []))
+
+    def test_a_broken_unicode_escape_cannot_match_a_plain_value(self):
+        self.assertEqual(crafty.merge_properties(b"motd=\\uZZZZ\n", {"motd": "uZZZZ"}), (b"motd=uZZZZ\n", ["motd"]))
+
+    def test_added_keys_are_separate_even_after_an_unfinished_continuation(self):
+        for old, gap in [(b"", b""), (b"# header\r\nother=1", b"\r\n"), (b"other=1\\", b"\n\n"),
+                         (b"other=1\\\n", b"\n"), (b"other=1\\\\\n", b"")]:
+            with self.subTest(old=old):
+                values = {"pvp": True, "motd": " a\\b"}
+                newline = b"\r\n" if b"\r\n" in old else b"\n"
+                expected = old + gap + b"motd=\\ a\\\\b" + newline + b"pvp=true" + newline
+                self.assertEqual(crafty.merge_properties(old, values), (expected, ["motd", "pvp"]))
+                self.assertEqual(crafty.merge_properties(expected, values), (expected, []))
+
+
 class ContentTests(unittest.TestCase):
     """A start first brings the stopped server to the pinned content (ADR 0008)."""
 
@@ -1456,7 +1496,10 @@ class ContentTests(unittest.TestCase):
         self.assertEqual(self.changes(host), [])
 
     def test_a_new_loader_needs_the_world_archived_as_it_is(self):
+        properties = self.server / "server.properties"
+        properties.write_bytes(b"max-players=1\n")
         manifest = content_manifest()
+        manifest["server_properties"]["max-players"] = 10
         paper = manifest["artifacts"][0]
         self.assertEqual(paper["name"], "fabric")
         installed = jar(paper)  # the loader the server folder holds, from the repository's own pin
@@ -1466,10 +1509,14 @@ class ContentTests(unittest.TestCase):
         with self.assertRaisesRegex(crafty.CraftyError, "archive"):
             adapter.start("family")
         self.assertEqual((self.server / "fabric-server-launch.jar").read_bytes(), installed)
+        self.assertEqual(properties.read_bytes(), b"max-players=1\n")
         self.assertEqual(self.changes(host), [("imds",)])
         # Once the last archive holds the folder as it is, the new loader goes in, before anything else.
         adapter.stop("family")
-        adapter.start("family")
+        answer = adapter.start("family")
+        self.assertIn("kept_archive", answer)
+        self.assertIn("max-players", answer.get("changed_properties", []))
+        self.assertIn(b"max-players=10\n", properties.read_bytes())
         self.assertEqual((self.server / "fabric-server-launch.jar").read_bytes(), jar(paper))
         self.assertEqual(api.actions, ["start_server"])
 
@@ -1520,17 +1567,23 @@ class ContentTests(unittest.TestCase):
         self.assertEqual(len(host.copies), 2)
 
     def test_an_older_restore_keeps_that_archive_and_only_that_archive(self):
+        self.manifest["server_properties"]["max-players"] = 10
         adapter, api, host = self.adapter()
+        properties = self.server / "server.properties"
+        properties.write_bytes(b"local=old\nmax-players=1\n")
         loader = self.server / "fabric-server-launch.jar"
         loader.write_bytes(b"old")
         adapter.stop("family")
+        properties.write_bytes(b"local=new\n")
         old = "instances/family/crafty/20261010T180000Z.tar.gz"
         loader.write_bytes(b"newer")
         host.now = lambda: datetime.datetime(2026, 10, 11, 18, tzinfo=datetime.timezone.utc)
         adapter.stop("family")
         adapter.restore("family", old)
         kept = "instances/family/crafty/keep/20261010T180000Z.tar.gz"
+        self.assertEqual(properties.read_bytes(), b"local=old\nmax-players=1\n")
         self.assertEqual(adapter.start("family")["kept_archive"], kept)
+        self.assertTrue(properties.read_bytes().startswith(b"local=old\nmax-players=10\n"))
         self.assertEqual({k: v for k, v in host.stored.items() if "/keep/" in k},
                          {kept: host.stored[old], kept + ".sha256": host.stored[old + ".sha256"]})
 
@@ -1759,6 +1812,7 @@ class ContentTests(unittest.TestCase):
         self.assertEqual(self.geyser_config(), crafty._managed_file_bytes(self.raknet["managed_files"][0]))
         self.assertEqual(list((self.root / "crafty" / "staging").iterdir()), [])
         self.assertEqual(api.log, [])
+        self.assertFalse((self.server / "server.properties").exists())
 
     def test_a_server_started_during_the_downloads_keeps_its_jars(self):
         manifest = content_manifest()
@@ -1878,12 +1932,33 @@ class ContentTests(unittest.TestCase):
         self.assertEqual(host.compose.read_bytes(), crafty.render_compose(self.raknet, self.root / "crafty"))
         self.assertEqual(api.log, [])
 
+    def test_properties_are_read_after_crafty_restarts(self):
+        self.manifest["server_properties"]["max-players"] = 10
+        adapter, api, host = self.adapter()
+        properties = self.server / "server.properties"
+        properties.write_bytes(b"local=before\n")
+        host.on_compose_up = lambda: properties.write_bytes(b"local=after\nmax-players=1\n")
+        adapter.start("family")
+        self.assertTrue(properties.read_bytes().startswith(b"local=after\nmax-players=10\n"))
+
+    def test_a_game_working_in_its_folder_before_crafty_reports_it_keeps_its_properties(self):
+        adapter, api, host = self.adapter()
+        properties = self.server / "server.properties"
+        properties.write_bytes(b"max-players=1\n")
+        info = self.server.stat()
+        host.working.add((info.st_dev, info.st_ino))
+        with self.assertRaises(crafty.CraftyError):
+            adapter.start("family")
+        self.assertEqual(api.actions, [])
+        self.assertEqual(properties.read_bytes(), b"max-players=1\n")
+
     def test_a_server_started_while_crafty_restarts_fails_the_start(self):
         adapter, api, host = self.adapter()
         host.on_compose_up = lambda: setattr(api, "is_running", True)
         with self.assertRaisesRegex(crafty.CraftyError, "restarted"):
             adapter.start("family")
         self.assertEqual(api.log, [])
+        self.assertFalse((self.server / "server.properties").exists())
 
     def test_a_server_started_while_the_launch_command_changes_fails_the_start(self):
         adapter, api, host = self.adapter()
@@ -1922,7 +1997,8 @@ class ContentTests(unittest.TestCase):
 
     def test_a_running_server_keeps_its_content(self):
         adapter, api, host = self.adapter(FakeAPI(running=True))
-        adapter.start("family")
+        self.assertNotIn("changed_properties", adapter.start("family"))
+        self.assertFalse((self.server / "server.properties").exists())
         self.assertEqual(self.changes(host), [])
         self.assertEqual(self.geyser_config(), crafty._managed_file_bytes(self.raknet["managed_files"][0]))
 
@@ -2065,6 +2141,142 @@ class ContentTests(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             code = crafty.main(["--config", str(path), "start", world, *flags], api=api, host=host, manifest=manifest or pinned)
         return code, json.loads(output.getvalue()), api, host
+
+    def test_the_cli_applies_world_and_base_properties_before_start_and_leaves_a_match_alone(self):
+        properties = self.server / "server.properties"
+        old = b"# local\r\nmax-players=1\r\nextra=\xff\nmotd=old text"
+        properties.write_bytes(old)
+        properties.chmod(0o640)
+        pinned = self.root / "custom.json"
+        manifest = pinned_manifest()
+        manifest["base"]["server_properties"] = {"server-port": 25565, "max-players": 12, "motd": "base text"}
+        manifest["worlds"][0]["server_properties"] = {"motd": "world text"}
+        pinned.write_text(json.dumps(manifest))
+        api, loaded = FakeAPI(name="survival"), []
+        request = api.request
+
+        def seen(method, path, body=None, text=None):
+            if path.endswith("/action/start_server"):
+                loaded.append(properties.read_bytes())
+            return request(method, path, body, text)
+
+        api.request = seen
+        code, answer, _, host = self.cli_start(api=api, manifest=pinned)
+        self.assertEqual((code, answer["ready"]), (0, True))
+        self.assertEqual(answer.get("changed_properties"), ["max-players", "motd", "server-port"])
+        self.assertNotIn("world text", json.dumps(answer))
+        self.assertNotIn("old text", json.dumps(answer))
+        self.assertEqual(stat.S_IMODE(properties.stat().st_mode), 0o640)
+        self.assertFalse(any(call[0] == "fetch" for call in host.calls))
+        expected = b"# local\r\nmax-players=12\r\nextra=\xff\nmotd=world text\nserver-port=25565\n"
+        self.assertEqual(loaded, [expected])
+        api.is_running = False
+        os.utime(properties, (1000, 1000))
+        before = properties.stat()
+        code, answer, _, _ = self.cli_start(api=api, manifest=pinned)
+        self.assertEqual(code, 0)
+        self.assertNotIn("changed_properties", answer)
+        after = properties.stat()
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        self.assertEqual(loaded, [expected, expected])
+
+    def test_another_start_repairs_drift_with_everything_else_in_place(self):
+        self.manifest["server_properties"]["difficulty"] = "normal"
+        adapter, api, host = self.adapter()
+        properties = self.server / "server.properties"
+        expected = crafty.render_properties(self.manifest["server_properties"])
+        properties.write_bytes(expected)
+        adapter.start("family")
+        properties.write_bytes(expected.replace(b"difficulty=normal", b"difficulty=easy"))
+        api.is_running = False
+        host.calls.clear()
+        api.log.clear()
+        result = adapter.start("family")
+        self.assertEqual(result.get("changed_properties"), ["difficulty"])
+        self.assertEqual(properties.read_bytes(), expected)
+        self.assertEqual(self.changes(host), [("imds",)])
+        self.assertEqual(api.log, ["settings", "start_server"])
+
+    def test_a_game_started_while_reading_properties_keeps_its_file(self):
+        properties = self.server / "server.properties"
+        open_file = os.open
+
+        def start_during_read(name, *args, **kwargs):
+            if name == "server.properties":
+                api.is_running = True
+            return open_file(name, *args, **kwargs)
+
+        for original in (b"max-players=1\n", crafty.render_properties(self.manifest["server_properties"])):
+            properties.write_bytes(original)
+            api = FakeAPI(name="survival")
+            with unittest.mock.patch.object(os, "open", side_effect=start_during_read):
+                code, _, _, _ = self.cli_start(api=api)
+            self.assertEqual((code, api.actions), (1, []))
+            self.assertEqual(properties.read_bytes(), original)
+
+    def test_an_invalid_property_cannot_change_any_line_or_leak_a_value(self):
+        properties = self.server / "server.properties"
+        properties.write_bytes(b"max-players=1\n")
+        pinned = self.root / "custom.json"
+        for key, value in [("invalid name", "private"), ("motd", "private\rline"), ("motd", "private\nline"),
+                           ("motd", "private\x00"), ("motd", "private\ud800"), ("motd", ["private"])]:
+            manifest = pinned_manifest()
+            manifest["worlds"][0]["server_properties"][key] = value
+            pinned.write_text(json.dumps(manifest))
+            code, answer, api, _ = self.cli_start(manifest=pinned)
+            self.assertEqual((code, api.actions), (1, []))
+            self.assertNotIn("private", json.dumps(answer))
+            self.assertEqual(properties.read_bytes(), b"max-players=1\n")
+
+    def test_server_properties_must_be_a_regular_file(self):
+        properties = self.server / "server.properties"
+        outside = self.root / "outside"
+        outside.write_bytes(b"untouched")
+        properties.symlink_to(outside)
+        code, _, api, _ = self.cli_start()
+        self.assertEqual((code, api.actions), (1, []))
+        self.assertTrue(properties.is_symlink())
+        self.assertEqual(outside.read_bytes(), b"untouched")
+        properties.unlink()
+        os.mkfifo(properties)
+        code, _, api, _ = self.cli_start()
+        self.assertEqual((code, api.actions), (1, []))
+        self.assertTrue(stat.S_ISFIFO(properties.stat().st_mode))
+        properties.unlink()
+        properties.mkdir()
+        code, _, api, _ = self.cli_start()
+        self.assertEqual((code, api.actions), (1, []))
+        self.assertTrue(properties.is_dir())
+
+    def test_an_oversized_file_is_never_truncated_to_make_room_for_properties(self):
+        properties = self.server / "server.properties"
+        for size in (crafty.PROPERTIES_LIMIT, crafty.PROPERTIES_LIMIT + 1):
+            properties.write_bytes(b"#" * size)
+            code, _, api, _ = self.cli_start()
+            self.assertEqual((code, api.actions), (1, []))
+            self.assertEqual(properties.read_bytes(), b"#" * size)
+
+    def test_a_failed_read_or_write_preserves_the_original_and_blocks_start(self):
+        properties = self.server / "server.properties"
+        properties.write_bytes(b"untouched")
+        open_file, replace = os.open, os.replace
+
+        def unreadable(name, *args, **kwargs):
+            if name == "server.properties":
+                raise PermissionError(errno.EACCES, "permission denied")
+            return open_file(name, *args, **kwargs)
+
+        def fail(source, target, **kwargs):
+            if target == "server.properties":
+                raise OSError(errno.ENOSPC, "disk full")
+            replace(source, target, **kwargs)
+
+        for operation, failure in [("open", unreadable), ("replace", fail)]:
+            with self.subTest(operation=operation), unittest.mock.patch.object(os, operation, side_effect=failure):
+                code, _, api, _ = self.cli_start()
+                self.assertEqual((code, api.actions), (1, []))
+                self.assertEqual(properties.read_bytes(), b"untouched")
+                self.assertEqual(list(self.server.glob(".server.properties.*")), [])
 
     def test_the_cli_start_applies_the_manifest_beside_the_adapter_and_fails_without_it(self):
         code, answer, api, host = self.cli_start(manifest=self.root / "missing.json")
@@ -3059,6 +3271,7 @@ class ProvisionTests(unittest.TestCase):
     def archive(self, stamp: str, level: bytes, verified: bool = True) -> str:
         """Store an archive of the world as an earlier host's stop stored it, with a jar no start wants any more."""
         members = [member("survival", tarfile.DIRTYPE), member("survival/fabric-server-launch.jar", data=b"an older paper"),
+                   member("survival/server.properties", data=b"local=archived\nmax-players=1\n"),
                    member("survival/plugins", tarfile.DIRTYPE), member("survival/mods/Old.jar", data=b"old"),
                    member("survival/survival", tarfile.DIRTYPE), member("survival/survival/level.dat", data=level)]
         buffer = io.BytesIO()
@@ -3097,6 +3310,7 @@ class ProvisionTests(unittest.TestCase):
         client.assert_called_once_with("https://127.0.0.1:8443", None)
         answer = json.loads(output.getvalue())
         self.assertEqual((code, answer["instance"], answer["application"], answer["ready"]), (0, "survival", "running", True))
+        self.assertNotIn("changed_properties", answer)
         # Nothing ran before user data finished; then the Compose file, the service, and the adapter's own API key.
         self.assertEqual(self.host.calls[:2], [("compose", "write"), ("service", "start")])
         self.assertEqual(self.host.compose.read_bytes(), crafty.render_compose(self.manifest, self.root / "crafty"))
@@ -3142,6 +3356,7 @@ class ProvisionTests(unittest.TestCase):
 
     def test_a_replaced_host_brings_back_the_newest_archive_with_its_checksum(self):
         self.archive("keep/20261012T180000Z", b"kept for a rollback")
+        self.manifest["server_properties"]["max-players"] = 10
         self.archive("20261009T180000Z", b"an earlier session")
         newest = self.archive("20261010T180000Z", b"the last session")
         self.archive("20261011T180000Z", b"an upload that never got its checksum", verified=False)
@@ -3153,6 +3368,8 @@ class ProvisionTests(unittest.TestCase):
         # The server created for the import held no play, so nothing of it is kept.
         self.assertEqual(list((self.root / "crafty" / "staging").iterdir()), [])
         # The start then applies the pinned content and the allowlist to the restored world as to any other.
+        self.assertTrue((self.server / "server.properties").read_bytes().startswith(b"local=archived\nmax-players=10\n"))
+        self.assertIn("max-players", result["changed_properties"])
         self.assertEqual((self.server / "fabric-server-launch.jar").read_bytes(), jar(self.manifest["artifacts"][0]))
         self.assertFalse((self.server / "mods" / "Old.jar").exists())
         self.assertEqual(json.loads((self.server / "whitelist.json").read_text()), [JAVA])

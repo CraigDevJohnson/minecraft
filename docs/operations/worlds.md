@@ -51,6 +51,14 @@ World and mod ids match `^[a-z][a-z0-9-]{0,31}$`, because they travel unquoted i
 
 Only a mod a world lists can be switched on for it. The mods list the Launcher answers carries each mod's `source`, its page on Modrinth, which the Launcher works out from the pinned `url`; the site links the mod's name to it. A Member with the site's `minecraft-admin` grant switches mods on the site; an operator can use the [Server control workflow](cloud-controls.md#the-server-control-workflow) or `task server:mod-on` and `task server:mod-off`. The Launcher keeps only the switches that differ from the defaults, in `/<resource_prefix>/launcher/mods`, and a switch applies at that world's next start. At that start the adapter downloads and checks any jar it lacks, writes the managed files of the mods that are on, and removes every other jar directly in `mods/`. A mod's own configuration under `config/` and its data in the world folder stay, so switching a mod back on brings its data back.
 
+## Change a server property
+
+Edit `base.server_properties` in [`server.json`](../../runtime/crafty/server.json) for a shared setting, or the world's `server_properties` for an override. Stop all worlds before [Deploy](cloud-controls.md#deploys). The adapter applies the settings before Crafty starts the game, including the first start after a restore. Asking to start a running game leaves it alone.
+
+The next start overwrites manual edits to managed settings. Other keys, comments and blank lines stay in place. Removing a key from both the base and the world stops managing it and leaves its last value in the file. A missing file starts with just the managed settings. If the file cannot be read safely or the update would take it over 1 MiB, the start fails without replacing it.
+
+When the adapter updates the file, the host command `minecraft-instance start` returns the key names in `changed_properties`, without values. To verify a change such as `view-distance`, start the world through the Launcher and [open a Session Manager shell](crafty.md#open-a-shell-on-the-host). Check just that key in the world's `server.properties` under `/srv/minecraft/crafty/servers/<server-folder>/`.
+
 ## Check a Minecraft update
 
 Every Monday at 15:17 UTC, [Pins](https://github.com/CraigDevJohnson/minecraft/actions/workflows/pins.yml) verifies every download and reports readiness for Mojang's latest Java Edition release. To check another release, choose **Run workflow**, set `readiness` to a version such as `26.4`, and leave `modrinth_version` blank. Use `latest` for the weekly report. Leave both inputs blank for the usual SHA-256 check.
