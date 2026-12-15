@@ -6,6 +6,7 @@ Notable changes to the family's Minecraft worlds and the tooling around them, ne
 
 ### Added
 
+- Deploy lists each world's host state. By default it refuses to apply if any existing host is active or its state is unknown (#136).
 - Each world's first start after the next Launcher deploy enables crash recovery. Crafty tries to restart a crashed game up to four times in a row (refs #135).
 - The weekly Pins report lists which mods have a build for the next Minecraft Java release and flags new Bedrock or Java support in Geyser (#133).
 

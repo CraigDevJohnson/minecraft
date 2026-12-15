@@ -32,6 +32,10 @@ on:
         description: For apply, the plan digest from the summary of the plan run you read
         type: string
         default: ''
+      allow_running_worlds:
+        description: Skip the stopped-world check on apply (risk of losing progress since the last archive)
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -117,5 +121,6 @@ jobs:
           DEPLOY_DIR: ${{ runner.temp }}/deploy
           MODE: ${{ inputs.mode || 'plan' }}
           APPROVED_PLAN: ${{ inputs.plan }}
+          ALLOW_RUNNING_WORLDS: ${{ inputs.allow_running_worlds }}
           AWS_EC2_METADATA_DISABLED: 'true'
         run: bash scripts/deploy_tofu.sh "$MODE"
