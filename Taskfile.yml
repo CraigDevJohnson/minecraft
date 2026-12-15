@@ -48,6 +48,18 @@ tasks:
     desc: Restore an archive into a stopped world, then start it; WORLD=<id> ARCHIVE=<name such as 20261016T031500Z.tar.gz>
     cmd: ./scripts/launcher_call.sh restore {{if .WORLD}}--world "{{.WORLD}}"{{end}} --archive "{{.ARCHIVE}}"
 
+  server:archives:
+    desc: List ordinary and kept archives with their sizes in bytes for WORLD=<id>
+    requires:
+      vars: [WORLD]
+    cmd: ./scripts/launcher_call.sh archives --world {{.WORLD | shellQuote}}
+
+  server:drill:
+    desc: Restore the newest ordinary archive of stopped WORLD=<id>, wait for ready, then stop without force
+    requires:
+      vars: [WORLD]
+    cmd: ./scripts/launcher_call.sh drill --world {{.WORLD | shellQuote}}
+
   server:mods:
     desc: List each world's mods and whether each is on
     cmd: ./scripts/launcher_call.sh mods
