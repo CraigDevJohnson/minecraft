@@ -43,6 +43,11 @@ with open(os.environ["COMMAND_LOG"], "a") as log:
     log.write(json.dumps([name, *args]) + "\\n")
 if name == "id": print("0")
 elif name == "uname": print("aarch64")
+elif name == "install":
+    if args[:2] == ["-D", "-m"] and len(args) == 5:
+        pathlib.Path(args[-1]).parent.mkdir(parents=True, exist_ok=True)
+        args = args[1:]
+    os.execv("/usr/bin/install", [name, *args])
 elif name == "timeout":
     assert args[0] == "--kill-after=10s"
     sys.exit(subprocess.call(args[2:]))
@@ -50,7 +55,7 @@ elif name == os.environ.get("FAILING"):
     sys.exit(1)
 ''')
         fake.chmod(0o755)
-        for command in ("id", "uname", "timeout", "apt-get", "systemctl", "docker", "shutdown", "sync"):
+        for command in ("id", "uname", "install", "timeout", "apt-get", "systemctl", "docker", "shutdown", "sync"):
             (binaries / command).symlink_to(fake)
         (root / "etc/systemd/system").mkdir(parents=True)
         (root / "etc/os-release").write_text('ID=ubuntu\nVERSION_ID="24.04"\n')
@@ -119,6 +124,7 @@ elif name == os.environ.get("FAILING"):
 
             self.assertTrue((root / "var/lib/minecraft/bootstrapped").exists())
             again = root / "var/lib/cloud/scripts/per-boot/minecraft-world-bootstrap"
+            self.assertIn(["install", "-D", "-m", "0700", str(script), str(again)], calls)
             self.assertEqual(again.read_text(), script.read_text())
             self.assertEqual(again.stat().st_mode & 0o777, 0o700)
             self.assertEqual(calls[-1], ["shutdown", "-h", "now"])
