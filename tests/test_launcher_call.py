@@ -4,6 +4,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -32,8 +33,32 @@ if [[ -z "$line" ]]; then
   echo "no answer scripted for $method $url" >&2
   exit 7
 fi
+if [[ "$line" == curl_error* ]]; then
+  echo "${line#*	}" >&2
+  exit 7
+fi
 printf '%s\\n%s' "${line#*	}" "${line%%	*}"
 """
+
+
+DRILL = ["drill", "--world", "creative"]
+STATUS = "GET /server?world=creative"
+ARCHIVES = "GET /server/archives?world=creative"
+STOPPED = (200, {"state": "stopped", "connection": {"address": "private"}})
+READY = (200, {"state": "ready", "start_pending": False, "name": "private"})
+NEWEST_ORDINARY = "20261212T123456Z.tar.gz"
+ROWS = [
+    {"name": "20261211T123456Z.tar.gz", "size": 123, "modified": "2026-12-15T12:35:00Z"},
+    {"name": "keep/20261214T123456Z.tar.gz", "size": 789, "kept": True, "modified": "2026-12-14T12:35:00Z"},
+    {"name": NEWEST_ORDINARY, "size": 4000000000, "modified": "2026-12-12T12:35:00Z"},
+]
+
+
+def listing(rows):
+    return 200, {"world": "creative", "archives": rows, "detail": "private"}
+
+
+RESTORING = [STOPPED, listing(ROWS), (202, {"state": "starting", "detail": "private"})]
 
 
 class LauncherCallTests(unittest.TestCase):
@@ -51,7 +76,7 @@ class LauncherCallTests(unittest.TestCase):
         sleep.write_text("#!/usr/bin/env bash\nexit 0\n")
         sleep.chmod(sleep.stat().st_mode | stat.S_IXUSR)
 
-    def call(self, action, answers, *, use_profile=False):
+    def call(self, action, answers, *, use_profile=False, workflow=False, sleep_seconds=None):
         scenario = self.tmp / "scenario"
         scenario.write_text("".join(f"{status}\t{json.dumps(body)}\n" for status, body in answers))
         log = self.tmp / "requests"
@@ -67,7 +92,21 @@ class LauncherCallTests(unittest.TestCase):
             aws.write_text('#!/usr/bin/env bash\necho aws >> "$FAKE_CURL_LOG"\nexit 1\n')
             aws.chmod(aws.stat().st_mode | stat.S_IXUSR)
             env.update(AWS_PROFILE="example", AWS_ACCESS_KEY_ID="", AWS_SECRET_ACCESS_KEY="")
-        completed = subprocess.run(["bash", str(SCRIPT), *action], capture_output=True, text=True, env=env, check=False)
+        command = ["bash", str(SCRIPT), *action]
+        if sleep_seconds is not None:
+            clock = self.tmp / "clock"
+            clock.write_text(f"sleep() {{ SECONDS=$((SECONDS + {sleep_seconds})); }}\n")
+            env["BASH_ENV"] = str(clock)
+        if workflow:
+            source = (ROOT / ".github/workflows/server-control.yml").read_text()
+            self.assertRegex(source, rf"(?m)^        options: \[[^\n]*\b{action[0]}\b")
+            step = textwrap.dedent(source.rsplit("        run: |\n", 1)[1])
+            self.summary = self.tmp / "summary"
+            self.summary.write_text("")
+            env.update(ACTION=action[0], WORLD=action[-1], NOBODY_PLAYING="true", ARCHIVE="private",
+                       GITHUB_STEP_SUMMARY=str(self.summary))
+            command = ["bash", "-eo", "pipefail", "-c", step]
+        completed = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, env=env, check=False)
         return completed, log.read_text().splitlines()
 
     def test_start_follows_a_start_someone_else_began(self):
@@ -258,6 +297,205 @@ class LauncherCallTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertNotIn(key, completed.stdout)
         self.assertNotIn("private", completed.stdout)
+
+    def test_archive_actions_need_exactly_one_world_before_credentials(self):
+        for action in ("archives", "drill"):
+            for args in ([], ["--world", "none"], ["--world", ""], ["--world", "bad/id"],
+                         ["--world", "creative", "--world", "survival"], ["--world", "creative", "--force"],
+                         ["--world", "creative", "--archive", NEWEST_ORDINARY]):
+                with self.subTest(action=action, args=args):
+                    result, calls = self.call([action, *args], [], use_profile=True)
+                    self.assertEqual((result.returncode, calls), (2, []))
+                    self.assertIn("--world", result.stderr)
+
+    def test_archives_lists_names_and_bytes_or_reports_an_empty_list(self):
+        for rows in (ROWS, []):
+            result, calls = self.call(["archives", "--world", "creative"], [listing(rows)])
+            self.assertEqual(calls, [ARCHIVES])
+            self.assertEqual(self.sent(), [])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("creative", result.stdout)
+            self.assertNotIn("private", result.stdout + result.stderr)
+            if not rows:
+                self.assertIn("no archives", result.stdout.lower())
+            for row in rows:
+                self.assertIn(f'{row["name"]} {row["size"]} bytes', result.stdout)
+
+    def test_archive_actions_reject_an_unconfirmed_or_invalid_list_in_full(self):
+        bad_rows = [None, {}, {"name": NEWEST_ORDINARY, "size": -1}, {"name": NEWEST_ORDINARY, "size": True},
+                    {"name": NEWEST_ORDINARY, "size": "private"}, {"name": NEWEST_ORDINARY, "size": 1, "kept": True},
+                    {"name": "20260230T120000Z.tar.gz", "size": 2},
+                    {"name": NEWEST_ORDINARY + "\nprivate", "size": 1}, {"name": "other/" + NEWEST_ORDINARY, "size": 2}]
+        for response in [(502, {"detail": "private"}), (200, "private"), listing(None),
+                         (200, {"world": "survival", "archives": ROWS}),
+                         *(listing([ROWS[-1], bad]) for bad in bad_rows)]:
+            for action in ("archives", "drill"):
+                with self.subTest(action=action, response=response):
+                    before = [STOPPED] if action == "drill" else []
+                    result, calls = self.call([action, "--world", "creative"], [*before, response])
+                    self.assertEqual(calls, [STATUS] * len(before) + [ARCHIVES])
+                    self.assertEqual(result.returncode, 1)
+                    self.assertNotIn("private", result.stdout + result.stderr)
+                    self.assertNotIn(NEWEST_ORDINARY, result.stdout + result.stderr)
+
+    def test_drill_requires_a_confirmed_stopped_world_and_an_ordinary_archive(self):
+        for response in [(200, {"state": state}) for state in
+                         ("ready", "starting", "maintenance", "stopping", "failed", "unknown", "private", "stopped\n")] + [
+                             (502, {"state": "stopped"}), (200, {"last_known": "stopped"})]:
+            result, calls = self.call(DRILL, [response])
+            self.assertEqual((result.returncode, calls), (1, [STATUS]))
+            self.assertIn("stopped", result.stderr)
+            self.assertNotIn("private", result.stdout + result.stderr)
+        for rows in ([], [ROWS[1]]):
+            result, calls = self.call(DRILL, [STOPPED, listing(rows)])
+            self.assertEqual((result.returncode, calls), (1, [STATUS, ARCHIVES]))
+            self.assertIn("ordinary", result.stderr)
+
+    def test_drill_times_one_restore_and_one_unforced_stop_between_confirmed_states(self):
+        pending = (200, {"state": "ready", "start_pending": True})
+        starting = [(503, {"state": "ready"}), (200, {"state": "unknown"}), (200, {"state": "starting"})] + [pending] * 8
+        stopping = [(200, {"state": "stopping"}), (502, {"state": "stopped"}), STOPPED]
+        result, calls = self.call(DRILL, [*RESTORING, *starting, READY, (202, {"state": "stopping"}), *stopping],
+                                  sleep_seconds=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, [STATUS, ARCHIVES, "POST /server/restore", *([STATUS] * (len(starting) + 1)),
+                                 "POST /server/stop", STATUS, STATUS, STATUS])
+        self.assertEqual(self.sent(), [{"world": "creative", "archive": NEWEST_ORDINARY}, {"world": "creative"}])
+        self.assertNotIn("private", result.stdout + result.stderr)
+        self.assertIn("creative", result.stdout)
+        self.assertIn(NEWEST_ORDINARY, result.stdout)
+        phases = []
+        for label in ("restore to ready", "ready to stopped", "total"):
+            line = next(line for line in result.stdout.lower().splitlines() if line.startswith(label))
+            self.assertRegex(line, r"\d+ seconds$")
+            phases.append(int(line.split()[-2]))
+        self.assertGreaterEqual(phases[0], 120)
+        self.assertGreaterEqual(phases[1], 30)
+        self.assertEqual(phases[2], phases[0] + phases[1])
+
+    def test_drill_accepts_a_concurrent_stop(self):
+        for stop in ([STOPPED], [(200, {"state": "stopping"}), STOPPED]):
+            result, calls = self.call(DRILL, [*RESTORING, READY, *stop])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(calls, [STATUS, ARCHIVES, "POST /server/restore", STATUS, "POST /server/stop",
+                                     *([STATUS] * (len(stop) - 1))])
+
+    def test_drill_never_stops_after_an_unconfirmed_or_failed_restore(self):
+        for restore in ([(409, {"code": "not_stopped"})], [(502, {"code": "private"})], [READY],
+                        [(202, {"state": "failed"})], [RESTORING[-1], (200, {"state": "failed"})],
+                        [RESTORING[-1], (200, {"state": "private"})],
+                        [RESTORING[-1], (200, {"state": "ready", "start_pending": "false"})]):
+            result, calls = self.call(DRILL, [STOPPED, listing(ROWS), *restore])
+            self.assertEqual(calls, [STATUS, ARCHIVES, "POST /server/restore"] + [STATUS] * (len(restore) - 1))
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(NEWEST_ORDINARY, result.stdout + result.stderr)
+            self.assertNotIn("private", result.stdout + result.stderr)
+
+    def test_drill_reports_a_refused_or_failed_stop_without_retry_or_private_details(self):
+        for code in ("players_online", "players_unknown", "private"):
+            result, calls = self.call(DRILL, [*RESTORING, READY, (409, {"code": code, "players": ["private"]})])
+            self.assertEqual(calls, [STATUS, ARCHIVES, "POST /server/restore", STATUS, "POST /server/stop"])
+            self.assertEqual(self.sent()[-1], {"world": "creative"})
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(NEWEST_ORDINARY, result.stdout + result.stderr)
+            self.assertNotIn("private", result.stdout + result.stderr)
+            if code != "private":
+                self.assertIn(code, result.stderr)
+        result, calls = self.call(DRILL, [*RESTORING, READY, (202, {"state": "stopping"}), READY])
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(calls[-2:], ["POST /server/stop", STATUS])
+        self.assertIn("joined", result.stderr)
+        self.assertNotIn("private", result.stdout + result.stderr)
+
+    def test_drill_does_not_retry_an_unconfirmed_write_or_print_transport_errors(self):
+        for responses, path in (([STOPPED, listing(ROWS)], "restore"), ([*RESTORING, READY], "stop")):
+            result, calls = self.call(DRILL, responses)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(calls.count(f"POST /server/{path}"), 1)
+            self.assertEqual(calls[-1], f"POST /server/{path}")
+            self.assertIn(NEWEST_ORDINARY, result.stdout)
+            self.assertNotIn("lambda-url", result.stdout + result.stderr)
+
+    def test_drill_retries_lost_poll_responses_but_sends_each_write_once(self):
+        lost = ("curl_error", "private transport error")
+        result, calls = self.call(DRILL, [*RESTORING, lost, READY, (202, {"state": "stopping"}), lost, STOPPED])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, [STATUS, ARCHIVES, "POST /server/restore", STATUS, STATUS,
+                                 "POST /server/stop", STATUS, STATUS])
+        self.assertEqual(self.sent(), [{"world": "creative", "archive": NEWEST_ORDINARY}, {"world": "creative"}])
+        self.assertNotIn("private", result.stdout + result.stderr)
+
+    def test_drill_refuses_contradictory_states_with_no_further_write(self):
+        for replies, writes in (
+            ([(200, {"state": "stopped", "world": "survival"})], []),
+            ([*RESTORING, (200, {"state": "ready", "code": "no_server"})], ["POST /server/restore"]),
+            ([*RESTORING, READY, (202, {"state": "stopping"}), (200, {"state": "stopped", "start_pending": True})],
+             ["POST /server/restore", "POST /server/stop"]),
+        ):
+            with self.subTest(reply=replies[-1]):
+                result, calls = self.call(DRILL, replies)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual([call for call in calls if call.startswith("POST")], writes)
+                self.assertNotIn("Total", result.stdout)
+
+    def test_drill_stops_polling_when_the_launcher_refuses_a_read(self):
+        result, calls = self.call(DRILL, [*RESTORING, (403, {"detail": "private"}), READY])
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(calls, [STATUS, ARCHIVES, "POST /server/restore", STATUS])
+        self.assertIn("status", result.stderr)
+        self.assertNotIn("private", result.stdout + result.stderr)
+
+    def test_drill_reports_a_backup_lost_since_listing_in_the_workflow_summary(self):
+        for status, code, reason in ((404, "archive_not_found", "not found"),
+                                     (409, "archive_incomplete", "checksum"),
+                                     (502, "archives_unconfirmed", "check the archive")):
+            with self.subTest(code=code):
+                result, calls = self.call(DRILL, [STOPPED, listing(ROWS), (status, {"code": code, "player": "private"})],
+                                          workflow=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(calls, [STATUS, ARCHIVES, "POST /server/restore"])
+                summary = self.summary.read_text()
+                self.assertIn(NEWEST_ORDINARY, summary)
+                self.assertIn(reason, summary)
+                self.assertNotIn("private", summary + result.stdout + result.stderr)
+
+    def test_drill_shares_one_deadline_across_both_waits(self):
+        responses = [*RESTORING, READY, (202, {"state": "stopping"}), STOPPED]
+        result, calls = self.call(DRILL, responses, sleep_seconds=45 * 60)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("timed out", result.stderr)
+        self.assertEqual(calls, [STATUS, ARCHIVES, "POST /server/restore", STATUS, "POST /server/stop"])
+        result, calls = self.call(DRILL, responses, sleep_seconds=61 * 60)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("timed out", result.stderr)
+        self.assertEqual(calls, [STATUS, ARCHIVES, "POST /server/restore"])
+
+    def test_workflow_requires_a_world_and_reports_a_failed_drill_even_with_nobody_playing_checked(self):
+        for action in ("drill", "archives"):
+            result, calls = self.call([action, "none"], [], workflow=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(calls, [])
+            self.assertIn("--world", self.summary.read_text())
+        result, calls = self.call(["archives", "creative"], [listing(ROWS)], workflow=True)
+        self.assertEqual((result.returncode, calls), (0, [ARCHIVES]))
+        self.assertIn(NEWEST_ORDINARY, self.summary.read_text())
+        result, calls = self.call(DRILL, [*RESTORING, READY, (202, {"state": "stopping"}), STOPPED], workflow=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.sent(), [{"world": "creative", "archive": NEWEST_ORDINARY}, {"world": "creative"}])
+        summary = self.summary.read_text()
+        for item in (NEWEST_ORDINARY, "Restore to ready", "Ready to stopped", "Total"):
+            self.assertIn(item, summary)
+        self.assertNotIn("private", summary)
+
+        result, calls = self.call(DRILL, [*RESTORING, READY, (409, {"code": "players_online", "players": ["private"]})],
+                                  workflow=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.sent(), [{"world": "creative", "archive": NEWEST_ORDINARY}, {"world": "creative"}])
+        summary = self.summary.read_text()
+        self.assertIn("players_online", summary)
+        self.assertIn(NEWEST_ORDINARY, summary)
+        self.assertNotIn("private", summary + result.stdout + result.stderr)
+        self.assertTrue(summary.endswith("```\n"))
 
     def sent(self):
         return [json.loads(line) for line in self.bodies.read_text().splitlines()]
