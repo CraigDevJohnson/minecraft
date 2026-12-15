@@ -24,6 +24,21 @@ OpenTofu runs against a temporary copy of source, with temporary home, data and 
 
 The approved test seams are infrastructure plan/policy assertions, storage and bootstrap OS boundaries, the Crafty adapter against a fake Crafty API and host, the world hosts' first-boot script against a fake operating system, the pin checker against fake downloads, the Launcher package, the workflow guards and policy examples, allowlist commands, the private input commands and the Deploy workflow's read of its inputs against a stand-in `aws`, and operator AWS/SSM orchestration with its DNS updates. Tests exercise public operations with controlled external boundaries; they never access live disks, launch Minecraft, or call AWS or Cloudflare. See [infrastructure operations](operations/infrastructure.md) for the live evidence still required.
 
+## Check pinned releases
+
+Every Monday at 07:23 UTC, [Security](https://github.com/CraigDevJohnson/minecraft/actions/workflows/security.yml) checks the release versions that Dependabot leaves to the maintainer. Choose **Run workflow** to check sooner. Neither report changes a pin or needs cloud credentials.
+
+- `go-toolchains` reads the `toolchain` directive in each Lambda's `go.mod`. It also checks pull requests that change `lambda/`. The runner's Go version plays no part in the comparison.
+- `upstream-drift` checks the four versions in `tools/lock.json`, the three tool downloads in `.github/workflows/security.yml`, the Crafty version in `runtime/crafty/server.json` and the AWS CLI version in `scripts/install_aws_cli.sh`. It also checks that `.opentofu-version` exists and matches the OpenTofu lock.
+
+Run `python3 scripts/check_upstream.py` for both reports, or add `--go-only` or `--tools-only`. The command reads public release metadata. The offline tests in `task check` use fixtures.
+
+A newer stable patch on the pinned major and minor fails the check. For example, with `1.12.6` pinned, `1.12.13` needs review even when `1.13.11` is available. A newer minor or major alone is informational. If the feed lists no release on the pinned line, the report shows `INFO`. Check the pin for a typo.
+
+A missing pin, incomplete feed or failed request makes the report fail. The public endpoints can rate-limit requests. Retry later if the report shows HTTP 429. This check compares version labels. It does not verify artifact contents or determine whether an advisory affects deployed code. When adding a new tool or Lambda, include it in [the release check](../scripts/check_upstream.py). The AWS CLI feed covers v2 tags only.
+
+Review updates in a separate PR. Keep download checksums and duplicate pins in sync. Changing the AWS CLI installer [replaces every world host](operations/worlds.md), so plan that change with all worlds stopped.
+
 ## Shared instance contract
 
 Each world of `runtime/crafty/server.json` (`survival`, `creative`, `adventure`) runs on a host of its own, as that host's one server instance, named by the world's id and run by Crafty Controller ([ADR 0009](adr/0009-one-host-per-world.md)). World, instance and mod IDs begin with a lowercase letter, contain only lowercase letters, digits, and hyphens, and are at most 32 characters. On a world host `/srv/minecraft` is a folder on the root disk; Crafty's configuration, server folders, staging and state live under `/srv/minecraft/crafty/`; archives go to `instances/<world>/crafty/` within the private environment bucket ([Crafty host](operations/crafty.md)). The family host of [ADR 0004](adr/0004-crafty-multiverse-rebuild.md), whose instance was `family` on a retained data disk, is removed from the configuration and retired by the Deploy the [worlds runbook](operations/worlds.md#the-family-hosts-retirement) describes; its archives stay under `instances/family/crafty/`.
