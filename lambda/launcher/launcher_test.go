@@ -319,7 +319,6 @@ func TestWorldIdleStopTime(t *testing.T) {
 		{"empty", "30", idle, Ready, "2026-10-11T19:40:00Z"},
 		{"other duration", "45", idle, Ready, "2026-10-11T19:55:00Z"},
 		{"no duration", "", idle, Ready, ""},
-		{"invalid duration", "5", idle, Ready, ""},
 		{"missing parameter", "30", "", Ready, ""},
 		{"no marker", "30", `{` + launch + `}`, Ready, ""},
 		{"bad time", "30", `{` + launch + `,"idle_since":"soon"}`, Ready, ""},
@@ -327,6 +326,7 @@ func TestWorldIdleStopTime(t *testing.T) {
 		{"before launch", "30", `{` + launch + `,"idle_since":"2026-10-11T14:00:00Z"}`, Ready, ""},
 		{"future marker", "30", `{` + launch + `,"idle_since":"2026-10-11T20:00:00Z"}`, Ready, ""},
 		{"different launch", "30", `{"launch_time":"2026-10-11T12:00:00Z",` + since + `}`, Ready, ""},
+		{"invalid block", "30", `{` + launch + `,` + since + `,"blocked":true}`, Ready, ""},
 		{"blocked", "30", `{` + launch + `,` + since + `,"blocked":"failed"}`, Ready, ""},
 		{"draining", "30", `{` + launch + `,` + since + `,"drain_command_id":"x"}`, Stopping, ""},
 		{"stopping", "30", `{` + launch + `,"idle_since":false,"stop_requested":true}`, Stopping, ""},
@@ -355,9 +355,18 @@ func TestWorldIdleStopTime(t *testing.T) {
 			check := func(state, want string) {
 				t.Helper()
 				code, body := serve(t, server, "GET", "/server")
-				world := body["worlds"].([]any)[0].(map[string]any)
+				worlds, ok := body["worlds"].([]any)
+				if code != 200 || !ok || len(worlds) != 2 {
+					t.Fatalf("GET /server: got %d %v", code, body)
+				}
+				world := worlds[0].(map[string]any)
 				got, present := world["idle_stop_at"]
-				if code != 200 || world["state"] != state || present != (want != "") || present && got != want {
+				_, onOtherWorld := worlds[1].(map[string]any)["idle_stop_at"]
+				_, players := world["players"]
+				if body["idle_stop_at"] != got || onOtherWorld || players {
+					t.Fatalf("unexpected world fields in %v", body)
+				}
+				if world["state"] != state || present != (want != "") || present && got != want {
 					t.Fatalf("got %d %v, want %s with idle_stop_at %q", code, world, state, want)
 				}
 			}
@@ -366,6 +375,10 @@ func TestWorldIdleStopTime(t *testing.T) {
 				t.Fatalf("describes=%d parameter reads=%d pings=%d", describes, reads, len(r.pinged))
 			}
 			if tc.want != "" {
+				code, body := serve(t, server, "POST", "/server/start")
+				if code != 200 || body["state"] != Ready || body["idle_stop_at"] != tc.want {
+					t.Fatalf("repeated start: got %d %v, want idle_stop_at %q", code, body, tc.want)
+				}
 				r.players = 1
 				check(Ready, "")
 				r.gameUp = false

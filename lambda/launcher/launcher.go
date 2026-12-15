@@ -229,12 +229,14 @@ func (l *Launcher) Start(ctx context.Context) (Status, bool, error) {
 		}
 		return l.answer(Starting, session), true, errors.Join(l.startHost(ctx), l.followUp(ctx))
 	case ec2types.InstanceStateNameRunning, ec2types.InstanceStateNamePending:
-		state, err := l.decide(ctx, h, session)
+		game, err := l.classify(ctx, h, session)
 		if err != nil {
 			return l.answer(Unknown, l.current(h, session)), false, err
 		}
-		if state != Failed {
-			return l.answer(state, l.current(h, session)), false, nil
+		if game.state != Failed {
+			status := l.answer(game.state, l.current(h, session))
+			status.IdleStopAt = game.idleStopAt
+			return status, false, nil
 		}
 		// The host runs, or is still pending, but this function's start failed: try again on the same run.
 		session = Session{RequestedAt: now, LaunchTime: h.launchTime, Phase: Starting}

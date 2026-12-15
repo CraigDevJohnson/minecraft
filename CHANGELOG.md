@@ -6,6 +6,7 @@ Notable changes to the family's Minecraft worlds and the tooling around them, ne
 
 ### Added
 
+- After the next Launcher deploy, `GET /server` reports the estimated stop time of an empty, ready world so The Lobby can show it. The idle policy stays the same ([The Lobby #261](https://github.com/CraigDevJohnson/the-lobby/issues/261)).
 - The weekly Security workflow reports newer patches for both Lambda toolchains, the build and workflow tools, Crafty and the AWS CLI. Updates remain manual (refs #139).
 - After the next Launcher deploy, a loader upgrade keeps the world's preceding archive and checksum under `keep/`. Server control can restore that pair even after ordinary pruning (refs #138).
 - Deploy lists each world's host state. By default it refuses to apply if any existing host is active or its state is unknown (#136).

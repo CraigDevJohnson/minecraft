@@ -599,17 +599,12 @@ run "launcher_sees_the_idle_stop_drain" {
 
   variables {
     launcher  = { package_path = "tests/fixtures/idle-stop.placeholder", sites = { dev = "arn:aws:iam::111122223333:role/site-dev-server" }, cloudflare_token_parameter = "/minecraft-test/cloudflare/token", server_name = "Our server", permissions_boundary_arn = "arn:aws:iam::111122223333:policy/minecraft-launcher-boundary" }
-    idle_stop = { package_path = "tests/fixtures/idle-stop.placeholder", idle_minutes = 45 }
+    idle_stop = { package_path = "tests/fixtures/idle-stop.placeholder" }
   }
 
   override_resource {
     target = aws_instance.world
     values = { id = "i-0fedcba9876543210" }
-  }
-
-  assert {
-    condition     = aws_lambda_function.launcher["dev"].environment[0].variables["IDLE_MINUTES"] == "45"
-    error_message = "The launcher must use the configured idle-stop duration."
   }
 
   assert {
@@ -624,6 +619,11 @@ run "launcher_sees_the_idle_stop_drain" {
   assert {
     condition     = aws_lambda_function.idle_stop[0].environment[0].variables["WORLDS"] == aws_lambda_function.launcher["dev"].environment[0].variables["WORLDS"]
     error_message = "The launcher and the idle stop must read the same WORLDS."
+  }
+
+  assert {
+    condition     = aws_lambda_function.launcher["dev"].environment[0].variables["IDLE_MINUTES"] == "30" && aws_lambda_function.idle_stop[0].environment[0].variables["IDLE_MINUTES"] == "30"
+    error_message = "The launcher and idle stop must both default to 30 minutes."
   }
 
   assert {
@@ -654,6 +654,25 @@ run "launcher_sees_the_idle_stop_drain" {
   assert {
     condition     = aws_iam_role.idle_stop[0].permissions_boundary == "arn:aws:iam::111122223333:policy/minecraft-launcher-boundary"
     error_message = "Without a boundary of its own, the idle-stop role takes the launcher's, which the operator may create roles under."
+  }
+}
+
+run "launcher_receives_configured_idle_minutes" {
+  command = plan
+
+  variables {
+    launcher  = { package_path = "tests/fixtures/idle-stop.placeholder", sites = { dev = "arn:aws:iam::111122223333:role/site-dev-server" }, permissions_boundary_arn = "arn:aws:iam::111122223333:policy/minecraft-launcher-boundary" }
+    idle_stop = { package_path = "tests/fixtures/idle-stop.placeholder", idle_minutes = 45 }
+  }
+
+  override_resource {
+    target = aws_instance.world
+    values = { id = "i-0fedcba9876543210" }
+  }
+
+  assert {
+    condition     = aws_lambda_function.launcher["dev"].environment[0].variables["IDLE_MINUTES"] == "45" && aws_lambda_function.idle_stop[0].environment[0].variables["IDLE_MINUTES"] == "45"
+    error_message = "The launcher and idle stop must both receive the configured idle_minutes."
   }
 }
 

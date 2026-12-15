@@ -59,6 +59,15 @@ func TestLoadConfig(t *testing.T) {
 	if !slices.Equal(env.Worlds, want) {
 		t.Fatalf("worlds %+v", env.Worlds)
 	}
+	configured, err := loadConfig(environment(map[string]string{"IDLE_MINUTES": "45"}), manifest)
+	if err != nil || configured.Worlds[0].IdleAfter != 45*time.Minute || configured.Worlds[1].IdleAfter != 0 {
+		t.Fatalf("IDLE_MINUTES=45: worlds=%+v err=%v", configured.Worlds, err)
+	}
+	for _, bad := range []string{"0", "5", "-10", "241", "abc", "30m"} {
+		if _, err := loadConfig(environment(map[string]string{"IDLE_MINUTES": bad}), manifest); err == nil {
+			t.Fatalf("IDLE_MINUTES=%q must be refused", bad)
+		}
+	}
 	for key, value := range map[string]string{
 		"WORLDS":                     "",
 		"MODS_PARAMETER":             "",
