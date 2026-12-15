@@ -78,9 +78,9 @@ KEEP_WEEKS = 4
 CRASH_CHECK_SECONDS = 30
 POLL_SECONDS = 5
 STORAGE_FIELDS = ("size_bytes", "available_bytes", "used_percent")
-# Upper bounds on what the allowlist and operator actions read.
 PLAYER_FILE_LIMIT = 4096
 ALLOWLIST_LIMIT = 1024 * 1024
+PROPERTIES_LIMIT = 1024 * 1024
 LOG_LIMIT = 1024 * 1024
 # What the console action waits for and answers: the server log's next few seconds, at most this many bytes and lines.
 CONSOLE_WAIT = 3
@@ -738,8 +738,11 @@ class Adapter:
         server = self.server(instance)
         port = self.config["instances"][instance]["java_port"]
         kept = None
+        changed_properties = []
         if not self.running(server):
             server, kept = self.prepare_server(instance, server)
+            if self.manifest is not None:
+                changed_properties = self.apply_properties(instance, server)
             if allowlist is not None:
                 self.apply_allowlist(server, allowlist)
             if operators is not None:
@@ -752,6 +755,8 @@ class Adapter:
         result = {**self.status(instance), "storage": self.host.storage(str(self.root))}
         if kept:
             result["kept_archive"] = kept
+        if changed_properties:
+            result["changed_properties"] = changed_properties
         return result
 
     def stop(self, instance: str) -> dict:
@@ -1134,6 +1139,18 @@ class Adapter:
 
         return kept
 
+    def apply_properties(self, instance: str, server: dict) -> list[str]:
+        with _ServerFolder(self.server_dir(server)) as folder:
+            data, changed = merge_properties(folder.read_properties(), self.manifest["server_properties"])
+            if not self.stopped(instance, server):
+                raise CraftyError("the server started while its content was being applied; stop it, then start it again")
+            if not changed:
+                return []
+            if len(data) > PROPERTIES_LIMIT:
+                raise CraftyError("server.properties would be too large")
+            folder.write("server.properties", [data], hashlib.sha256(data).hexdigest())
+            return changed
+
     def apply_allowlist(self, server: dict, entries: list) -> None:
         """Write the family allowlist the launcher carried over the stopped server's whitelist.json, as the managed
         files are written, so the game loads it at this start. An allowlist already in place stays as it is."""
@@ -1495,6 +1512,24 @@ class _ServerFolder:
             raise CraftyError(f"{path} in the server folder is not reached through plain folders") from exc
         return current, name
 
+    def read_properties(self) -> bytes:
+        try:
+            fd = os.open("server.properties", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
+        except FileNotFoundError:
+            return b""
+        except OSError as exc:
+            raise CraftyError("server.properties could not be opened in the server folder") from exc
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise CraftyError("server.properties must be a regular file")
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                data = stream.read(PROPERTIES_LIMIT + 1)
+        finally:
+            os.close(fd)
+        if len(data) > PROPERTIES_LIMIT:
+            raise CraftyError("server.properties is too large")
+        return data
+
     def digest(self, path: str) -> str | None:
         """The SHA-256 of the regular file at path, or None for anything else."""
         try:
@@ -1805,6 +1840,7 @@ def load_manifest(path: Path) -> dict:
                 raise CraftyError(str(exc)) from exc
     if not isinstance(base.get("server_properties"), dict) or type(base["server_properties"].get("server-port")) is not int:
         raise CraftyError("manifest must include server properties with the Java port")
+    _property_values(base["server_properties"])
     ids = set()
     for world in worlds:
         properties, switches = world.get("server_properties"), world.get("mods")
@@ -1817,6 +1853,7 @@ def load_manifest(path: Path) -> dict:
                 or any(type(default) is not bool for default in switches.values())):
             raise CraftyError("every world needs a unique id, a name, a loader, server properties of its own and mods "
                               "from the catalog that run on its loader")
+        _property_values(properties)
         ids.add(world["id"])
     try:
         manifest_bedrock_transport(manifest)
@@ -1909,15 +1946,107 @@ def download(url: str, sha256: str, target: Path) -> None:
     temporary.replace(target)
 
 
-def render_properties(values: dict) -> bytes:
-    lines = []
-    for key in sorted(values):
-        value = values[key]
-        text = ("true" if value else "false") if isinstance(value, bool) else str(value)
-        if not re.fullmatch(r"[a-z0-9.-]+", key) or "\n" in text:
+def _property_values(values: dict) -> dict[str, str]:
+    wanted = {}
+    for key, value in values.items():
+        if not isinstance(key, str) or not re.fullmatch(r"[a-z0-9.-]+", key) or not isinstance(value, (str, int, float)):
             raise CraftyError("server properties must be simple key/value pairs")
-        lines.append(f"{key}={text}\n")
-    return "".join(lines).encode()
+        text = str(value).lower() if isinstance(value, bool) else str(value)
+        if re.search(r"[\x00\r\n\ud800-\udfff]", text):
+            raise CraftyError("server properties must be simple key/value pairs")
+        wanted[key] = text
+    return wanted
+
+
+def _unescape_property(text: str) -> str | None:
+    def decode(match):
+        if match[1] is None:
+            # Java and JSON use the same UTF-16 escapes, including pairs for supplementary characters.
+            return json.loads(f'"{match[0]}"')
+        return {"t": "\t", "n": "\n", "r": "\r", "f": "\f"}.get(match[1], match[1])
+
+    try:
+        return re.sub(r"(?:\\u[0-9a-fA-F]{0,4})+|\\(.)", decode, text)
+    except json.JSONDecodeError:
+        return None
+
+
+def _escape_property(text: str) -> str:
+    def unicode_escape(match):
+        units = match[0].encode("utf-16-be").hex()
+        return "".join("\\u" + units[i:i + 4] for i in range(0, len(units), 4))
+
+    text = text.replace("\\", "\\\\")
+    if text.startswith(" "):
+        text = "\\" + text
+    return re.sub(r"[^\x20-\x7e]+", unicode_escape, text)
+
+
+def _property_lines(data: bytes):
+    """Java joins continued lines before it looks for the key."""
+    lines = data.splitlines(keepends=True)
+    parts = []
+    start = 0
+    for end, raw in enumerate(lines, 1):
+        body = raw.rstrip(b"\r\n")
+        part = body.lstrip(b" \t\f")
+        if not parts and part.startswith((b"#", b"!")):
+            part = b""
+        continued = (len(part) - len(part.rstrip(b"\\"))) % 2 == 1
+        parts.append(part[:-1] if continued else part)
+        if continued and end < len(lines):
+            continue
+        yield b"".join(lines[start:end]), b"".join(parts), raw[len(body):], continued
+        start = end
+        parts.clear()
+
+
+def merge_properties(current: bytes, values: dict) -> tuple[bytes, list[str]]:
+    wanted = _property_values(values)
+    entries, last = [], {}
+    newline, continued = b"\n", False
+    for raw, logical, ending, continued in _property_lines(current):
+        entries.append(raw)
+        newline = ending or newline
+        if not logical:
+            continue
+        try:
+            line = logical.decode("utf-8")
+        except UnicodeDecodeError:
+            line = logical.decode("latin-1")
+        # The first unescaped separator ends the key. Only the last occurrence takes effect.
+        key, value = re.fullmatch(r"((?:\\.|[^\\=:\t\f ])*)[ \t\f]*[=:]?[ \t\f]*(.*)", line).groups()
+        key = _unescape_property(key)
+        if key in wanted:
+            last[key] = len(entries) - 1, ending, _unescape_property(value)
+
+    changed, missing = [], []
+    for key, text in sorted(wanted.items()):
+        index, ending, actual = last.get(key, (None, newline, None))
+        if actual == text:
+            continue
+        changed.append(key)
+        pair = f"{key}={_escape_property(text)}".encode("ascii") + ending
+        if index is None:
+            missing.append(pair)
+        else:
+            entries[index] = pair
+            if index == len(entries) - 1:
+                continued = False
+    if not changed:
+        return current, []
+    if missing:
+        if current and not current.endswith((b"\r", b"\n")):
+            entries.append(newline)
+        if continued:
+            # A dangling backslash would absorb the first appended setting.
+            entries.append(newline)
+        entries.extend(missing)
+    return b"".join(entries), changed
+
+
+def render_properties(values: dict) -> bytes:
+    return merge_properties(b"", values)[0]
 
 
 def stage_import(manifest: dict, destination: Path, *, fetch=download, archive: Path | None = None) -> Path:
