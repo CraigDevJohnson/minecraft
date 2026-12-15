@@ -474,17 +474,19 @@ func (l *Launcher) idleStop(ctx context.Context, h host) (idleStopProgress, erro
 	if state.DrainCommandID != "" || state.StopRequested {
 		return idleStopProgress{draining: true}, nil
 	}
+	return idleStopProgress{stopAt: l.idleStopEstimate(data, h.launchTime)}, nil
+}
 
-	// The timer is advisory. A malformed marker must not hide a drain or make the game unreachable.
+func (l *Launcher) idleStopEstimate(data []byte, launchTime time.Time) time.Time {
 	var timer struct {
 		IdleSince time.Time `json:"idle_since"`
 		Blocked   string    `json:"blocked"`
 	}
 	if l.Config.IdleAfter == 0 || json.Unmarshal(data, &timer) != nil ||
-		timer.Blocked != "" || timer.IdleSince.Before(h.launchTime) || timer.IdleSince.After(l.Now()) {
-		return idleStopProgress{}, nil
+		timer.Blocked != "" || timer.IdleSince.Before(launchTime) || timer.IdleSince.After(l.Now()) {
+		return time.Time{}
 	}
-	return idleStopProgress{stopAt: timer.IdleSince.UTC().Add(l.Config.IdleAfter)}, nil
+	return timer.IdleSince.UTC().Add(l.Config.IdleAfter)
 }
 
 // FinishStart does the rest of a start once EC2 has accepted it.

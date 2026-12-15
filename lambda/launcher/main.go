@@ -97,7 +97,7 @@ func loadConfig(getenv func(string) string, manifest *Manifest) (Environment, er
 	if raw := getenv("IDLE_MINUTES"); raw != "" {
 		minutes, err := strconv.Atoi(raw)
 		if err != nil || minutes < 10 || minutes > 240 {
-			return Environment{}, errors.New("IDLE_MINUTES must be between 10 and 240")
+			return Environment{}, errors.New("IDLE_MINUTES must be a whole number from 10 to 240")
 		}
 		idleAfter = time.Duration(minutes) * time.Minute
 	}
