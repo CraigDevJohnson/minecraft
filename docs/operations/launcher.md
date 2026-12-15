@@ -49,6 +49,12 @@ A start of a world runs these steps on that world's host:
 
 A DNS failure never stops the game. The run records it, the page shows no connection details for that run instead of a wrong address, and the run fails so the alarm emails you. Repeated taps, refreshes and several Members starting at once are safe. EC2's start is idempotent, the adapter takes its own lifecycle lock, and the second run's steps all repeat harmlessly. The second run is never retried: if it is lost, the start shows `failed` after 15 minutes and a Member can start again. The alarm also emails you when a second run could not be handed off or aged out before it ran, and when a start request fails. The function counts the first and last as `StartFailures` in the `Minecraft/Launcher` metrics, since the site still gets an answer, and Lambda counts dropped runs as `AsyncEventsDropped`.
 
+### Disk warnings
+
+After the Launcher records `ready`, it logs the world ID and the percentage of the host's root disk in use. In CloudWatch Logs, search `/aws/lambda/<resource_prefix>-<environment>-launcher` for `used_percent`. Each reading covers one start, including a start after a restore. A missing or invalid reading appears as `null` and raises no disk warning.
+
+At 80% or higher, the follow-up returns an error such as `disk at 85% on survival` so the existing Launcher alarm can notify you. The world stays `ready`. Check free space before a restore, which needs room for a second copy of the world. Disk use can grow between starts.
+
 ### A world's first start
 
 On a new or replaced host the same `start` command first sets the host's server up, under the adapter's lifecycle lock ([crafty](crafty.md#how-a-world-host-sets-itself-up)). It waits up to ten minutes for the host's own first-boot set-up, brings Crafty up, makes its API key, creates the server from the pinned content, and restores the world's newest archive when S3 holds one. A marker written last ends the set-up. All of that counts against the start's 15 minutes, so a first start may read `failed`; each step checks before it acts, and a second Start carries on where the first stopped.

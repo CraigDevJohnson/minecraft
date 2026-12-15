@@ -221,6 +221,7 @@ func main() {
 		dns := env.DNS
 		dns.Hostname, dns.Parameters, dns.Client = cfg.PublicHostname, ssmClient, cloudflareClient()
 		worlds.Add(&Launcher{
+			Log:      log,
 			Config:   cfg,
 			EC2:      ec2Client,
 			SSM:      ssmClient,
