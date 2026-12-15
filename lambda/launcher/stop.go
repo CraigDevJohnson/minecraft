@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"time"
 
@@ -188,10 +189,15 @@ func (l *Launcher) FinishStop(ctx context.Context) error {
 	runCtx, cancel := context.WithTimeout(ctx, deadline.Sub(l.Now()))
 	defer cancel()
 	err = l.stopSteps(runCtx, &session)
+	switch err {
+	case nil, errFinished:
+		return nil
+	case errSuperseded:
+		slog.InfoContext(ctx, "stop superseded", "world", l.Config.Instance, "requested_at", session.RequestedAt)
+		return nil
+	}
 	var online ErrPlayersOnline
 	switch {
-	case err == nil, errors.Is(err, errFinished):
-		return nil
 	case errors.As(err, &online), errors.Is(err, ErrPlayersUnknown):
 		// Somebody joined after the request found nobody playing, or the game stopped answering: the stop
 		// stands down and the host keeps running. That is a refusal like the request's own, not a failure to
@@ -237,6 +243,11 @@ func (l *Launcher) stopSteps(ctx context.Context, session *Session) error {
 	if err != nil {
 		return err
 	}
+	if h.pendingOrRunning() {
+		if err := l.checkOwner(ctx, session.RequestedAt); err != nil {
+			return err
+		}
+	}
 	switch h.state {
 	case ec2types.InstanceStateNameRunning:
 		if !h.launchTime.Equal(session.LaunchTime) {
@@ -252,21 +263,15 @@ func (l *Launcher) stopSteps(ctx context.Context, session *Session) error {
 	default:
 		return fmt.Errorf("host cannot be stopped from %s", h.state)
 	}
-	// The record owes the parking before the host goes off, so a stop whose run ends between the EC2 stop and
-	// the parking, or whose last record is lost, shows no address once the host is off and is parked by a
-	// repeated stop.
-	if session.DNS != "pending" {
-		session.DNS = "pending"
-		if err := l.saveOwned(ctx, *session); err != nil {
-			return err
-		}
+	if err := l.prepareParking(ctx, session); err != nil {
+		return err
 	}
 	if h.state == ec2types.InstanceStateNameRunning {
 		if _, err := l.EC2.StopInstances(ctx, &ec2.StopInstancesInput{InstanceIds: []string{l.Config.HostID}}); err != nil {
 			return fmt.Errorf("stop host after verified drain: %w", err)
 		}
 	}
-	if err := l.waitStopped(ctx); err != nil {
+	if err := l.waitForLaunchToStop(ctx, *session); err != nil {
 		return err
 	}
 	// Parking goes last, as in the workstation stop; its failure is recorded and alarmed, never hidden.
@@ -277,13 +282,20 @@ func (l *Launcher) stopSteps(ctx context.Context, session *Session) error {
 	}
 	session.Phase = Stopped
 	session.Detail = ""
-	if err := l.saveOwned(ctx, *session); err != nil {
-		return errors.Join(parkErr, err)
-	}
+	saveErr := l.saveOwned(ctx, *session)
 	if parkErr != nil {
-		return fmt.Errorf("the host stopped but DNS was not parked: %w", parkErr)
+		return errors.Join(fmt.Errorf("the host stopped but DNS was not parked: %w", parkErr), saveErr)
 	}
-	return nil
+	return saveErr
+}
+
+// Record the outstanding DNS change before EC2 stops. If this run ends before parking, a repeated Stop can retry it.
+func (l *Launcher) prepareParking(ctx context.Context, stop *Session) error {
+	if stop.DNS == "pending" {
+		return l.checkOwner(ctx, stop.RequestedAt)
+	}
+	stop.DNS = "pending"
+	return l.saveOwned(ctx, *stop)
 }
 
 // nobodyJoined asks the game once more, just before the drain, whether anybody is playing: this run may begin a
@@ -368,16 +380,29 @@ func (l *Launcher) confirmDrain(ctx context.Context) error {
 	}
 }
 
-// waitStopped waits for EC2 to report the host stopped. EC2 may show it running for a moment after StopInstances.
-func (l *Launcher) waitStopped(ctx context.Context) error {
+func (h host) pendingOrRunning() bool {
+	return h.state == ec2types.InstanceStateNamePending || h.state == ec2types.InstanceStateNameRunning
+}
+
+func (l *Launcher) waitForLaunchToStop(ctx context.Context, stop Session) error {
 	for {
 		h, err := l.describeHost(ctx)
 		if err != nil {
 			return err
 		}
+		if h.pendingOrRunning() {
+			if !stop.LaunchTime.IsZero() && h.launchTime.After(stop.LaunchTime) {
+				return errSuperseded
+			}
+			// EC2 may still show the old run or have no launch time yet for a pending host.
+			if err := l.checkOwner(ctx, stop.RequestedAt); err != nil {
+				return err
+			}
+		}
 		switch h.state {
 		case ec2types.InstanceStateNameStopped:
-			return nil
+			// EC2 can still show stopped after a start has taken the record. Check before parking.
+			return l.checkOwner(ctx, stop.RequestedAt)
 		case ec2types.InstanceStateNameRunning, ec2types.InstanceStateNameStopping, ec2types.InstanceStateNameShuttingDown:
 		default:
 			return fmt.Errorf("host cannot reach stopped from %s", h.state)

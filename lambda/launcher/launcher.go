@@ -567,21 +567,32 @@ func (l *Launcher) saveOwned(ctx context.Context, session Session) error {
 // replaceOwned saves session in place of the record of the request made at requestedAt, only while that
 // request still owns the record and has not finished.
 func (l *Launcher) replaceOwned(ctx context.Context, requestedAt time.Time, session Session) error {
-	saved, err := l.loadSession(ctx)
-	if err != nil {
+	if err := l.checkOwner(ctx, requestedAt); err != nil {
 		return err
-	}
-	if !saved.RequestedAt.Equal(requestedAt) {
-		return errors.New("a later request owns the record")
-	}
-	if finished(saved) {
-		return errFinished
 	}
 	return l.saveSession(ctx, session)
 }
 
-// errFinished means a repeated follow-up found its request already finished by another.
-var errFinished = errors.New("the request already finished")
+func (l *Launcher) checkOwner(ctx context.Context, requestedAt time.Time) error {
+	saved, err := l.loadSession(ctx)
+	if err != nil {
+		return err
+	}
+	switch {
+	case !requestedAt.IsZero() && saved.RequestedAt.After(requestedAt):
+		return errSuperseded
+	case !saved.RequestedAt.Equal(requestedAt):
+		return errors.New("the launcher record does not match the request")
+	case finished(saved):
+		return errFinished
+	}
+	return nil
+}
+
+var (
+	errSuperseded = errors.New("a later request owns the record")
+	errFinished   = errors.New("the request already finished")
+)
 
 func finished(session Session) bool {
 	return session.Phase == Ready || session.Phase == Stopped
