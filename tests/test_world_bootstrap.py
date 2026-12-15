@@ -119,6 +119,7 @@ elif name == os.environ.get("FAILING"):
 
             self.assertTrue((root / "var/lib/minecraft/bootstrapped").exists())
             again = root / "var/lib/cloud/scripts/per-boot/minecraft-world-bootstrap"
+            self.assertIn(["install", "-D", "-m", "0700", str(script), str(again)], calls)
             self.assertEqual(again.read_text(), script.read_text())
             self.assertEqual(again.stat().st_mode & 0o777, 0o700)
             self.assertEqual(calls[-1], ["shutdown", "-h", "now"])
