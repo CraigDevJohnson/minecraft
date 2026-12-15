@@ -114,6 +114,7 @@ type fakeSSM struct {
 	params     map[string]string
 	getErr     error
 	putErr     error
+	puts       int
 	online     []bool // successive SSM ping answers; the last repeats
 	commands   []string
 	limits     []string                         // each command's executionTimeout
@@ -145,6 +146,7 @@ func (f *fakeSSM) GetParameter(_ context.Context, input *ssm.GetParameterInput, 
 func (f *fakeSSM) PutParameter(_ context.Context, input *ssm.PutParameterInput, _ ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.puts++
 	if f.putErr != nil {
 		return nil, f.putErr
 	}

@@ -51,7 +51,7 @@ class LauncherCallTests(unittest.TestCase):
         sleep.write_text("#!/usr/bin/env bash\nexit 0\n")
         sleep.chmod(sleep.stat().st_mode | stat.S_IXUSR)
 
-    def call(self, action, answers):
+    def call(self, action, answers, *, use_profile=False):
         scenario = self.tmp / "scenario"
         scenario.write_text("".join(f"{status}\t{json.dumps(body)}\n" for status, body in answers))
         log = self.tmp / "requests"
@@ -62,6 +62,11 @@ class LauncherCallTests(unittest.TestCase):
                    AWS_ACCESS_KEY_ID="AKIAEXAMPLE", AWS_SECRET_ACCESS_KEY="example", FAKE_CURL_SCENARIO=str(scenario),
                    FAKE_CURL_LOG=str(log), FAKE_CURL_BODIES=str(self.bodies))
         env.pop("AWS_SESSION_TOKEN", None)
+        if use_profile:
+            aws = self.bin / "aws"
+            aws.write_text('#!/usr/bin/env bash\necho aws >> "$FAKE_CURL_LOG"\nexit 1\n')
+            aws.chmod(aws.stat().st_mode | stat.S_IXUSR)
+            env.update(AWS_PROFILE="example", AWS_ACCESS_KEY_ID="", AWS_SECRET_ACCESS_KEY="")
         completed = subprocess.run(["bash", str(SCRIPT), *action], capture_output=True, text=True, env=env, check=False)
         return completed, log.read_text().splitlines()
 
@@ -135,6 +140,20 @@ class LauncherCallTests(unittest.TestCase):
         self.assertIn("the launcher answered 502", completed.stderr)
         self.assertIn("restore_unconfirmed", completed.stdout)
 
+    def test_restore_explains_archive_refusals_without_polling_or_printing_private_details(self):
+        for status, code, reason in ((404, "archive_not_found", "archive was not found"),
+                                     (409, "archive_incomplete", "missing its checksum"),
+                                     (502, "archives_unconfirmed", "could not check the archive")):
+            with self.subTest(code=code):
+                completed, requests = self.call(["restore", "--archive", "20261016T031500Z.tar.gz"],
+                                                [(status, {"code": code, "detail": "private"})])
+                self.assertEqual(completed.returncode, 1)
+                self.assertEqual(requests, ["POST /server/restore"])
+                self.assertEqual(json.loads(completed.stdout), {"code": code})
+                self.assertIn(reason, completed.stderr)
+                self.assertNotIn("private", completed.stdout + completed.stderr)
+                self.assertNotIn("server is unread", completed.stderr)
+
     def test_restore_refuses_anything_but_an_archive_name_before_any_request(self):
         for action in (["restore"], ["restore", "--archive"], ["restore", "--archive", ""],
                        ["restore", "--archive", "20261016T031500Z.tar.gz.sha256"], ["restore", "--archive", "20261016T031500Z.tar"],
@@ -147,14 +166,32 @@ class LauncherCallTests(unittest.TestCase):
                 self.assertEqual(requests, [])
                 self.assertIn("restore --archive NAME", completed.stderr)
 
-    def test_restore_sends_only_the_name_of_an_s3_uri_or_key(self):
-        for archive in ("s3://minecraft-archives/instances/family/crafty/20261016T031500Z.tar.gz",
-                        "instances/family/crafty/20261016T031500Z.tar.gz"):
+    def test_restore_requires_a_matching_world_for_an_s3_uri_or_key_before_looking_up_credentials(self):
+        for prefix in ("instances/creative/crafty/", "s3://backups/instances/creative/crafty/"):
+            for name in ("20261016T031500Z.tar.gz", "keep/20261016T031500Z.tar.gz"):
+                for selection in ([], ["--world", "survival"]):
+                    with self.subTest(archive=prefix + name, selection=selection):
+                        completed, requests = self.call(["restore", "--archive", prefix + name, *selection], [], use_profile=True)
+                        self.assertEqual((completed.returncode, requests), (2, []))
+                        self.assertIn("--world", completed.stderr)
+
+    def test_restore_sends_only_the_relative_name_with_the_matching_world(self):
+        name = "20261016T031500Z.tar.gz"
+        key = "instances/creative/crafty/" + name
+        for archive in (key, "s3://backups/" + key):
             with self.subTest(archive=archive):
-                completed, requests = self.call(["restore", "--archive", archive], [(202, {"state": "starting"}), (200, {"state": "ready"})])
+                completed, requests = self.call(["restore", "--world", "creative", "--archive", archive],
+                                                [(202, {"state": "starting"}), (200, {"state": "ready"})])
                 self.assertEqual(completed.returncode, 0, completed.stderr)
-                self.assertEqual(requests, ["POST /server/restore", "GET /server"])
-                self.assertEqual(self.sent(), [{"archive": "20261016T031500Z.tar.gz"}])
+                self.assertEqual(requests, ["POST /server/restore", "GET /server?world=creative"])
+                self.assertEqual(self.sent(), [{"world": "creative", "archive": name}])
+
+    def test_restore_accepts_a_relative_kept_name_for_the_default_world(self):
+        name = "keep/20261016T031500Z.tar.gz"
+        completed, requests = self.call(["restore", "--archive", name], [(202, {"state": "starting"}), (200, {"state": "ready"})])
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(requests, ["POST /server/restore", "GET /server"])
+        self.assertEqual(self.sent(), [{"archive": name}])
 
     def test_kept_restore_sends_the_relative_name_and_reports_only_the_selected_world(self):
         name = "keep/20261016T031500Z.tar.gz"
@@ -170,14 +207,11 @@ class LauncherCallTests(unittest.TestCase):
 
     def test_restore_does_not_turn_arbitrary_paths_into_archive_names(self):
         name = "20261016T031500Z.tar.gz"
-        for prefix in ("instances/other/crafty/keep/", "s3://bucket/instances/other/crafty/keep/", "instances/other/crafty/",
-                       "keep/keep/", "keep/../", "../keep/", "keeper/", "x/keep/", "keep//", "keep/./",
+        for prefix in ("keep/keep/", "keep/../", "../keep/", "keeper/", "x/keep/", "keep//", "keep/./",
                        "instances/creative/crafty/keep/keep/", "s3://bucket/x/instances/creative/crafty/keep/",
                        "s3://a..b/instances/creative/crafty/keep/"):
             completed, requests = self.call(["restore", "--world", "creative", "--archive", prefix + name], [])
             self.assertEqual((completed.returncode, requests), (2, []), prefix)
-        completed, requests = self.call(["restore", "--archive", "instances/creative/crafty/keep/" + name], [])
-        self.assertEqual((completed.returncode, requests), (2, []))
 
     def test_a_ready_ping_can_precede_the_start_result_for_the_first_world(self):
         key = "instances/survival/crafty/keep/20261016T031500Z.tar.gz"

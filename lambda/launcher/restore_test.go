@@ -10,6 +10,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
@@ -301,6 +302,7 @@ func TestKeptRestoreStartsOnlyAfterTheAdapterConfirmsThatKey(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newWorlds(t)
+			w.bucket.pages = [][]s3types.Object{{object(kept, 100, now), object(kept+".sha256", 90, now)}}
 			log, _ := quiet()
 			server := &Server{Launcher: w.worlds, Log: log}
 			if code, _ := serveBody(t, server, "POST", "/server/restore", `{"archive":"instances/creative/crafty/keep/20261016T031500Z.tar.gz"}`); code != 400 || len(w.sent) != 0 {
