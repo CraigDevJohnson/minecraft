@@ -43,57 +43,67 @@ func (l *Launcher) Restore(ctx context.Context, archive string) (Status, bool, e
 	if !archiveName.MatchString(archive) {
 		return Status{}, false, fmt.Errorf("%w: use an archive name such as 20261016T031500Z.tar.gz or keep/20261016T031500Z.tar.gz", ErrBadRestoreRequest)
 	}
-	key := l.restoreKey(archive)
+	if target, status, err := l.restoreTarget(ctx); err != nil || target == nil {
+		return status, false, err
+	}
+	if l.CheckArchive == nil {
+		return Status{}, false, ErrArchivesUnconfirmed
+	}
+	if err := l.CheckArchive(ctx, archive); err != nil {
+		return Status{}, false, err
+	}
+	return l.recheckAndBeginRestore(ctx, archive)
+}
+
+func (l *Launcher) recheckAndBeginRestore(ctx context.Context, archive string) (Status, bool, error) {
+	h, status, err := l.restoreTarget(ctx)
+	if err != nil || h == nil {
+		return status, false, err
+	}
+	session := Session{RequestedAt: l.Now().UTC(), Phase: Restoring, RestoreKey: l.restoreKey(archive)}
+	if h.state == ec2types.InstanceStateNameRunning {
+		session.LaunchTime = h.launchTime
+	}
+	if err := l.saveSession(ctx, session); err != nil {
+		return l.answer(Unknown, Session{}), false, err
+	}
+	if h.state == ec2types.InstanceStateNameStopped {
+		return l.answer(Starting, session), true, errors.Join(l.startHost(ctx), l.followUp(ctx))
+	}
+	return l.answer(Starting, session), true, l.followUp(ctx)
+}
+
+func (l *Launcher) restoreTarget(ctx context.Context) (*host, Status, error) {
 	h, err := l.describeHost(ctx)
 	if err != nil {
-		return l.unknown(ctx), false, err
+		return nil, l.unknown(ctx), err
 	}
 	session, err := l.loadSession(ctx)
 	if err != nil {
-		return l.answer(Unknown, unreadable), false, err
+		return nil, l.answer(Unknown, unreadable), err
 	}
-	now := l.Now().UTC()
-	switch h.state {
-	case ec2types.InstanceStateNameStopped:
-		if (session.Phase == Starting || session.Phase == Restoring) && now.Sub(session.RequestedAt) < stoppedGrace {
-			// A start or restore of ours was just recorded and EC2's description still lags it: that request
-			// stands, rather than two follow-ups running one record at once.
-			return l.answer(Starting, session), false, nil
+	if h.state == ec2types.InstanceStateNameStopped {
+		// EC2 can still show a stopped host just after we record a start or restore.
+		if (session.Phase == Starting || session.Phase == Restoring) && l.Now().Sub(session.RequestedAt) < stoppedGrace {
+			return nil, l.answer(Starting, session), nil
 		}
-		// Record the restore before EC2 sees it, so every status read from here on knows it is under way.
-		session = Session{RequestedAt: now, Phase: Restoring, RestoreKey: key}
-		if err := l.saveSession(ctx, session); err != nil {
-			return l.answer(Unknown, Session{}), false, err
-		}
-		return l.answer(Starting, session), true, errors.Join(l.startHost(ctx), l.followUp(ctx))
-	case ec2types.InstanceStateNameRunning:
-		state, err := l.decide(ctx, h, session)
-		if err != nil {
-			return l.answer(Unknown, l.current(h, session)), false, err
-		}
-		if state != Failed {
-			return l.answer(state, l.current(h, session)), false, nil
-		}
-		// A failed restore reads failed even while a game started by hand answers: that game plays the world a
-		// restore would replace, so it is refused like any server not stopped.
+		return &h, Status{}, nil
+	}
+
+	current := l.current(h, session)
+	state, err := l.decide(ctx, h, session)
+	if err != nil {
+		return nil, l.answer(Unknown, current), err
+	}
+	if h.state != ec2types.InstanceStateNameRunning || state != Failed {
+		return nil, l.answer(state, current), nil
+	}
+	if current.restoreOverridesPing() {
 		if _, up := l.gameAnswers(ctx, h.publicIP); up {
-			return l.answer(state, l.current(h, session)), false, nil
+			return nil, l.answer(state, current), nil
 		}
-		// The host runs, but a start or restore of ours failed on this run, and no game is up: restore on the
-		// same run.
-		session = Session{RequestedAt: now, LaunchTime: h.launchTime, Phase: Restoring, RestoreKey: key}
-		if err := l.saveSession(ctx, session); err != nil {
-			return l.answer(Unknown, Session{}), false, err
-		}
-		return l.answer(Starting, session), true, l.followUp(ctx)
-	default:
-		// Pending, stopping and anything else: a transition is under way.
-		state, err := l.decide(ctx, h, session)
-		if err != nil {
-			return l.answer(Unknown, l.current(h, session)), false, err
-		}
-		return l.answer(state, l.current(h, session)), false, nil
 	}
+	return &h, Status{}, nil
 }
 
 // restoreKey answers the S3 key under which the host's adapter keeps the named archive of this server.

@@ -280,6 +280,23 @@ func TestRestoreStandsDownIfAStartOvertakesTheArchiveCheck(t *testing.T) {
 	}
 }
 
+func TestRestoreRefusesIfTheHostOrSessionBecomesUnreadableDuringTheArchiveCheck(t *testing.T) {
+	for _, service := range []string{"EC2", "SSM"} {
+		t.Run(service, func(t *testing.T) {
+			w := newWorlds(t)
+			w.bucket.pages = [][]s3types.Object{{object(archiveKey, 100, now), object(archiveKey+".sha256", 90, now)}}
+			w.bucket.onList = func() {
+				if service == "EC2" {
+					w.survival.ec2.err = errors.New("host unavailable")
+				} else {
+					w.survival.ssm.getErr = errors.New("session unavailable")
+				}
+			}
+			checkArchiveRestore(t, w, archiveFile, 502, "restore_unconfirmed")
+		})
+	}
+}
+
 func checkArchiveRestore(t *testing.T, w *worldsRig, name string, want int, code string) {
 	t.Helper()
 	log, _ := quiet()

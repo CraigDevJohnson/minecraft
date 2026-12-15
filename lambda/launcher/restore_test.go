@@ -53,6 +53,15 @@ func TestRestoreAStoppedHostRecordsTheRestoreBeforeEC2(t *testing.T) {
 	}
 }
 
+func TestRestoreNeedsAnArchiveCheck(t *testing.T) {
+	r := newRig(ec2types.InstanceStateNameStopped, 0)
+	r.launcher.CheckArchive = nil
+	_, started, err := r.launcher.Restore(t.Context(), archiveFile)
+	if !errors.Is(err, ErrArchivesUnconfirmed) || started || r.ssm.puts != 0 || r.ec2.starts != 0 || r.followUps != 0 {
+		t.Fatalf("restore without an archive check: started=%v writes=%d starts=%d followUps=%d err=%v", started, r.ssm.puts, r.ec2.starts, r.followUps, err)
+	}
+}
+
 func TestRestoreHandlesEC2LikeAStart(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

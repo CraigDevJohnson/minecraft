@@ -104,7 +104,9 @@ Every archive is one world's whole server folder: the world, player data, mod se
 
 1. **Find the archive's name.** In the AWS console, open S3, the backup bucket, then `instances/<world>/crafty/`. Use the UTC name, such as `20261016T031500Z.tar.gz`, with its `.sha256` beside it. For a [pre-upgrade copy](worlds.md#keep-a-rollback-point-before-a-loader-upgrade), include `keep/` in the name and select the matching world.
 2. **Stop the world** with the [Server control workflow](cloud-controls.md#the-server-control-workflow)'s `stop`, if it is running. A restore runs only on a stopped server, or on a running host whose last start or restore failed.
-3. **Restore it.** Run the Server control workflow with `action` set to `restore`, `world` set to the world and `archive` set to that name, or from a terminal run `WORLD=<world> task server:restore ARCHIVE=20261016T031500Z.tar.gz`. A world takes only its own archives. The S3 URI or key the console copies works too.
+3. **Restore it.** Run the Server control workflow with `action` set to `restore`, `world` set to the world and `archive` set to that name, or from a terminal run `WORLD=<world> task server:restore ARCHIVE=20261016T031500Z.tar.gz`. If you paste an S3 URI or key, explicitly select the matching world.
+
+The Launcher [checks the selected backup](launcher.md#how-a-restore-runs) before starting the host. If it reports a missing archive, an incomplete upload or a failed listing, the restore has not started.
 
 The launcher starts the host, points the hostname at it, and has the adapter stream the archive from S3, check it against its recorded SHA-256, and only then swap it in. Then it starts the game the way every start does. The run follows the server through `starting` to `ready`, for up to an hour; the `/minecraft` page shows `starting` the whole time, and the [idle stop](idle-stop.md) leaves the host alone.
 

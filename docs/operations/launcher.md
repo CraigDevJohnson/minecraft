@@ -17,7 +17,7 @@ The field is absent when someone is playing, the record belongs to another launc
 - `POST /server/start` starts a `stopped` or `failed` world and answers that world's status, `202` when it started something and `200` when nothing changed.
 - `POST /server/stop` stops a `ready` world the same way: `202` with `stopping` when the stop began, `200` unchanged when the host is already off or a stop is under way, and `409` with a reason when it is refused: `starting` while a start is under way, `players_online` with the count, or `players_unknown` when the game does not answer, or when a failed restore's record stands (below). A body with `"force": true` stops over the last two, and only an operator may send it: from a site's role it answers `403` with `forbidden`.
 - `GET /server/archives?world=creative` lists that world's ordinary and kept archives ([below](#archives)).
-- `POST /server/restore` with `{"world": "creative", "archive": "20261016T031500Z.tar.gz"}` puts that archive back in place of a stopped world and starts its game ([below](#how-a-restore-runs)): `202` with `starting` when it began, `409` with `not_stopped` and the state when the world is not stopped (or a game started by hand answers after a failed restore), and `400` for a name that is not an archive's.
+- `POST /server/restore` with `{"world": "creative", "archive": "20261016T031500Z.tar.gz"}` restores that archive and starts the game. It returns `202 starting` when accepted, `400 bad_request` for an invalid name, or `409 not_stopped` with the state when the world is in use. See [how a restore runs](#how-a-restore-runs) for the backup checks.
 - `GET /server/allowlist` lists the family's one allowlist, and `POST /server/allowlist` with `{operation, edition, name}` adds or removes one player on it ([below](#allowlist-changes)). Neither takes a world.
 - `GET /server/operators` lists each world's operators, and `POST /server/operators` with `{world, operation, edition, name}` makes one player of the allowlist an operator of one world, or no longer one ([below](#operators)).
 - `GET /mods` and `POST /mods` list and switch each world's mods ([below](#mods)).
@@ -73,12 +73,22 @@ The idle stop stands aside while a Launcher stop is under way. One [rare overlap
 
 A restore puts one archive back in place of a world, then starts its game ([crafty](crafty.md#recover-from-an-archive), [ADR 0006](../adr/0006-cloud-controls.md)). A site's role or an operator may ask for it, only for a stopped server, or for a running host whose last start or restore of this function failed, so the world it replaces is never one in play. The request accepts a timestamped archive name with an optional `keep/` prefix. The function builds the key under `instances/<world>/crafty/` for the selected world.
 
+Before recording the request, the Launcher checks S3 again for that exact key and its [required checksum](#archives). The check works even for a name outside the 50 displayed entries. These responses leave the host and the restore record alone.
+
+| Response | What to do |
+| --- | --- |
+| `404 archive_not_found` | Refresh the list. The archive may have been pruned since you chose it. |
+| `409 archive_incomplete` | The archive has no matching `.sha256`. Wait for the upload to finish or choose another backup. |
+| `502 archives_unconfirmed` | The Launcher could not list the objects. Retry when S3 is available. |
+
+After the S3 lookup, the Launcher checks the host and the current request again in case someone started the world in the meantime. An object can still disappear or fail verification before the restore completes.
+
 1. The request records the restore in the state parameter, phase `restoring` with the archive's key, calls `StartInstances` on a stopped host, and starts a second run. The caller gets `202` with `starting`; the page shows a restore as `starting` throughout, because it knows only the states above.
 2. The second run waits for EC2 `running`, points the hostname at the host, and waits for SSM, as a start does.
 3. It sends `minecraft-instance … restore <world> --key <key>` after the lines that install [the host adapter](#the-host-adapter), records the command id, and follows it. The adapter waits for Crafty, refuses while the host drains or the game runs, streams the archive from S3, checks its SHA-256 and only then swaps it in.
 4. Once the adapter confirms that archive in place, the run records a fresh start on the same run of the host and hands it to a new run, which starts the game as any start does and records `ready` or `failed`.
 
-The restore has one deadline, 45 minutes from the request; the adapter's own command may run 30 of them. A run that reaches its own end first hands the rest to a fresh run, which follows the same command by its id. A refusal, a failed or vanished command, or the deadline records `failed` with the adapter's reason, and the run fails, so the alarm emails you; a restore request that fails counts as `StartFailures`. While a restore of a world is under way, its Start answers `starting`, its Stop answers `409` with `starting`, an allowlist or operator change leaves that world alone (its next start carries the records), and the [idle stop](idle-stop.md) stands aside. The other worlds are not affected.
+The restore has one deadline, 45 minutes from the request. The adapter's own command may run 30 of them. A run that reaches its own end first hands the rest to a fresh run, which follows the same command by its id. An adapter refusal, a failed or vanished command, or the deadline records `failed` with the adapter's reason, and the run fails, so the alarm emails you. A restore request that fails to list S3 or encounters another service error counts as `StartFailures`. A missing or incomplete archive detected before acceptance does not. While a restore of a world is under way, its Start answers `starting`, its Stop answers `409` with `starting`, an allowlist or operator change leaves that world alone (its next start carries the records), and the [idle stop](idle-stop.md) stands aside. The other worlds are not affected.
 
 ## Rare overlaps
 
@@ -111,7 +121,9 @@ Each start writes the record over the world's `whitelist.json` in that file's ow
 
 ## Archives
 
-`GET /server/archives?world=creative` returns the world's ordinary archives first, then [kept archives](worlds.md#keep-a-rollback-point-before-a-loader-upgrade). Each group is newest first by timestamp. The response lists at most 50 entries. A kept entry includes `"kept": true` and a name like `keep/20261213T110000Z.tar.gz`. A kept copy appears only with its checksum. Pass the complete `name` to `POST /server/restore` as `archive`.
+`GET /server/archives?world=creative` returns the world's ordinary archives first, then [kept archives](worlds.md#keep-a-rollback-point-before-a-loader-upgrade). Each group is newest first by timestamp. A kept entry includes `"kept": true` and a name like `keep/20261213T110000Z.tar.gz`. Pass the complete `name` to `POST /server/restore` as `archive`.
+
+The Launcher matches each archive with its `.tar.gz.sha256` file across all pages before limiting the response to 50 entries. Every kept copy needs this file. Ordinary archives dated before October 11, 2026 UTC can carry their checksum in S3 metadata, so they remain available without a separate file. The UTC timestamp in the name determines that exception. The host still verifies the downloaded bytes against the recorded SHA-256 before replacing the world.
 
 Each entry also has `size` in bytes and `modified`, the time S3 stored that object in UTC. The listing omits checksum files. [Pruning](../adr/0004-crafty-multiverse-rebuild.md#weekly-recovery-points) normally leaves up to 18 ordinary recovery points per world. Incomplete uploads and failed cleanups can leave extras. No `world` means the first world. An unknown world returns `409` with `unknown_world`. A failed S3 listing returns `502` with `archives_unconfirmed`.
 

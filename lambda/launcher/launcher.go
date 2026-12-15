@@ -156,6 +156,8 @@ type Launcher struct {
 	FollowUp func(ctx context.Context) error
 	// FollowUpStop runs FinishStop outside the request, and again when a run ends before the stop does.
 	FollowUpStop func(ctx context.Context) error
+	// CheckArchive checks the named archive in this world's backup prefix before recording a restore.
+	CheckArchive func(ctx context.Context, archive string) error
 	// Mods answers the ids of the mods that are on for this world, sorted.
 	Mods func(ctx context.Context) ([]string, error)
 	// Whitelist answers the family's allowlist as the whitelist.json a start carries to the host.
@@ -338,7 +340,7 @@ func (l *Launcher) classify(ctx context.Context, h host, session Session) (class
 	// reads as starting until the start that follows it replaces its record, and as failed once it failed on the
 	// run it reached. A restore of a stopped host that failed before its follow-up saw the host running never
 	// reached a run, and a run started some other way follows the usual rules.
-	if session, ok := l.sessionFor(h, session); ok && (session.Phase == Restoring || (session.Phase == Failed && session.RestoreKey != "" && !session.LaunchTime.IsZero())) {
+	if session, ok := l.sessionFor(h, session); ok && session.restoreOverridesPing() {
 		// Starting, because the page knows only these states and the game is on its way.
 		if session.Phase == Restoring && !overdue(session, now) {
 			return classification{state: Starting}, nil
@@ -371,6 +373,10 @@ func (l *Launcher) classify(ctx context.Context, h host, session Session) (class
 		return classification{state: Starting}, nil
 	}
 	return classification{state: Maintenance}, nil
+}
+
+func (s Session) restoreOverridesPing() bool {
+	return s.Phase == Restoring || (s.Phase == Failed && s.RestoreKey != "" && !s.LaunchTime.IsZero())
 }
 
 // overdue reports whether a start or restore of ours has run past its deadline, and is then reported failed.

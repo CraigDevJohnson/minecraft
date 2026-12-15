@@ -22,6 +22,7 @@ Notable changes to the family's Minecraft worlds and the tooling around them, ne
 
 ### Fixed
 
+- After the next Launcher deploy, restore choices omit incomplete uploads and the Launcher checks the selected backup again before starting a host. Pasting an S3 key or URI into Server control requires selecting the matching world (#128).
 - After the next Launcher deploy, starting a world as soon as it reads `stopped` no longer makes the previous Stop raise a false alarm (#141).
 
 ## November 2026

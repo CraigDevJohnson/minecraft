@@ -252,6 +252,7 @@ func newWorldRig(world, name, host string, state ec2types.InstanceStateName, lau
 		},
 		FollowUp:     func(context.Context) error { r.followUps++; return r.followErr },
 		FollowUpStop: func(context.Context) error { r.followUpStops++; return r.followStopErr },
+		CheckArchive: func(context.Context, string) error { return nil },
 		Mods:         func(context.Context) ([]string, error) { return r.mods, nil },
 		Whitelist:    func(context.Context) ([]byte, error) { return []byte(r.whitelist), nil },
 		Ops:          func(context.Context) ([]byte, error) { return []byte(r.ops), nil },

@@ -326,15 +326,22 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	world := s.world(request.World)
+	refuse := func(status int, reason string) {
+		s.Log.Info("restore refused", "member", member, "world", world, "archive", request.Archive, "reason", reason)
+		writeJSON(w, status, map[string]string{"code": reason})
+	}
 	status, started, err := s.Launcher.Restore(r.Context(), world, request.Archive)
 	switch {
 	case errors.Is(err, ErrUnknownWorld):
-		s.Log.Info("restore refused", "member", member, "world", world, "archive", request.Archive, "reason", "unknown_world")
-		writeJSON(w, http.StatusConflict, map[string]string{"code": "unknown_world"})
+		refuse(http.StatusConflict, "unknown_world")
 	case errors.Is(err, ErrNoServer):
 		writeJSON(w, http.StatusNotFound, map[string]string{"code": "no_server"})
 	case errors.Is(err, ErrBadRestoreRequest):
 		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "bad_request"})
+	case errors.Is(err, ErrArchiveNotFound):
+		refuse(http.StatusNotFound, "archive_not_found")
+	case errors.Is(err, ErrArchiveIncomplete):
+		refuse(http.StatusConflict, "archive_incomplete")
 	case started:
 		s.Log.Info("restore", "member", member, "world", world, "archive", request.Archive)
 		if err != nil {
@@ -345,7 +352,11 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		s.Log.Error("restore", "member", member, "world", world, "archive", request.Archive, "err", err)
 		s.countFailure()
-		writeJSON(w, http.StatusBadGateway, map[string]string{"code": "restore_unconfirmed"})
+		code := "restore_unconfirmed"
+		if errors.Is(err, ErrArchivesUnconfirmed) {
+			code = "archives_unconfirmed"
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]string{"code": code})
 	default:
 		// Only a stopped world, or one whose start or restore failed, is restored: anything else is stopped first.
 		s.Log.Info("restore refused", "member", member, "world", world, "archive", request.Archive, "reason", "not_stopped", "state", status.State)

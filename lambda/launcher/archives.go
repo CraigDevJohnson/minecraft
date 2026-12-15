@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -11,7 +12,16 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
-const maxArchives = 50
+const (
+	maxArchives          = 50
+	checksumRequiredFrom = "20261011T000000Z.tar.gz"
+)
+
+var (
+	ErrArchiveNotFound     = errors.New("archive not found")
+	ErrArchiveIncomplete   = errors.New("archive has no checksum")
+	ErrArchivesUnconfirmed = errors.New("could not confirm the archives")
+)
 
 // ArchiveList is the answer to GET /server/archives: one world's archives in the backup bucket, regular before kept.
 type ArchiveList struct {
@@ -27,42 +37,79 @@ type Archive struct {
 	Kept     bool      `json:"kept,omitempty"`
 }
 
-// Archives lists the archives the host adapter stored for a world under instances/<world>/crafty/ in the backup
-// bucket: the .tar.gz objects named for the time they were made, not the .sha256 beside each.
+// The archive and its checksum can land on different pages.
+type archivePair struct {
+	archive  Archive
+	checksum bool
+}
+
+func (p archivePair) check() error {
+	if p.archive.Name == "" {
+		return ErrArchiveNotFound
+	}
+	mayHaveMetadataChecksum := !p.archive.Kept && p.archive.Name < checksumRequiredFrom
+	if !p.checksum && !mayHaveMetadataChecksum {
+		return ErrArchiveIncomplete
+	}
+	return nil
+}
+
+func (w *Worlds) listArchives(ctx context.Context, prefix, requested string) (map[string]archivePair, error) {
+	input := &s3.ListObjectsV2Input{Bucket: aws.String(w.BackupBucket), Prefix: aws.String(prefix + requested)}
+	pages := s3.NewListObjectsV2Paginator(w.S3, input, func(o *s3.ListObjectsV2PaginatorOptions) {
+		o.StopOnDuplicateToken = true
+	})
+	pairs := map[string]archivePair{}
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrArchivesUnconfirmed, err)
+		}
+		if aws.ToBool(page.IsTruncated) && !pages.HasMorePages() {
+			return nil, ErrArchivesUnconfirmed
+		}
+		for _, object := range page.Contents {
+			key, ok := strings.CutPrefix(aws.ToString(object.Key), prefix)
+			if !ok {
+				continue
+			}
+			name, checksum := strings.CutSuffix(key, ".sha256")
+			if !archiveName.MatchString(name) {
+				continue
+			}
+			pair := pairs[name]
+			if checksum {
+				pair.checksum = true
+			} else {
+				pair.archive = Archive{
+					Name:     name,
+					Size:     aws.ToInt64(object.Size),
+					Modified: aws.ToTime(object.LastModified).UTC(),
+					Kept:     strings.HasPrefix(name, "keep/"),
+				}
+			}
+			pairs[name] = pair
+		}
+	}
+	return pairs, nil
+}
+
+// Archives lists the archives the host adapter can try to restore, regular before kept, each newest first.
 func (w *Worlds) Archives(ctx context.Context, world string) (ArchiveList, error) {
 	launcher, ok := w.Launchers[world]
 	if !ok {
 		return ArchiveList{}, ErrUnknownWorld
 	}
-	prefix := launcher.restoreKey("")
-	pages := s3.NewListObjectsV2Paginator(w.S3, &s3.ListObjectsV2Input{Bucket: aws.String(w.BackupBucket), Prefix: aws.String(prefix)})
+	pairs, err := w.listArchives(ctx, launcher.restoreKey(""), "")
+	if err != nil {
+		return ArchiveList{}, err
+	}
 	archives := []Archive{}
-	checksums := map[string]bool{}
-	for pages.HasMorePages() {
-		page, err := pages.NextPage(ctx)
-		if err != nil {
-			return ArchiveList{}, fmt.Errorf("list the archives: %w", err)
-		}
-		for _, object := range page.Contents {
-			name, ok := strings.CutPrefix(aws.ToString(object.Key), prefix)
-			if !ok {
-				continue
-			}
-			if archive, ok := strings.CutSuffix(name, ".sha256"); ok {
-				checksums[archive] = true
-				continue
-			}
-			if !archiveName.MatchString(name) {
-				continue
-			}
-			archive := Archive{Name: name, Size: aws.ToInt64(object.Size), Kept: strings.HasPrefix(name, "keep/")}
-			if object.LastModified != nil {
-				archive.Modified = object.LastModified.UTC()
-			}
-			archives = append(archives, archive)
+	for _, pair := range pairs {
+		if pair.check() == nil {
+			archives = append(archives, pair.archive)
 		}
 	}
-	archives = slices.DeleteFunc(archives, func(a Archive) bool { return a.Kept && !checksums[a.Name] })
 	slices.SortFunc(archives, func(a, b Archive) int {
 		if a.Kept == b.Kept {
 			return strings.Compare(b.Name, a.Name)
