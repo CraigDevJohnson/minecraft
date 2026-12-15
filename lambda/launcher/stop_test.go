@@ -214,7 +214,7 @@ func TestAStopLostAfterEC2StoppedTheHostIsParkedByARepeatedStop(t *testing.T) {
 	}
 }
 
-func TestParkingGivesTheHostnameBackToAStartThatRanMeanwhile(t *testing.T) {
+func TestFinishStopGivesTheHostnameBackToAStartThatRanMeanwhile(t *testing.T) {
 	start := Session{RequestedAt: now.Add(time.Minute), Phase: Starting}
 	// A Member started the host while the park was on its way, and the start's follow-up pointed the hostname
 	// at the new run before the park landed.
@@ -231,7 +231,9 @@ func TestParkingGivesTheHostnameBackToAStartThatRanMeanwhile(t *testing.T) {
 	}
 	r := stopRig(t)
 	startMeanwhile(r)
-	_ = r.launcher.FinishStop(context.Background())
+	if err := r.launcher.FinishStop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if strings.Join(r.pointedAt, ",") != parkedAddress+","+address {
 		t.Fatalf("the follow-up's park outlasted the start: pointed=%v", r.pointedAt)
 	}
@@ -358,6 +360,10 @@ func TestAForcedStopDrainsWhoeverIsPlaying(t *testing.T) {
 
 func TestFinishStopRunsTheWorkstationSteps(t *testing.T) {
 	r := stopRig(t)
+	// EC2 can still show the same run for a moment after accepting the stop.
+	r.ec2.onStop = func() {
+		r.ec2.states = append([]ec2types.InstanceStateName{ec2types.InstanceStateNameRunning}, r.ec2.states...)
+	}
 	if err := r.launcher.FinishStop(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -379,6 +385,124 @@ func TestFinishStopRunsTheWorkstationSteps(t *testing.T) {
 	}
 	if err := r.launcher.FinishStop(context.Background()); err != nil || r.ec2.stops != 1 || len(r.ssm.commands) != 2 {
 		t.Fatalf("err=%v stops=%d commands=%v", err, r.ec2.stops, r.ssm.commands)
+	}
+}
+
+func TestFinishStopStandsDownForANewStart(t *testing.T) {
+	later := now.Add(time.Second)
+	for _, tc := range []struct {
+		name   string
+		state  ec2types.InstanceStateName
+		launch time.Time
+	}{
+		{"pending without a launch time", ec2types.InstanceStateNamePending, time.Time{}},
+		{"running", ec2types.InstanceStateNameRunning, later},
+		{"still showing the old run", ec2types.InstanceStateNameRunning, now.Add(-time.Hour)},
+		{"still showing stopped", ec2types.InstanceStateNameStopped, time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorlds(t)
+			r := w.survival
+			r.gameUp = true
+			r.ec2.states = []ec2types.InstanceStateName{ec2types.InstanceStateNameRunning}
+			r.ec2.launch = now.Add(-time.Hour)
+			r.ssm.online = []bool{true}
+			r.ssm.invocation = []ssm.GetCommandInvocationOutput{success(drainOutput), success(statusOutput)}
+			log, logged := quiet()
+			server := &Server{Launcher: w.worlds, Log: log, StopFailed: func() {
+				writeMetric(logged, "launcher", stopFailureMetric, now)
+			}}
+			if code, body := serve(t, server, "POST", "/server/stop"); code != 202 || len(w.sent) != 1 {
+				t.Fatalf("stop: %d %v tasks=%v", code, body, w.sent)
+			}
+			r.ec2.onStop = func() {
+				next := newRig(ec2types.InstanceStateNameStopped, 0)
+				next.launcher.SSM = r.ssm
+				next.launcher.Now = func() time.Time { return later }
+				if _, started, err := next.launcher.Start(t.Context()); err != nil || !started || next.ec2.starts != 1 {
+					t.Fatalf("start: started=%v err=%v starts=%d", started, err, next.ec2.starts)
+				}
+				r.ec2.launch = tc.launch
+				const unexpectedExtraPoll = ec2types.InstanceStateNameTerminated
+				r.ec2.states = []ec2types.InstanceStateName{tc.state, unexpectedExtraPoll}
+			}
+			if err := w.sent[0].run(t.Context(), w.worlds, log); err != nil {
+				t.Fatalf("finish stop: %v\n%s", err, logged.String())
+			}
+			if lines := logged.String(); !strings.Contains(lines, `"level":"INFO","msg":"finish stop"`) || strings.Contains(lines, "ERROR") || strings.Contains(lines, stopFailureMetric) {
+				t.Fatalf("log: %s", lines)
+			}
+			if r.ec2.stops != 1 || len(r.pointedAt) != 0 || len(w.sent) != 1 {
+				t.Fatalf("stops=%d pointed=%v tasks=%v", r.ec2.stops, r.pointedAt, w.sent)
+			}
+			if got := r.session(t); got != (Session{RequestedAt: later, Phase: Starting}) {
+				t.Fatalf("the start's record was overwritten: %+v", got)
+			}
+		})
+	}
+}
+
+func TestFinishStopStandsDownForANewerLaunchWithTheOldRecord(t *testing.T) {
+	for _, state := range []ec2types.InstanceStateName{ec2types.InstanceStateNamePending, ec2types.InstanceStateNameRunning} {
+		r := stopRig(t)
+		var before Session
+		r.ec2.onStop = func() {
+			before = r.session(t)
+			r.ec2.launch = now.Add(time.Second)
+			r.ec2.states = []ec2types.InstanceStateName{state, ec2types.InstanceStateNameTerminated}
+		}
+		if err := r.launcher.FinishStop(t.Context()); err != nil || r.session(t) != before || len(r.pointedAt) != 0 || r.ec2.stops != 1 || r.followUpStops != 0 {
+			t.Errorf("%s: err=%v session=%+v pointed=%v stops=%d followUps=%d", state, err, r.session(t), r.pointedAt, r.ec2.stops, r.followUpStops)
+		}
+	}
+}
+
+func TestFinishStopPendingAloneDoesNotProveANewStart(t *testing.T) {
+	for _, launch := range []time.Time{{}, now.Add(-time.Hour), now.Add(-2 * time.Hour)} {
+		r := stopRig(t)
+		r.ec2.onStop = func() {
+			r.ec2.launch = launch
+			r.ec2.states = []ec2types.InstanceStateName{ec2types.InstanceStateNamePending, ec2types.InstanceStateNameStopped}
+		}
+		if err := r.launcher.FinishStop(t.Context()); err == nil || len(r.pointedAt) != 0 || r.session(t).Phase != StopFailed {
+			t.Fatalf("launch=%v err=%v pointed=%v session=%+v", launch, err, r.pointedAt, r.session(t))
+		}
+	}
+}
+
+func TestFinishStopNeedsItsRecordBeforeParking(t *testing.T) {
+	for _, saved := range []Session{{}, {RequestedAt: now.Add(-time.Minute), Phase: Starting}} {
+		r := stopRig(t)
+		r.ec2.onStop = func() { r.setSession(t, saved) }
+		if err := r.launcher.FinishStop(t.Context()); err == nil || len(r.pointedAt) != 0 || r.session(t) != saved {
+			t.Errorf("err=%v pointed=%v session=%+v", err, r.pointedAt, r.session(t))
+		}
+	}
+	r := stopRig(t)
+	readErr := errors.New("unreadable")
+	r.ec2.onStop = func() { r.ssm.getErr = readErr }
+	if err := r.launcher.FinishStop(t.Context()); !errors.Is(err, readErr) || len(r.pointedAt) != 0 {
+		t.Fatalf("err=%v pointed=%v", err, r.pointedAt)
+	}
+}
+
+func TestFinishStopReportsAParkingFailureEvenWhenTheRecordChanged(t *testing.T) {
+	for _, saved := range []Session{
+		{RequestedAt: now.Add(time.Minute), Phase: Starting},
+		{RequestedAt: now, Phase: Stopped, DNS: "current"},
+	} {
+		r := stopRig(t)
+		parkErr := errors.New("parking refused")
+		r.launcher.PointDNS = func(context.Context, string) error {
+			r.setSession(t, saved)
+			return parkErr
+		}
+		log, logged := quiet()
+		worlds := &Worlds{Launchers: map[string]*Launcher{"survival": r.launcher}}
+		err := (task{Task: finishStopTask, World: "survival"}).run(t.Context(), worlds, log)
+		if !errors.Is(err, parkErr) || !strings.Contains(logged.String(), `"level":"ERROR"`) || r.session(t) != saved {
+			t.Fatalf("err=%v log=%s session=%+v", err, logged.String(), r.session(t))
+		}
 	}
 }
 
@@ -494,6 +618,38 @@ func TestFinishStopResumedAfterTheHostStoppedDoesNotAskTheHostAgain(t *testing.T
 	}
 	if session := r.session(t); session.Phase != Stopped || session.DNS != "current" {
 		t.Fatalf("session %+v", session)
+	}
+}
+
+func TestFinishStopLeavesANewStartAloneAfterDrain(t *testing.T) {
+	start := Session{RequestedAt: now.Add(time.Second), Phase: Starting}
+	for _, tc := range []struct {
+		name               string
+		state              ec2types.InstanceStateName
+		dns                string
+		duringConfirmation bool
+	}{
+		{"pending before parking was recorded", ec2types.InstanceStateNamePending, "", false},
+		{"new run before parking was recorded", ec2types.InstanceStateNameRunning, "", false},
+		{"pending on resume", ec2types.InstanceStateNamePending, "pending", false},
+		{"running on resume", ec2types.InstanceStateNameRunning, "pending", false},
+		{"start during final drain check", ec2types.InstanceStateNameRunning, "pending", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := stopRig(t)
+			r.setSession(t, Session{RequestedAt: now, LaunchTime: r.ec2.launch, Phase: Stopping, DNS: tc.dns, DrainCommandID: commandID, DrainSentAt: now})
+			r.ssm.onInvocation = func() {
+				if !tc.duringConfirmation || len(r.ssm.commands) > 0 {
+					r.setSession(t, start)
+					r.ec2.launch = start.RequestedAt
+				}
+			}
+			r.ssm.invocation = []ssm.GetCommandInvocationOutput{success(drainOutput), success(statusOutput)}
+			r.ec2.states = []ec2types.InstanceStateName{tc.state, ec2types.InstanceStateNameStopped}
+			if err := r.launcher.FinishStop(t.Context()); err != nil || r.ec2.stops != 0 || len(r.pointedAt) != 0 || r.session(t) != start {
+				t.Errorf("err=%v stops=%d pointed=%v session=%+v", err, r.ec2.stops, r.pointedAt, r.session(t))
+			}
+		})
 	}
 }
 
