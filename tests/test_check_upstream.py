@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -15,6 +16,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import check_upstream
 
 WORKFLOW = ".github/workflows/security.yml"
+TOFU_RELEASES = "https://api.github.com/repos/opentofu/opentofu/releases"
+CRAFTY_RELEASES = "https://gitlab.com/api/v4/projects/crafty-controller%2Fcrafty-4/releases"
 TOOLS = ["tofu", "task", "shellcheck", "shfmt", "actionlint", "gitleaks", "zizmor", "crafty", "aws-cli"]
 MODULES = ["lambda/launcher/go.mod", "lambda/idlestop/go.mod"]
 
@@ -45,7 +48,7 @@ class UpstreamTests(unittest.TestCase):
                     [{"version": "go1.9", "stable": True}, {"version": "go2.9rc1", "stable": False}]), {}
         if url == "https://api.github.com/repos/aws/aws-cli/git/matching-refs/tags/2.":
             return [{"ref": "refs/tags/" + v} for v in self.versions], {}
-        if url.startswith("https://gitlab.com/api/v4/projects/crafty-controller%2Fcrafty-4/releases?"):
+        if url.partition("?")[0] == CRAFTY_RELEASES:
             return ([{"tag_name": v, "upcoming_release": False} for v in self.versions] +
                     [{"tag_name": "2.9.99", "upcoming_release": True}]), {}
         self.assertRegex(url, r"^https://api\.github\.com/repos/[\w-]+/[\w-]+/releases\?")
@@ -119,15 +122,21 @@ class UpstreamTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
 
     def test_older_line_on_next_page_uses_the_original_host(self):
+        pages = {
+            TOFU_RELEASES: ({"Link": '<https://wrong.invalid/>; rel="next"'}, release("2.9.10")),
+            CRAFTY_RELEASES: ({"X-Next-Page": "2"}, {"tag_name": "2.9.10", "upcoming_release": False}),
+        }
+
         def fetch(url):
-            if "opentofu/opentofu" in url or "gitlab.com" in url:
-                crafty = "gitlab.com" in url
-                headers = {"X-Next-Page": "2"} if crafty else {"Link": '<https://wrong.invalid/>; rel="next"'}
-                if url.endswith("page=1"):
-                    return self.fetch(url)[0], headers
-                self.assertTrue(url.endswith("page=2"))
-                return [{"tag_name": "2.9.10", "upcoming_release": False} if crafty else release("2.9.10")], {}
-            return self.fetch(url)
+            endpoint, _, query = url.partition("?")
+            if endpoint not in pages:
+                return self.fetch(url)
+            headers, update = pages[endpoint]
+            page = parse_qs(query).get("page")
+            if page == ["1"]:
+                return self.fetch(url)[0], headers
+            self.assertEqual(page, ["2"])
+            return [update], {}
 
         output = self.report("--tools-only", fetch=fetch, status=1)
         self.assertIn("UPDATE tofu", output)
@@ -135,9 +144,10 @@ class UpstreamTests(unittest.TestCase):
 
     def test_an_advertised_but_empty_second_page_is_incomplete(self):
         def interrupted(url):
-            if "/opentofu/" not in url:
+            endpoint, _, query = url.partition("?")
+            if endpoint != TOFU_RELEASES:
                 return self.fetch(url)
-            if url.endswith("page=1"):
+            if parse_qs(query).get("page") == ["1"]:
                 return [release("2.9.8")], {"Link": '<https://unused.invalid/>; rel="next"'}
             return [], {}
 
