@@ -6,6 +6,7 @@ Notable changes to the family's Minecraft worlds and the tooling around them, ne
 
 ### Added
 
+- After the next Launcher deploy, a loader upgrade keeps the world's preceding archive and checksum under `keep/`. Server control can restore that pair even after ordinary pruning (refs #138).
 - Deploy lists each world's host state. By default it refuses to apply if any existing host is active or its state is unknown (#136).
 - Each world's first start after the next Launcher deploy enables crash recovery. Crafty tries to restart a crashed game up to four times in a row (refs #135).
 - The weekly Pins report lists which mods have a build for the next Minecraft Java release and flags new Bedrock or Java support in Geyser (#133).

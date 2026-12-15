@@ -48,6 +48,40 @@ func TestArchivesListsAWorldsArchivesNewestFirst(t *testing.T) {
 	}
 }
 
+func TestArchivesListsOnlyCompleteKeptPairsAfterRegularArchives(t *testing.T) {
+	w := newWorlds(t)
+	prefix := "instances/survival/crafty/"
+	w.bucket.pages = [][]s3types.Object{
+		{
+			object(prefix+archiveFile, 100, now),
+			object(prefix+"keep/"+archiveFile, 100, now),
+		},
+		{
+			object(prefix+"keep/"+archiveFile+".sha256", 90, now),
+			object(prefix+"keep/20261017T031500Z.tar.gz", 200, now),
+			object(prefix+"keep/20261017T031500Z.tar.gz.sha256", 90, now),
+			object(prefix+"keep/20261018T031500Z.tar.gz", 300, now),
+			object(prefix+"keep/keep/"+archiveFile, 100, now),
+			object(prefix+"keep/keep/"+archiveFile+".sha256", 90, now),
+			object("instances/creative/crafty/"+archiveFile, 100, now),
+			object(archiveFile, 100, now),
+		},
+	}
+	log, _ := quiet()
+	code, body := serve(t, &Server{Launcher: w.worlds, Log: log}, "GET", "/server/archives?world=survival")
+	rows, ok := body["archives"].([]any)
+	if code != 200 || !ok || len(rows) != 3 {
+		t.Fatalf("%d %v", code, body)
+	}
+	for i, name := range []string{archiveFile, "keep/20261017T031500Z.tar.gz", "keep/" + archiveFile} {
+		row := rows[i].(map[string]any)
+		kept, marked := row["kept"]
+		if row["name"] != name || marked != (i > 0) || marked && kept != true {
+			t.Fatalf("row %d: %v", i, row)
+		}
+	}
+}
+
 func TestArchivesListsAtMostFifty(t *testing.T) {
 	w := newWorlds(t)
 	page := []s3types.Object{}
@@ -55,6 +89,8 @@ func TestArchivesListsAtMostFifty(t *testing.T) {
 		made := now.Add(time.Duration(day-60) * 24 * time.Hour)
 		page = append(page, object("instances/survival/crafty/"+made.Format("20060102T150405Z")+".tar.gz", 1, made))
 	}
+	kept := "instances/survival/crafty/keep/" + archiveFile
+	page = append(page, object(kept, 1, now), object(kept+".sha256", 90, now))
 	w.bucket.pages = [][]s3types.Object{page}
 	list, err := w.worlds.Archives(context.Background(), "survival")
 	if err != nil || len(list.Archives) != 50 {

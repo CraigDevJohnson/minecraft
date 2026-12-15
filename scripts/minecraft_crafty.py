@@ -72,6 +72,7 @@ SHARED_PROPERTIES = {"server-port", "online-mode", "white-list", "enforce-whitel
 # The most memory a server Crafty creates may use, of an m7g.large host's 8 GiB.
 MAX_MEMORY_GB = 5
 STATE_DIR = "state"
+ARCHIVE_FILE = r"[0-9]{8}T[0-9]{6}Z\.tar\.gz"
 KEEP_ARCHIVES = 14
 KEEP_WEEKS = 4
 CRASH_CHECK_SECONDS = 30
@@ -387,6 +388,14 @@ class _CountedReader:
         data = self.source.read(size)
         self.digest.update(data)
         return data
+
+
+def archive_name(instance: str, key: str) -> str:
+    prefix = f"instances/{instance}/crafty/"
+    match = re.fullmatch(re.escape(prefix) + rf"((?:keep/)?{ARCHIVE_FILE})", key) if isinstance(key, str) else None
+    if not match:
+        raise CraftyError("expected the key of one of this instance's archives")
+    return match[1]
 
 
 def fingerprint(source: Path) -> list:
@@ -728,8 +737,9 @@ class Adapter:
         self.wait(self.api_ready, self.timeouts["start"], "Crafty's API did not come up; check minecraft-crafty.service")
         server = self.server(instance)
         port = self.config["instances"][instance]["java_port"]
+        kept = None
         if not self.running(server):
-            server = self.prepare_server(instance, server)
+            server, kept = self.prepare_server(instance, server)
             if allowlist is not None:
                 self.apply_allowlist(server, allowlist)
             if operators is not None:
@@ -739,7 +749,10 @@ class Adapter:
             self.action(server, "start_server")
         self.wait(lambda: self.running(server) and self.host.port_open(port), self.timeouts["start"],
                   "the server did not become ready; inspect its Crafty console")
-        return {**self.status(instance), "storage": self.host.storage(str(self.root))}
+        result = {**self.status(instance), "storage": self.host.storage(str(self.root))}
+        if kept:
+            result["kept_archive"] = kept
+        return result
 
     def stop(self, instance: str) -> dict:
         with self.lifecycle():
@@ -765,7 +778,7 @@ class Adapter:
         # first, the pending watcher checks the setting again before it restarts the game.
         self.apply_server_settings(server, crash_detection=False)
         # EC2 shutdown repeats the operator's drain. Only an unchanged folder rules out play from Crafty's UI.
-        reuse = repeat_drain and not was_running and self.backup_state(instance) == "complete" and self.unchanged(instance)
+        reuse = repeat_drain and not was_running and self.unchanged_backup(instance) is not None
         if not self.stopped(instance, server):
             raise CraftyError("the server restarted during the stop; repeat the stop")
         result = {"instance": instance, "application": "stopped", "backup": "complete"}
@@ -785,14 +798,15 @@ class Adapter:
         self.record(instance, backup="complete", **stored, boot_id=self.host.boot_id(), fingerprint=before)
         return result
 
-    def unchanged(self, instance: str) -> bool:
-        """Whether the stopped server folder is exactly as it was when its last archive was stored."""
+    def unchanged_backup(self, instance: str) -> dict | None:
+        """The completed stop or restore whose archive still matches the stopped folder."""
         try:
             state = json.loads(self.state_path(instance).read_text())
-            recorded = state.get("fingerprint") if isinstance(state, dict) else None
-            return recorded is not None and recorded == fingerprint(self.server_dir(self.server(instance)))
+            if not isinstance(state, dict) or state.get("backup") != "complete":
+                return None
+            return state if state.get("fingerprint") == fingerprint(self.server_dir(self.server(instance))) else None
         except (OSError, ValueError, CraftyError):
-            return False
+            return None
 
     def restore(self, instance: str, key: str) -> dict:
         """Replace the stopped server folder with a verified archive from S3. The folder it replaces is kept
@@ -806,9 +820,7 @@ class Adapter:
             return self._restore(instance, key)
 
     def _restore(self, instance: str, key: str) -> dict:
-        prefix = f"instances/{instance}/crafty/"
-        if not re.fullmatch(re.escape(prefix) + r"[0-9]{8}T[0-9]{6}Z\.tar\.gz", key):
-            raise CraftyError("restore needs the key of one of this instance's archives")
+        name = archive_name(instance, key)
         if self.draining():
             raise CraftyError("host is draining; finish stopping the host before restoring")
         # The launcher restores right after an EC2 start, while Crafty's container may still be booting.
@@ -833,7 +845,7 @@ class Adapter:
             shutil.rmtree(path, ignore_errors=True)
         work = Path(tempfile.mkdtemp(dir=staging, prefix="restore-"))
         try:
-            expected = self.archive_checksum(backup, key, work / "checksum")
+            expected = self.archive_checksum(backup, key, work / "checksum", legacy=not name.startswith("keep/"))
             counted = {}
 
             def read(source) -> None:
@@ -860,7 +872,7 @@ class Adapter:
             # download, since Crafty's UI may have run it meanwhile. Only then may a later restore remove the
             # folder this one replaces. Missing state proves nothing: a session run from Crafty's own UI before
             # the adapter's first start leaves none.
-            archived = self.backup_state(instance) == "complete" and self.unchanged(instance)
+            archived = self.unchanged_backup(instance) is not None
             # Crafty's own UI could have started the server while the archive unpacked, or while the check above
             # read the world, so this is the last look before the swap. Crafty reports a start only once it has
             # sampled the game's CPU for half a second, so the host is asked too: a game works in its folder.
@@ -901,13 +913,17 @@ class Adapter:
             shutil.rmtree(work, ignore_errors=True)
         return {"instance": instance, "restored": key, "replaced": str(replaced) if replaced else None}
 
-    def archive_checksum(self, backup: dict, key: str, scratch: Path) -> str:
+    def archive_checksum(self, backup: dict, key: str, scratch: Path, *, legacy: bool = False) -> str:
         """The archive's recorded SHA-256: the `.sha256` object beside it, or the object metadata
-        that archives stored before 2026-10-11 carry."""
+        that ordinary archives stored before 2026-10-11 carry."""
         try:
             self.host.aws(backup["region"], "s3api", "get-object", "--bucket", backup["bucket"], "--key", f"{key}.sha256", str(scratch))
             value = scratch.read_text().split()[0]
-        except (CraftyError, OSError, IndexError):
+        except UnicodeError as exc:
+            raise CraftyError("the archive has no recorded SHA-256") from exc
+        except (CraftyError, OSError, IndexError) as exc:
+            if not legacy:
+                raise CraftyError("the archive has no recorded SHA-256") from exc
             head = self.host.aws(backup["region"], "s3api", "head-object", "--bucket", backup["bucket"], "--key", key)
             value = head.get("Metadata", {}).get("sha256", "")
         if not SHA256.fullmatch(value):
@@ -967,11 +983,10 @@ class Adapter:
             print(f"warning: could not prune old archives: {exc}", file=sys.stderr)
         return {"key": key, "sha256": digest}
 
-    def stored(self, backup: dict, prefix: str) -> tuple[set, list]:
-        """Every key S3 holds under prefix, and those of them that are archives, oldest first."""
+    def stored(self, backup: dict, prefix: str) -> tuple[dict, list]:
         listing = self.host.aws(backup["region"], "s3api", "list-objects-v2", "--bucket", backup["bucket"], "--prefix", prefix)
-        present = {item.get("Key", "") for item in listing.get("Contents", [])}
-        return present, sorted(key for key in present if re.fullmatch(re.escape(prefix) + r"[0-9]{8}T[0-9]{6}Z\.tar\.gz", key))
+        present = {item.get("Key", ""): item.get("Size", 0) for item in listing.get("Contents", [])}
+        return present, sorted(key for key in present if re.fullmatch(re.escape(prefix) + ARCHIVE_FILE, key))
 
     def prune(self, backup: dict, prefix: str) -> None:
         present, keys = self.stored(backup, prefix)
@@ -1000,12 +1015,55 @@ class Adapter:
 
     # Pinned server content (docs/adr/0008-the-adapter-applies-the-pinned-server-content.md) ----
 
-    def prepare_server(self, instance: str, server: dict) -> dict:
+    def keep_archive(self, instance: str, state: dict, work: Path) -> str:
+        backup = self.config["backup"]
+        region, bucket = backup["region"], backup["bucket"]
+        key = state.get("key")
+        name = archive_name(instance, key)
+        prefix = f"instances/{instance}/crafty/"
+        sizes, _ = self.stored(backup, prefix)
+        size = sizes.get(key)
+        if not size or not sizes.get(f"{key}.sha256"):
+            raise CraftyError("the recorded archive or its SHA-256 is missing")
+        digest = self.archive_checksum(backup, key, work / "checksum")
+        if digest != state.get("sha256"):
+            raise CraftyError("the recorded archive SHA-256 changed")
+        if name.startswith("keep/"):
+            return key
+
+        kept = f"{prefix}keep/{name}"
+        if f"{kept}.sha256" in sizes:
+            if self.archive_checksum(backup, kept, work / "kept-checksum") != digest:
+                raise CraftyError("a different archive is already kept for this timestamp")
+            if kept in sizes:
+                if sizes[kept] != size:
+                    raise CraftyError("the kept archive has the wrong size")
+                return kept
+
+        def copy(suffix: str) -> None:
+            # S3-to-S3 cp supports multipart archives. The host has no permission to read object tags.
+            self.host.aws(region, "s3", "cp", f"s3://{bucket}/{key}{suffix}", f"s3://{bucket}/{kept}{suffix}",
+                          "--copy-props", "none", "--only-show-errors")
+
+        def publish_checksum() -> None:
+            copy(".sha256")
+            if self.archive_checksum(backup, kept, work / "kept-checksum") != digest:
+                raise CraftyError("S3 did not confirm the kept archive checksum")
+
+        copy("")
+        head = self.host.aws(region, "s3api", "head-object", "--bucket", bucket, "--key", kept)
+        if head.get("ContentLength") != size:
+            raise CraftyError("S3 did not confirm the kept archive")
+        publish_checksum()
+        return kept
+
+    def prepare_server(self, instance: str, server: dict) -> tuple[dict, str | None]:
         address = None
+        kept = None
         if self.manifest is not None:
             # A NetherNet start needs the host's address; without it nothing changes and the start fails.
             address = self.host.public_ipv4() if bedrock_transport(self.manifest) == "both" else None
-            self.apply_files(instance, server)
+            kept = self.apply_files(instance, server)
             if self.apply_compose():
                 # Docker recreated Crafty's container to publish the new ports; its API answers before it lists the server.
                 self.wait(lambda: self.listed(instance), self.timeouts["start"], "Crafty did not come back after its ports changed")
@@ -1016,13 +1074,14 @@ class Adapter:
                                    jar=self.manifest["jar"] if self.manifest is not None else None)
         if self.running(server):
             raise CraftyError("the server started while its content was being applied; stop it, then start it again")
-        return server
+        return server, kept
 
-    def apply_files(self, instance: str, server: dict) -> None:
+    def apply_files(self, instance: str, server: dict) -> str | None:
         """Replace each jar and managed file that differs from its pin, and remove every other jar directly in
         mods/: a mod that is off, or a jar a restored archive or an earlier manifest left, since a rebuilt host
         keeps no record of earlier pins. A mod's own data and configuration stay, and so does the file a mod that
-        is now off managed. Downloads finish before the server folder changes."""
+        is now off managed. Downloads finish before the server folder changes. Return the kept key on a loader change."""
+        kept = None
         artifacts = self.manifest["artifacts"]
         wanted = {artifact["path"] for artifact in artifacts}
         with _ServerFolder(self.server_dir(server)) as folder:
@@ -1035,7 +1094,8 @@ class Adapter:
             stale = [path for path in folder.mod_jars() if path not in wanted]
             if changed or managed or stale:
                 # A new loader may upgrade the world on its first start, so the last archive must hold the world as it is.
-                if loader and not self.unchanged(instance):
+                backup = self.unchanged_backup(instance) if loader else None
+                if loader and backup is None:
                     raise CraftyError("a new loader needs an archive of the world as it is; stop the server once, then start it")
                 staging = self.root / "crafty" / "staging"
                 staging.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1047,6 +1107,10 @@ class Adapter:
                     # Downloads take a while; never change the jars under a server someone started meanwhile.
                     if self.running(server):
                         raise CraftyError("the server started while its content was downloading; stop it, then start it again")
+                    if backup is not None:
+                        kept = self.keep_archive(instance, backup, work)
+                        if self.unchanged_backup(instance) != backup or not self.stopped(instance, server):
+                            raise CraftyError("the server changed while keeping its archive; stop it, then start it again")
                     if any(artifact["path"].endswith("installer.jar") for artifact in loader):
                         # NeoForge's starter runs the installer beside it only when it finds no run script. The
                         # script goes before the new installer arrives, so a start cut off here still installs it.
@@ -1067,6 +1131,8 @@ class Adapter:
             if isinstance(level, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", level):
                 for name in PAPER_WORLD_FILES:
                     folder.move(f"{level}/dimensions/minecraft/overworld/data/minecraft/{name}", f"{level}/data/minecraft/{name}")
+
+        return kept
 
     def apply_allowlist(self, server: dict, entries: list) -> None:
         """Write the family allowlist the launcher carried over the stopped server's whitelist.json, as the managed

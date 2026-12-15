@@ -295,7 +295,7 @@ func (s *Server) allowlist(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// archives lists one world's archives, newest first, for a site or an operator: GET /server/archives?world=<id>,
+// archives lists one world's ordinary archives before its kept copies: GET /server/archives?world=<id>,
 // the first world when it names none.
 func (s *Server) archives(w http.ResponseWriter, r *http.Request) {
 	world := s.world(r.URL.Query().Get("world"))

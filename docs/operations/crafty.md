@@ -39,7 +39,7 @@ The rest happens inside the world's first `start`, under the adapter's lifecycle
 2. render `/opt/minecraft-crafty/compose.yaml` and start `minecraft-crafty.service`;
 3. make the adapter's API key, as `setup-api-key` does ([below](#create-the-api-key-and-operator-configuration)), trying again while Crafty is still starting;
 4. create the server, unless Crafty already has one of the world's name: stage the pinned files for the world with the mods the start names, and import them ([below](#create-the-server));
-5. look under `instances/<world>/crafty/` in the backup bucket. With an archive that has its `.sha256`, restore the newest. With objects there but no such archive, fail: a fresh world is never started over them. With nothing there, keep the fresh server;
+5. look under `instances/<world>/crafty/` in the backup bucket. Restore the newest top-level archive with a `.sha256`. If there are objects but no such pair, even if only `keep/` remains, stop setup without starting a fresh world. With nothing there, keep the fresh server;
 6. write the marker.
 
 Each step checks whether an earlier start did it, so a start cut off by the launcher's deadline is carried on by the next. Until the marker is there no game starts on the host, and a drain answers `not-required` without archiving, so a half-set-up host can be stopped and a server that was created but not yet restored never becomes the newest archive. The start then goes on as every start does: it applies the mods and the allowlist the launcher sent and starts the game.
@@ -102,7 +102,7 @@ Geyser keeps a server's NetherNet identity in `config/Geyser-Fabric/nethernet/` 
 
 Every archive is one world's whole server folder: the world, player data, mod settings and the allowlist as it stood. (The next start writes the allowlist of record over the restored one.) The launcher puts one back from the cloud ([ADR 0006](../adr/0006-cloud-controls.md)):
 
-1. **Find the archive's name.** In the AWS console, open S3, the backup bucket, then `instances/<world>/crafty/`. Each archive is named for the UTC time it was made, such as `20261016T031500Z.tar.gz`, with its `.sha256` beside it.
+1. **Find the archive's name.** In the AWS console, open S3, the backup bucket, then `instances/<world>/crafty/`. Use the UTC name, such as `20261016T031500Z.tar.gz`, with its `.sha256` beside it. For a [pre-upgrade copy](worlds.md#keep-a-rollback-point-before-a-loader-upgrade), include `keep/` in the name and select the matching world.
 2. **Stop the world** with the [Server control workflow](cloud-controls.md#the-server-control-workflow)'s `stop`, if it is running. A restore runs only on a stopped server, or on a running host whose last start or restore failed.
 3. **Restore it.** Run the Server control workflow with `action` set to `restore`, `world` set to the world and `archive` set to that name, or from a terminal run `WORLD=<world> task server:restore ARCHIVE=20261016T031500Z.tar.gz`. A world takes only its own archives. The S3 URI or key the console copies works too.
 
@@ -114,7 +114,7 @@ The folder a restore replaces stays in `/srv/minecraft/crafty/staging/`. When it
 
 The family server's own archives are under `instances/family/crafty/`. No world restores them: they hold the Multiverse worlds, and a restore of a world takes only keys under that world's prefix.
 
-After losing a world's host, or replacing it on purpose, nothing is restored by hand. The new host sets itself up, and the world's next start restores the newest archive that has its `.sha256` ([above](#how-a-world-host-sets-itself-up)). To bring back an older archive instead, start the world once so the host is set up, stop it, and restore the archive you want. Crafty's own login, API key and settings are not in the archive, and the new host makes them again. A jar from before a pin changed is not a concern: each start removes every jar in `plugins/` it does not want.
+After losing a world's host, or replacing it on purpose, nothing is restored by hand. The new host sets itself up, and the world's next start restores the newest regular archive that has its `.sha256` ([above](#how-a-world-host-sets-itself-up)). To bring back an older archive instead, start the world once so the host is set up, stop it, and restore the archive you want. Crafty's own login, API key and settings are not in the archive, and the new host makes them again. A jar from before a pin changed is not a concern: each start removes every jar in `plugins/` it does not want.
 
 ## Acceptance
 

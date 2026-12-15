@@ -141,6 +141,10 @@ func TestRestoreRefusesABadArchiveNameBeforeReadingAnything(t *testing.T) {
 	for _, name := range []string{
 		"",
 		archiveKey,
+		"instances/creative/crafty/keep/" + archiveFile,
+		"keep/keep/" + archiveFile,
+		"keep/../" + archiveFile,
+		"keep/" + archiveFile + ".sha256",
 		"s3://bucket/" + archiveKey,
 		archiveFile + "\n",
 		archiveFile + ".sha256",
@@ -278,6 +282,65 @@ func TestFinishRestorePutsTheArchiveInPlaceThenStartsTheGame(t *testing.T) {
 	}
 	if session := r.session(t); session.Phase != Ready || !session.LaunchTime.Equal(launch) {
 		t.Fatalf("session %+v", session)
+	}
+}
+
+func TestKeptRestoreStartsOnlyAfterTheAdapterConfirmsThatKey(t *testing.T) {
+	const kept = "instances/survival/crafty/keep/" + archiveFile
+	for _, tc := range []struct {
+		name  string
+		reply ssm.GetCommandInvocationOutput
+		ok    bool
+	}{
+		{"verified", success(strings.Replace(restoredOutput, archiveKey, kept, 1)), true},
+		{"regular archive", success(restoredOutput), false},
+		{"corrupt", ssm.GetCommandInvocationOutput{
+			Status: ssmtypes.CommandInvocationStatusFailed, ResponseCode: 1,
+			StandardOutputContent: aws.String(`{"error":"the archive does not match its recorded SHA-256"}`),
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorlds(t)
+			log, _ := quiet()
+			server := &Server{Launcher: w.worlds, Log: log}
+			if code, _ := serveBody(t, server, "POST", "/server/restore", `{"archive":"instances/creative/crafty/keep/20261016T031500Z.tar.gz"}`); code != 400 || len(w.sent) != 0 {
+				t.Fatal("accepted a foreign key")
+			}
+			if code, body := serveBody(t, server, "POST", "/server/restore", `{"archive":"keep/20261016T031500Z.tar.gz"}`); code != 202 || len(w.sent) != 1 {
+				t.Fatalf("%d %v", code, body)
+			}
+			r := w.survival
+			r.ec2.states = []ec2types.InstanceStateName{ec2types.InstanceStateNameRunning}
+			r.ssm.online = []bool{true}
+			r.ssm.invocation = []ssm.GetCommandInvocationOutput{tc.reply}
+			err := r.launcher.FinishStart(t.Context())
+			if len(r.ssm.commands) != 1 || r.ssm.commands[0] != "set -eu\n"+strings.Replace(restoreCommand, archiveKey, kept, 1) {
+				t.Fatalf("sent %q", r.ssm.commands)
+			}
+			if !tc.ok {
+				if err == nil || r.session(t).Phase != Failed || len(w.sent) != 1 {
+					t.Fatalf("error %v, session %+v, tasks %v", err, r.session(t), w.sent)
+				}
+				return
+			}
+			if err != nil || len(w.sent) != 2 || r.session(t).Phase != Starting {
+				t.Fatalf("error %v, tasks %v", err, w.sent)
+			}
+			r.ssm.invocation = []ssm.GetCommandInvocationOutput{success(readyOutput)}
+			if err := r.launcher.FinishStart(t.Context()); err != nil || r.session(t).Phase != Ready || len(r.ssm.commands) != 2 {
+				t.Fatalf("start %v, session %+v", err, r.session(t))
+			}
+		})
+	}
+}
+
+func TestResumedRestoreChecksTheSavedWorld(t *testing.T) {
+	r := restoreRig(t)
+	key := "instances/other/crafty/keep/" + archiveFile
+	r.setSession(t, Session{RequestedAt: now, Phase: Restoring, RestoreCommandID: commandID, RestoreKey: key})
+	r.ssm.invocation = []ssm.GetCommandInvocationOutput{success(strings.Replace(restoredOutput, archiveKey, key, 1))}
+	if err := r.launcher.FinishStart(t.Context()); err == nil || r.session(t).Phase != Failed || r.followUps != 0 {
+		t.Fatalf("error %v, session %+v, follow-ups %d", err, r.session(t), r.followUps)
 	}
 }
 
@@ -572,6 +635,8 @@ func TestFinishRestoreSendsOnlyAnArchiveOfThisServer(t *testing.T) {
 	for _, key := range []string{
 		"",
 		"instances/other/crafty/" + archiveFile,
+		"instances/survival/crafty/keep/keep/" + archiveFile,
+		"instances/other/crafty/keep/" + archiveFile,
 		archiveKey + "'; reboot; '",
 		"instances/survival/crafty/../../" + archiveFile,
 		archiveFile,

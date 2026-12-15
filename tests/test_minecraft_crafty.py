@@ -123,6 +123,7 @@ class FakeHost:
         self.calls = []
         self.stored = {}
         self.metadata = {}
+        self.copies = []
         self.compose = None
         self.compose_failures = 0
         self.on_compose_up = None
@@ -215,6 +216,15 @@ class FakeHost:
         self.calls.append(arguments)
         operation = arguments[1]
         key = arguments[arguments.index("--key") + 1] if "--key" in arguments else None
+        if operation == "cp":
+            bucket = "s3://family-backups/"
+            source, target = arguments[2:4]
+            if (arguments[0] != "s3" or not source.startswith(bucket) or not target.startswith(bucket)
+                    or arguments[4:] != ("--copy-props", "none", "--only-show-errors") or source == target):
+                raise AssertionError(arguments)
+            self.copies.append((source, target))
+            self.stored[target[len(bucket):]] = self.stored[source[len(bucket):]]
+            return {}
         if operation == "put-object":
             body = Path(arguments[arguments.index("--body") + 1]).read_bytes()
             self.stored[key] = body
@@ -228,7 +238,7 @@ class FakeHost:
             return {}
         if operation == "list-objects-v2":
             prefix = arguments[arguments.index("--prefix") + 1]
-            return {"Contents": [{"Key": key} for key in self.stored if key.startswith(prefix)]}
+            return {"Contents": [{"Key": key, "Size": len(data)} for key, data in self.stored.items() if key.startswith(prefix)]}
         if operation == "delete-object":
             self.stored.pop(key, None)
             return {}
@@ -841,13 +851,13 @@ class AdapterTests(unittest.TestCase):
 
                     host.download = started_during_download
                 else:
-                    unchanged = adapter.unchanged
+                    unchanged = adapter.unchanged_backup
 
                     def started_meanwhile(instance):
                         api.is_running = True
                         return unchanged(instance)
 
-                    adapter.unchanged = started_meanwhile
+                    adapter.unchanged_backup = started_meanwhile
                 with self.assertRaises(crafty.CraftyError) as caught:
                     adapter.restore("family", "instances/family/crafty/20261010T180000Z.tar.gz")
                 self.assertEqual(str(caught.exception), "the server was started during the restore; stop it and restore again")
@@ -1458,10 +1468,209 @@ class ContentTests(unittest.TestCase):
         self.assertEqual((self.server / "fabric-server-launch.jar").read_bytes(), installed)
         self.assertEqual(self.changes(host), [("imds",)])
         # Once the last archive holds the folder as it is, the new loader goes in, before anything else.
-        adapter.record("family", backup="complete", fingerprint=crafty.fingerprint(self.server))
+        adapter.stop("family")
         adapter.start("family")
         self.assertEqual((self.server / "fabric-server-launch.jar").read_bytes(), jar(paper))
         self.assertEqual(api.actions, ["start_server"])
+
+    def test_the_cli_keeps_the_previous_loader_through_twenty_stops_and_restores_it(self):
+        world = "survival"
+        path = self.root / "operator.json"
+        path.write_text(json.dumps(config(self.root, world)))
+        pinned = self.root / "server.json"
+        pinned.write_text(json.dumps(pinned_manifest()))
+        provisioned(self.root, world)
+        _, api, host = self.adapter(FakeAPI(name=world))
+        adapter = crafty.Adapter(config(self.root, world), api, host, self.manifest)
+        loader = self.server / "fabric-server-launch.jar"
+        loader.write_bytes(b"before the upgrade")
+        adapter.stop(world)
+        key = "instances/survival/crafty/20261010T180000Z.tar.gz"
+        kept = "instances/survival/crafty/keep/20261010T180000Z.tar.gz"
+        expected = {kept + suffix: host.stored[key + suffix] for suffix in ("", ".sha256")}
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = crafty.main(["--config", str(path), "start", world], api=api, host=host, manifest=pinned)
+        self.assertEqual(code, 0, output.getvalue())
+        self.assertEqual(json.loads(output.getvalue())["kept_archive"], kept)
+        self.assertEqual({k: host.stored.get(k) for k in expected}, expected)
+        self.assertFalse(any(call[:2] == ("s3", "cp-down") for call in host.calls))
+        self.assertNotIn("kept_archive", adapter.start(world))
+        before = host.now()
+        level = self.server / world / "level.dat"
+        original = level.read_bytes()
+        for session in range(1, 21):
+            host.now = lambda: before + datetime.timedelta(days=4 * session)
+            level.write_text(f"after upgrade, session {session}")
+            adapter.stop(world)
+            if session < 20:
+                self.assertNotIn("kept_archive", adapter.start(world))
+        self.assertNotIn(key, host.stored)
+        self.assertNotIn(key + ".sha256", host.stored)
+        self.assertEqual({k: host.stored.get(k) for k in expected}, expected)
+        host.stored[kept] += b"corrupt"
+        with self.assertRaisesRegex(crafty.CraftyError, "SHA-256"):
+            adapter.restore(world, kept)
+        self.assertEqual(level.read_text(), "after upgrade, session 20")
+        host.stored[kept] = expected[kept]
+        self.assertEqual(adapter.restore(world, kept)["restored"], kept)
+        self.assertEqual(level.read_bytes(), original)
+        self.assertEqual(loader.read_bytes(), b"before the upgrade")
+        self.assertEqual(adapter.start(world)["kept_archive"], kept)
+        self.assertEqual(len(host.copies), 2)
+
+    def test_an_older_restore_keeps_that_archive_and_only_that_archive(self):
+        adapter, api, host = self.adapter()
+        loader = self.server / "fabric-server-launch.jar"
+        loader.write_bytes(b"old")
+        adapter.stop("family")
+        old = "instances/family/crafty/20261010T180000Z.tar.gz"
+        loader.write_bytes(b"newer")
+        host.now = lambda: datetime.datetime(2026, 10, 11, 18, tzinfo=datetime.timezone.utc)
+        adapter.stop("family")
+        adapter.restore("family", old)
+        kept = "instances/family/crafty/keep/20261010T180000Z.tar.gz"
+        self.assertEqual(adapter.start("family")["kept_archive"], kept)
+        self.assertEqual({k: v for k, v in host.stored.items() if "/keep/" in k},
+                         {kept: host.stored[old], kept + ".sha256": host.stored[old + ".sha256"]})
+
+    def test_an_existing_rollback_point_must_match_and_is_never_replaced(self):
+        adapter, api, host = self.adapter()
+        loader = self.server / "fabric-server-launch.jar"
+        loader.write_bytes(b"previous loader")
+        adapter.stop("family")
+        key = "instances/family/crafty/20261010T180000Z.tar.gz"
+        kept = key.replace("crafty/", "crafty/keep/")
+        for archive, checksum in [(host.stored[key], b"0" * 64), (b"short", host.stored[key + ".sha256"])]:
+            host.stored[kept], host.stored[kept + ".sha256"] = archive, checksum
+            with self.assertRaises(crafty.CraftyError):
+                adapter.start("family")
+            self.assertEqual((host.stored[kept], host.stored[kept + ".sha256"]), (archive, checksum))
+            self.assertEqual(loader.read_bytes(), b"previous loader")
+            self.assertEqual(api.actions, [])
+        host.stored[kept] = host.stored[key]
+        self.assertEqual(adapter.start("family")["kept_archive"], kept)
+        self.assertEqual(host.copies, [])
+
+    def test_a_short_copy_cannot_publish_the_checksum_or_change_the_loader(self):
+        adapter, api, host = self.adapter()
+        loader = self.server / "fabric-server-launch.jar"
+        loader.write_bytes(b"previous loader")
+        adapter.stop("family")
+        kept = "instances/family/crafty/keep/20261010T180000Z.tar.gz"
+        aws = host.aws
+
+        def truncated(region, *args):
+            result = aws(region, *args)
+            if args[:2] == ("s3", "cp") and args[3].endswith(kept):
+                host.stored[kept] = host.stored[kept][:-1]
+            return result
+
+        host.aws = truncated
+        with self.assertRaises(crafty.CraftyError):
+            adapter.start("family")
+        self.assertNotIn(kept + ".sha256", host.stored)
+        self.assertEqual(loader.read_bytes(), b"previous loader")
+        self.assertEqual(api.actions, [])
+
+    def test_a_failed_copy_leaves_the_neoforge_installation_alone_until_retry(self):
+        adapter, api, host = self.adapter(manifest=content_manifest(world="adventure"))
+        (self.server / "run.sh").write_bytes(b"installed")
+        adapter.stop("family")
+        original = crafty.fingerprint(self.server)
+        aws = host.aws
+
+        def interrupted(region, *args):
+            if args[:2] == ("s3", "cp") and args[2].endswith(".sha256"):
+                raise crafty.CraftyError("copy failed")
+            return aws(region, *args)
+
+        host.aws = interrupted
+        with self.assertRaisesRegex(crafty.CraftyError, "copy failed"):
+            adapter.start("family")
+        self.assertEqual(api.actions, [])
+        self.assertEqual(crafty.fingerprint(self.server), original)
+        self.assertEqual((self.server / "run.sh").read_bytes(), b"installed")
+        host.aws = aws
+        kept = adapter.start("family")["kept_archive"]
+        self.assertIn(kept + ".sha256", host.stored)
+        self.assertFalse((self.server / "run.sh").exists())
+
+    def test_a_retry_after_the_loader_changed_keeps_the_original_rollback_point(self):
+        adapter, api, host = self.adapter()
+        (self.server / "fabric-server-launch.jar").write_bytes(b"previous loader")
+        adapter.stop("family")
+        key = "instances/family/crafty/20261010T180000Z.tar.gz"
+        kept = key.replace("crafty/", "crafty/keep/")
+        host.compose_failures = 1
+        with self.assertRaisesRegex(crafty.CraftyError, "Compose"):
+            adapter.start("family")
+        self.assertEqual(api.actions, [])
+        self.assertEqual(host.stored[kept], host.stored[key])
+        self.assertEqual(host.stored[kept + ".sha256"], host.stored[key + ".sha256"])
+        retry = adapter.start("family")
+        self.assertTrue(retry["ready"])
+        self.assertNotIn("kept_archive", retry)
+        self.assertEqual(len(host.copies), 2)
+
+    def test_a_game_started_during_the_copy_blocks_the_upgrade(self):
+        adapter, api, host = self.adapter()
+        loader = self.server / "fabric-server-launch.jar"
+        loader.write_bytes(b"old")
+        adapter.stop("family")
+        aws = host.aws
+
+        def restart(region, *args):
+            if args[:2] == ("s3", "cp"):
+                api.is_running = True
+            return aws(region, *args)
+
+        host.aws = restart
+        with self.assertRaises(crafty.CraftyError):
+            adapter.start("family")
+        self.assertEqual(loader.read_bytes(), b"old")
+        self.assertEqual(api.actions, [])
+
+    def test_a_loader_change_needs_a_matching_complete_pair(self):
+        adapter, api, host = self.adapter()
+        (self.server / "fabric-server-launch.jar").write_bytes(b"old")
+        adapter.stop("family")
+        state = json.loads(adapter.state_path("family").read_text())
+        key = state["key"]
+        stored = host.stored.copy()
+        before = crafty.fingerprint(self.server)
+        for change, missing in [({"key": key.replace("family", "other")}, None), ({"key": None}, None),
+                                ({"backup": "failed"}, None), ({"sha256": "0" * 64}, None),
+                                ({}, key), ({}, key + ".sha256")]:
+            with self.subTest(change=change, missing=missing):
+                adapter.record("family", **(state | change))
+                host.stored = {k: v for k, v in stored.items() if k != missing}
+                with self.assertRaises(crafty.CraftyError):
+                    adapter.start("family")
+                self.assertEqual(crafty.fingerprint(self.server), before)
+                self.assertFalse(any("/keep/" in k for k in host.stored))
+                self.assertEqual(api.actions, [])
+
+    def test_a_kept_restore_refuses_foreign_keys_and_checks_the_digest_before_swapping(self):
+        adapter, api, host = self.adapter()
+        adapter.stop("family")
+        key = "instances/family/crafty/20261010T180000Z.tar.gz"
+        kept = key.replace("crafty/", "crafty/keep/")
+        for invalid in ("instances/other/crafty/keep/", "keep/", "instances/family/crafty/keep/keep/",
+                        "instances/family/crafty/keep/../", "instances/family/crafty/kept/"):
+            with self.assertRaisesRegex(crafty.CraftyError, "key"):
+                adapter.restore("family", invalid + "20261010T180000Z.tar.gz")
+        host.stored[kept] = host.stored[key]
+        host.metadata[kept] = {"sha256": hashlib.sha256(host.stored[kept]).hexdigest()}
+        with self.assertRaisesRegex(crafty.CraftyError, "SHA-256"):
+            adapter.restore("family", kept)
+        host.stored[kept + ".sha256"] = b"0" * 64
+        level = self.server / "survival" / "level.dat"
+        level.write_bytes(b"still here")
+        with self.assertRaisesRegex(crafty.CraftyError, "SHA-256"):
+            adapter.restore("family", kept)
+        self.assertEqual(level.read_bytes(), b"still here")
+        self.assertEqual(api.actions, [])
 
     def test_plugin_jars_this_start_does_not_want_go_and_everything_else_stays(self):
         # A jar from an earlier manifest or a restored archive, one someone dropped in, and a link named like one:
@@ -1501,7 +1710,9 @@ class ContentTests(unittest.TestCase):
         sit["sha256"] = hashlib.sha256(jar(sit)).hexdigest()
         api.is_running = False
         adapter, api, host = self.adapter(api, manifest)
-        adapter.start("family")
+        adapter.stop("family")
+        self.assertNotIn("kept_archive", adapter.start("family"))
+        self.assertEqual(host.copies, [])
         self.assertFalse(old.exists())
         self.assertEqual((self.server / "mods" / "sit-2.1.0.jar").read_bytes(), jar(sit))
 
@@ -1758,7 +1969,7 @@ class ContentTests(unittest.TestCase):
             adapter.start("family")
         self.assertFalse((self.server / "fabric-server-launch.jar").exists())
         self.assertTrue((papers / "world_gen_settings.dat").exists())
-        adapter.record("family", backup="complete", fingerprint=crafty.fingerprint(self.server))
+        adapter.stop("family")
         adapter.start("family")
         self.assertEqual(api.command, "java -Xms1024M -Xmx5120M -DgeyserAdvertiseAddresses=34.212.10.20 -jar fabric-server-launch.jar nogui")
         self.assertEqual((self.server / "fabric-server-launch.jar").read_bytes(), jar(self.manifest["artifacts"][0]))
@@ -1775,7 +1986,7 @@ class ContentTests(unittest.TestCase):
         manifest = content_manifest(world="adventure")
         (self.server / "run.sh").write_bytes(b"an earlier install")
         adapter, api, host = self.adapter(manifest=manifest)
-        adapter.record("family", backup="complete", fingerprint=crafty.fingerprint(self.server))
+        adapter.stop("family")
         adapter.start("family")
         # The starter jar runs the installer beside it only when it finds no run script.
         self.assertFalse((self.server / "run.sh").exists())
@@ -2930,6 +3141,7 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual(self.api.log, ["settings", "patch", "settings", "start_server"])
 
     def test_a_replaced_host_brings_back_the_newest_archive_with_its_checksum(self):
+        self.archive("keep/20261012T180000Z", b"kept for a rollback")
         self.archive("20261009T180000Z", b"an earlier session")
         newest = self.archive("20261010T180000Z", b"the last session")
         self.archive("20261011T180000Z", b"an upload that never got its checksum", verified=False)
@@ -2958,6 +3170,13 @@ class ProvisionTests(unittest.TestCase):
         self.assertTrue(self.adapter().start("survival")["ready"])
         self.assertEqual((self.server / "survival" / "level.dat").read_bytes(), b"the last session")
         self.assertEqual(json.loads(self.marker.read_text()), {"restored": newest})
+
+    def test_only_kept_archives_block_a_fresh_world(self):
+        self.archive("keep/20261012T180000Z", b"kept for a rollback")
+        with self.assertRaisesRegex(crafty.CraftyError, "no archive with its SHA-256"):
+            self.adapter().start("survival")
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.api.actions, [])
 
     def test_objects_without_a_verified_archive_fail_the_start(self):
         # A world existed here: starting a fresh one would bury it under new archives.

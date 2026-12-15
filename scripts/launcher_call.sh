@@ -16,9 +16,8 @@
 # world, and status lists every world. A mod switch applies at that world's next
 # start. The allowlist is one list for every world, so its actions take no world.
 #
-# A restore's NAME is the archive's name as the S3 console shows it, such as
-# 20261016T031500Z.tar.gz, or an S3 URI or key that ends in it; only the name is
-# sent, and the launcher finds it among that world's archives.
+# A restore takes 20261016T031500Z.tar.gz or keep/20261016T031500Z.tar.gz.
+# An S3 key or URI for a kept archive must name the same world as --world.
 #
 # LAUNCHER_URL names the Function URL. Credentials come from the environment
 # (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN) or, when they
@@ -74,6 +73,23 @@ done
 case "$action" in
 mods | allowlist-add | allowlist-remove) [[ -z "$world" ]] || usage ;;
 esac
+
+ordinary_archive_for_default_world() {
+	[[ -z "$world" && "$archive" != keep/* ]]
+}
+
+if [[ "$action" == restore ]]; then
+	name='(keep/)?[0-9]{8}T[0-9]{6}Z\.tar\.gz'
+	if [[ "$archive" =~ ^(s3://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]/)?instances/([a-z][a-z0-9-]{0,31})/crafty/($name)$ ]]; then
+		[[ "${BASH_REMATCH[1]}" != *..* ]] || usage
+		owner="${BASH_REMATCH[2]}"
+		archive="${BASH_REMATCH[3]}"
+		[[ "$owner" == "$world" ]] || ordinary_archive_for_default_world || usage
+	elif [[ ! "$archive" =~ ^$name$ ]]; then
+		usage
+	fi
+fi
+
 # Where the chosen world's status is read; the launcher answers for its first world when none is named.
 server="/server${world:+?world=$world}"
 
@@ -113,7 +129,7 @@ request() {
 	if [[ -n "$body" && "$body" != "{}" ]]; then
 		args+=(--data "$body")
 	fi
-	output="$(curl "${args[@]}" "$url$path")"
+	output="$(curl "${args[@]}" "$url$path")" || return $?
 	status="${output##*$'\n'}"
 	answer="${output%$'\n'*}"
 }
@@ -129,19 +145,41 @@ print(json.dumps({name: value == "true" if name in ("force", "enabled") else val
 
 # show KIND: prints the last answer for reading. worlds is a line for each world of a status, mods each
 # world's mods and whether each is on, and allowlist which running worlds an allowlist change also reached.
-# An answer that is not what KIND expects is printed as it came.
 show() {
 	printf '%s' "$answer" | python3 -c '
-import json, sys
+import json, re, sys
 text = sys.stdin.read()
+kind, selected = sys.argv[1:]
 lines = []
+
+def kept(status, world):
+    key = status.get("kept_archive")
+    if (status.get("state") == "ready" and not status.get("start_pending") and isinstance(key, str)
+            and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", world)
+            and re.fullmatch(rf"instances/{world}/crafty/keep/[0-9]{{8}}T[0-9]{{6}}Z\.tar\.gz", key)):
+        return key
+    return ""
+
 try:
     answer = json.loads(text)
-    if sys.argv[1] == "worlds":
+    if kind == "kept":
+        key = kept(answer, selected or answer["worlds"][0]["id"])
+        if key:
+            lines.append("kept_archive: " + key)
+    elif kind in ("status", "request"):
+        result = {k: answer[k] for k in ("name", "state", "last_known", "connection", "start_pending", "code") if k in answer}
+        if kind == "status" and kept(answer, selected):
+            result["kept_archive"] = answer["kept_archive"]
+        if result:
+            lines.append(json.dumps(result))
+    elif kind == "worlds":
         for world in answer["worlds"]:
             address = world.get("connection", {}).get("java", {}).get("address", "")
             lines.append("{:<12} {:<12} {}".format(world["id"], world["state"], address).rstrip())
-    elif sys.argv[1] == "mods":
+            key = kept(world, world["id"])
+            if key:
+                lines.append("  kept_archive: " + key)
+    elif kind == "mods":
         for world in answer["worlds"]:
             lines.append("{} ({})".format(world["id"], world["name"]))
             for mod in world["mods"]:
@@ -151,9 +189,10 @@ try:
     else:
         reached = ", ".join(answer["worlds"])
         lines = [text, "running worlds changed now: " + reached if reached else "no world is running; each takes the list at its start"]
-except (ValueError, KeyError, TypeError, AttributeError):
-    lines = [text]
-print("\n".join(lines))' "$1"
+except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+    lines = [text] if kind in ("mods", "allowlist") else []
+for line in lines:
+    print(line)' "$1" "$world"
 }
 
 # field NAME: prints that field of the last answer, or nothing.
@@ -162,9 +201,31 @@ field() {
 import json, sys
 try:
     value = json.load(sys.stdin).get(sys.argv[1], "")
-except ValueError:
+except (ValueError, AttributeError):
     value = ""
-print(value if isinstance(value, (str, int)) else "")' "$1"
+if isinstance(value, bool):
+    print(json.dumps(value))
+else:
+    print(value if isinstance(value, (str, int)) else "")' "$1"
+}
+
+start_result() {
+	local deadline="$1" attempt state
+	for ((attempt = 0; attempt < 6 && SECONDS < deadline; attempt++)); do
+		sleep 10
+		request GET "$server" || continue
+		[[ "$status" == 200 ]] || continue
+		state="$(field state)"
+		if [[ "$state" == ready && "$(field start_pending)" != true ]]; then
+			show kept
+			return 0
+		fi
+		if [[ "$state" != ready && "$state" != unknown && "$state" != starting ]]; then
+			printf 'the server ended %s, not ready\n' "${state:-unread}" >&2
+			return 1
+		fi
+	done
+	printf 'The host result is still pending. Check status for the kept archive.\n'
 }
 
 # settle WANT WAITING MINUTES: judges a 200 answer, which means the launcher changed nothing. The server is
@@ -173,7 +234,13 @@ settle() {
 	local state
 	state="$(field state)"
 	case "$state" in
-	"$1") printf 'nothing to do: the server is already %s\n' "$state" ;;
+	"$1")
+		if [[ "$state" == ready && "$(field start_pending)" == true ]]; then
+			start_result "$((SECONDS + $3 * 60))"
+		else
+			printf 'nothing to do: the server is already %s\n' "$state"
+		fi
+		;;
 	"$2")
 		printf 'a change to %s is already under way\n' "$1"
 		follow "$2" "$1" "$3"
@@ -195,6 +262,13 @@ follow() {
 		state="$(field state)"
 		printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "${state:-($status)}"
 		if [[ "$state" == "$want" ]]; then
+			if [[ "$want" == ready && "$status" == 200 ]]; then
+				if [[ "$(field start_pending)" == true ]]; then
+					start_result "$deadline"
+				else
+					show kept
+				fi
+			fi
 			return 0
 		fi
 		if [[ "$state" != "$waiting" && "$state" != unknown && "$status" == 200 ]]; then
@@ -214,13 +288,16 @@ status)
 	if [[ -z "$world" && "$status" == 200 ]]; then
 		show worlds
 	else
-		printf '%s\n' "$answer"
+		show status
 	fi
-	[[ "$status" == 200 ]]
+	if [[ "$status" != 200 ]]; then
+		printf 'the launcher answered %s\n' "$status" >&2
+		exit 1
+	fi
 	;;
 start)
 	request POST /server/start "$(object world "$world")"
-	printf '%s\n' "$answer"
+	show request
 	case "$status" in
 	202) follow starting ready 20 ;;
 	200) settle ready starting 20 ;;
@@ -247,12 +324,8 @@ stop)
 	esac
 	;;
 restore)
-	archive="${archive##*/}"
-	if [[ ! "$archive" =~ ^[0-9]{8}T[0-9]{6}Z\.tar\.gz$ ]]; then
-		usage
-	fi
 	request POST /server/restore "$(object world "$world" archive "$archive")"
-	printf '%s\n' "$answer"
+	show request
 	case "$status" in
 	202) follow starting ready 60 ;;
 	409)
