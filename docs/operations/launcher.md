@@ -6,7 +6,11 @@ The site has one environment per hostname (dev, then production), and each site 
 
 ## What it answers
 
-`GET /server` answers every world: `{name, state, last_known?, connection, worlds}`, where `worlds` lists each world in display order as `{id, name, state, last_known?, connection}` and the top-level fields repeat the first world, so a page that reads no `worlds` keeps working. The worlds are read side by side, so the slowest one decides how long the answer takes. `GET /server?world=creative` answers that one world in the shape a start answers.
+`GET /server` answers every world: `{name, state, last_known?, connection, idle_stop_at?, worlds}`, where `worlds` lists each world in display order as `{id, name, state, last_known?, connection, idle_stop_at?}` and the top-level fields repeat the first world, so a page that reads no `worlds` keeps working. The worlds are read side by side, so the slowest one decides how long the answer takes. `GET /server?world=creative` answers that one world in the shape a start answers.
+
+A ready world can report `idle_stop_at`, an RFC 3339 estimate of when the [idle stop](idle-stop.md) can begin draining it. The Launcher adds `IDLE_MINUTES` to the first empty observation (`idle_since`) for the current host launch. It uses the same state read and game ping as the status check. With a 30-minute setting, an empty observation at `19:10:00Z` gives `19:40:00Z`. The check runs every five minutes, and draining takes time.
+
+The field is absent when someone is playing, the record belongs to another launch, a drain is active or blocked, or the setting is absent, or the timestamp is missing or invalid. If set, `IDLE_MINUTES` must be a whole number from 10 to 240. A repeated Start on a ready world preserves its estimate. A player joining clears the estimate on the next status check, even before the idle stop updates its record. No player name or count is included.
 
 `POST /server/start`, `POST /server/stop` and `POST /server/restore` take the world in their body, `{"world": "creative"}`, beside their own fields. No body, or no `world`, means the first world. A world the pinned content does not have answers `409` with `unknown_world`, and a body that is not JSON answers `400` with `bad_request`.
 

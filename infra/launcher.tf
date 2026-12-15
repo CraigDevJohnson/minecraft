@@ -202,7 +202,7 @@ resource "aws_lambda_function" "launcher" {
   # stop's hands the rest to a fresh run when this runs out.
   timeout = 900
   environment {
-    variables = {
+    variables = merge({
       WORLDS                     = local.worlds
       MODS_PARAMETER             = aws_ssm_parameter.launcher_mods[0].name
       ALLOWLIST_PARAMETER        = aws_ssm_parameter.launcher_allowlist[0].name
@@ -213,7 +213,7 @@ resource "aws_lambda_function" "launcher" {
       CLOUDFLARE_TOKEN_PARAMETER = local.launcher_token_name
       # The sites' roles may do everything but force a stop, which the launcher keeps for the operator.
       SITE_ROLE_ARNS = join(",", sort(values(local.launcher_sites)))
-    }
+    }, var.idle_stop == null ? {} : { IDLE_MINUTES = tostring(var.idle_stop.idle_minutes) })
   }
   logging_config {
     log_format = "Text"

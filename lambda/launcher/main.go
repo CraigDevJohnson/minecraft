@@ -93,6 +93,14 @@ func loadConfig(getenv func(string) string, manifest *Manifest) (Environment, er
 	if err != nil || port < 1 || port > 65535 {
 		return Environment{}, errors.New("BEDROCK_PORT must be a port number")
 	}
+	var idleAfter time.Duration
+	if raw := getenv("IDLE_MINUTES"); raw != "" {
+		minutes, err := strconv.Atoi(raw)
+		if err != nil || minutes < 10 || minutes > 240 {
+			return Environment{}, errors.New("IDLE_MINUTES must be a whole number from 10 to 240")
+		}
+		idleAfter = time.Duration(minutes) * time.Minute
+	}
 	if !cloudflareID.MatchString(env.DNS.ZoneID) || !parameterName.MatchString(env.DNS.TokenParameter) {
 		return Environment{}, errors.New("valid CLOUDFLARE_ZONE_ID and CLOUDFLARE_TOKEN_PARAMETER are required")
 	}
@@ -126,6 +134,10 @@ func loadConfig(getenv func(string) string, manifest *Manifest) (Environment, er
 		case settings.IdleStopStateParameter != "" && !parameterName.MatchString(settings.IdleStopStateParameter):
 			return Environment{}, fmt.Errorf("WORLDS needs a parameter name, or nothing, as the idle_stop_state_parameter of %s", world.ID)
 		}
+		var worldIdleAfter time.Duration
+		if settings.IdleStopStateParameter != "" {
+			worldIdleAfter = idleAfter
+		}
 		env.Worlds = append(env.Worlds, Config{
 			HostID:                 settings.HostID,
 			Instance:               world.ID,
@@ -134,6 +146,7 @@ func loadConfig(getenv func(string) string, manifest *Manifest) (Environment, er
 			BedrockPort:            port,
 			StateParameter:         settings.LauncherStateParameter,
 			IdleStopStateParameter: settings.IdleStopStateParameter,
+			IdleAfter:              worldIdleAfter,
 		})
 	}
 	return env, nil
