@@ -102,6 +102,10 @@ func loadConfig(getenv func(string) string, manifest *Manifest) (Environment, er
 	if !bucketName.MatchString(env.BackupBucket) {
 		return Environment{}, errors.New("BACKUP_BUCKET must be a bucket name")
 	}
+	var idleAfter time.Duration
+	if minutes, err := strconv.Atoi(getenv("IDLE_MINUTES")); err == nil && minutes >= 10 && minutes <= 240 {
+		idleAfter = time.Duration(minutes) * time.Minute
+	}
 	// WORLDS is OpenTofu's: each world's host, hostname and state parameters under the world's id. The idle
 	// stop gets the same value.
 	var worlds map[string]struct {
@@ -134,6 +138,7 @@ func loadConfig(getenv func(string) string, manifest *Manifest) (Environment, er
 			BedrockPort:            port,
 			StateParameter:         settings.LauncherStateParameter,
 			IdleStopStateParameter: settings.IdleStopStateParameter,
+			IdleAfter:              idleAfter,
 		})
 	}
 	return env, nil

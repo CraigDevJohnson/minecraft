@@ -309,6 +309,72 @@ func TestReadyOnlyWhenTheGameAnswers(t *testing.T) {
 	}
 }
 
+func TestWorldIdleStopTime(t *testing.T) {
+	const launch = `"launch_time":"2026-10-11T15:00:00Z"`
+	const since = `"idle_since":"2026-10-11T19:10:00Z"`
+	const idle = `{` + launch + `,` + since + `}`
+	for _, tc := range []struct {
+		name, minutes, record, state, want string
+	}{
+		{"empty", "30", idle, Ready, "2026-10-11T19:40:00Z"},
+		{"other duration", "45", idle, Ready, "2026-10-11T19:55:00Z"},
+		{"no duration", "", idle, Ready, ""},
+		{"invalid duration", "5", idle, Ready, ""},
+		{"missing parameter", "30", "", Ready, ""},
+		{"no marker", "30", `{` + launch + `}`, Ready, ""},
+		{"bad time", "30", `{` + launch + `,"idle_since":"soon"}`, Ready, ""},
+		{"wrong type", "30", `{` + launch + `,"idle_since":1}`, Ready, ""},
+		{"before launch", "30", `{` + launch + `,"idle_since":"2026-10-11T14:00:00Z"}`, Ready, ""},
+		{"future marker", "30", `{` + launch + `,"idle_since":"2026-10-11T20:00:00Z"}`, Ready, ""},
+		{"different launch", "30", `{"launch_time":"2026-10-11T12:00:00Z",` + since + `}`, Ready, ""},
+		{"blocked", "30", `{` + launch + `,` + since + `,"blocked":"failed"}`, Ready, ""},
+		{"draining", "30", `{` + launch + `,` + since + `,"drain_command_id":"x"}`, Stopping, ""},
+		{"stopping", "30", `{` + launch + `,"idle_since":false,"stop_requested":true}`, Stopping, ""},
+		{"bad drain state", "30", `{` + launch + `,` + since + `,"stop_requested":1}`, Unknown, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorlds(t)
+			env, err := loadConfig(environment(map[string]string{"IDLE_MINUTES": tc.minutes}), w.worlds.Manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := w.survival
+			r.launcher.Config = env.Worlds[0]
+			r.launcher.Now = func() time.Time { return time.Date(2026, 10, 11, 19, 15, 0, 0, time.UTC) }
+			r.ec2.states = []ec2types.InstanceStateName{ec2types.InstanceStateNameRunning}
+			r.ec2.launch = now.Add(-time.Hour)
+			r.gameUp = true
+			if tc.record != "" {
+				r.ssm.params[idleStateName] = tc.record
+			}
+			var describes, reads int
+			r.ec2.onDescribe = func() { describes++ }
+			r.ssm.onGet = func() error { reads++; return nil }
+			log, _ := quiet()
+			server := &Server{Launcher: w.worlds, Log: log}
+			check := func(state, want string) {
+				t.Helper()
+				code, body := serve(t, server, "GET", "/server")
+				world := body["worlds"].([]any)[0].(map[string]any)
+				got, present := world["idle_stop_at"]
+				if code != 200 || world["state"] != state || present != (want != "") || present && got != want {
+					t.Fatalf("got %d %v, want %s with idle_stop_at %q", code, world, state, want)
+				}
+			}
+			check(tc.state, tc.want)
+			if describes != 1 || reads != 2 || tc.state == Ready && len(r.pinged) != 1 {
+				t.Fatalf("describes=%d parameter reads=%d pings=%d", describes, reads, len(r.pinged))
+			}
+			if tc.want != "" {
+				r.players = 1
+				check(Ready, "")
+				r.gameUp = false
+				check(Maintenance, "")
+			}
+		})
+	}
+}
+
 func TestRunningHostWithoutGame(t *testing.T) {
 	cases := []struct {
 		name     string

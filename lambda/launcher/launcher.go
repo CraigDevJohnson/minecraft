@@ -85,6 +85,7 @@ type Config struct {
 	BedrockPort            int
 	StateParameter         string
 	IdleStopStateParameter string
+	IdleAfter              time.Duration
 }
 
 // Session is this function's record of the last start, stop or restore it began, kept in an SSM parameter.
@@ -124,6 +125,7 @@ type Status struct {
 	Connection   Connection `json:"connection"`
 	KeptArchive  string     `json:"kept_archive,omitempty"`
 	StartPending bool       `json:"start_pending,omitempty"`
+	IdleStopAt   time.Time  `json:"idle_stop_at,omitzero"`
 }
 
 type Connection struct {
@@ -184,14 +186,15 @@ func (l *Launcher) Status(ctx context.Context) (Status, error) {
 	if err != nil {
 		return l.answer(Unknown, unreadable), err
 	}
-	state, err := l.decide(ctx, h, session)
+	game, err := l.classify(ctx, h, session)
 	if err != nil {
 		// Keep the current run's record, so a DNS failure stays hidden while AWS can't be read.
 		return l.answer(Unknown, l.current(h, session)), err
 	}
 	current := l.current(h, session)
-	status := l.answer(state, current)
-	if state == Ready && current.Phase == Ready && !current.LaunchTime.IsZero() && l.validKeptArchive(current.KeptArchive) {
+	status := l.answer(game.state, current)
+	status.IdleStopAt = game.idleStopAt
+	if game.state == Ready && current.Phase == Ready && !current.LaunchTime.IsZero() && l.validKeptArchive(current.KeptArchive) {
 		status.KeptArchive = current.KeptArchive
 	}
 	return status, nil
@@ -286,38 +289,44 @@ func (l *Launcher) followUp(ctx context.Context) error {
 
 // decide applies the state rules. Only a game answering a status ping is ready.
 func (l *Launcher) decide(ctx context.Context, h host, session Session) (string, error) {
-	state, _, err := l.classify(ctx, h, session)
-	return state, err
+	game, err := l.classify(ctx, h, session)
+	return game.state, err
+}
+
+type classification struct {
+	state      string
+	players    int
+	idleStopAt time.Time
 }
 
 // classify applies the state rules and, when the game answers, reports how many players it has online.
-func (l *Launcher) classify(ctx context.Context, h host, session Session) (string, int, error) {
+func (l *Launcher) classify(ctx context.Context, h host, session Session) (classification, error) {
 	switch h.state {
 	case ec2types.InstanceStateNamePending:
 		// A start or restore of ours that failed or ran out of time stays failed even while EC2 is stuck pending.
 		if session, ok := l.sessionFor(h, session); ok && (session.Phase == Failed || overdue(session, l.Now().UTC())) {
-			return Failed, 0, nil
+			return classification{state: Failed}, nil
 		}
-		return Starting, 0, nil
+		return classification{state: Starting}, nil
 	case ec2types.InstanceStateNameStopping, ec2types.InstanceStateNameShuttingDown:
-		return Stopping, 0, nil
+		return classification{state: Stopping}, nil
 	case ec2types.InstanceStateNameStopped:
-		return Stopped, 0, nil
+		return classification{state: Stopped}, nil
 	case ec2types.InstanceStateNameRunning:
 	default:
-		return Unknown, 0, nil
+		return classification{state: Unknown}, nil
 	}
 	// A drain comes first: the game still answers while it saves and backs up the server.
-	draining, err := l.idleStopDraining(ctx, h)
+	idle, err := l.idleStop(ctx, h)
 	if err != nil {
-		return "", 0, err
+		return classification{}, err
 	}
-	if draining {
-		return Stopping, 0, nil
+	if idle.draining {
+		return classification{state: Stopping}, nil
 	}
 	now := l.Now().UTC()
 	if session, ok := l.sessionFor(h, session); ok && session.Phase == Stopping && now.Sub(session.RequestedAt) < stopDeadline {
-		return Stopping, 0, nil
+		return classification{state: Stopping}, nil
 	}
 	// A restore's record decides before the game does. A game that answers before the adapter confirms the
 	// archive, or after it refused it, was started by hand on the world the restore was to replace, so a restore
@@ -327,32 +336,36 @@ func (l *Launcher) classify(ctx context.Context, h host, session Session) (strin
 	if session, ok := l.sessionFor(h, session); ok && (session.Phase == Restoring || (session.Phase == Failed && session.RestoreKey != "" && !session.LaunchTime.IsZero())) {
 		// Starting, because the page knows only these states and the game is on its way.
 		if session.Phase == Restoring && !overdue(session, now) {
-			return Starting, 0, nil
+			return classification{state: Starting}, nil
 		}
-		return Failed, 0, nil
+		return classification{state: Failed}, nil
 	}
 	if players, up := l.gameAnswers(ctx, h.publicIP); up {
-		return Ready, players, nil
+		game := classification{state: Ready, players: players}
+		if players == 0 {
+			game.idleStopAt = idle.stopAt
+		}
+		return game, nil
 	}
 	if session, ok := l.sessionFor(h, session); ok {
 		switch session.Phase {
 		case Failed:
-			return Failed, 0, nil
+			return classification{state: Failed}, nil
 		case Starting:
 			if !overdue(session, now) {
-				return Starting, 0, nil
+				return classification{state: Starting}, nil
 			}
-			return Failed, 0, nil
+			return classification{state: Failed}, nil
 		}
 		// A start that reached ready and whose game no longer answers was stopped on purpose or by a stop
 		// in progress, and a stop of ours that failed or ran out of time left the host running without its
 		// game; either way it is not a Member's to start again.
-		return Maintenance, 0, nil
+		return classification{state: Maintenance}, nil
 	}
 	if now.Sub(h.launchTime) < bootGrace {
-		return Starting, 0, nil
+		return classification{state: Starting}, nil
 	}
-	return Maintenance, 0, nil
+	return classification{state: Maintenance}, nil
 }
 
 // overdue reports whether a start or restore of ours has run past its deadline, and is then reported failed.
@@ -424,28 +437,52 @@ func (l *Launcher) answer(state string, session Session) Status {
 	return status
 }
 
-// idleStopDraining reads the idle stop's own progress, when it is deployed, to see a drain under way.
-func (l *Launcher) idleStopDraining(ctx context.Context, h host) (bool, error) {
+type idleStopProgress struct {
+	draining bool
+	stopAt   time.Time
+}
+
+func (l *Launcher) idleStop(ctx context.Context, h host) (idleStopProgress, error) {
 	if l.Config.IdleStopStateParameter == "" {
-		return false, nil
+		return idleStopProgress{}, nil
 	}
 	output, err := l.SSM.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(l.Config.IdleStopStateParameter)})
 	var missing *ssmtypes.ParameterNotFound
 	if errors.As(err, &missing) {
-		return false, nil
+		return idleStopProgress{}, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("read idle-stop state: %w", err)
+		return idleStopProgress{}, fmt.Errorf("read idle-stop state: %w", err)
 	}
 	var state struct {
 		LaunchTime     time.Time `json:"launch_time"`
 		DrainCommandID string    `json:"drain_command_id"`
 		StopRequested  bool      `json:"stop_requested"`
 	}
-	if output.Parameter == nil || json.Unmarshal([]byte(aws.ToString(output.Parameter.Value)), &state) != nil {
-		return false, errors.New("read idle-stop state: parameter does not hold a state object")
+	var data []byte
+	if output.Parameter != nil {
+		data = []byte(aws.ToString(output.Parameter.Value))
 	}
-	return state.LaunchTime.Equal(h.launchTime) && (state.DrainCommandID != "" || state.StopRequested), nil
+	if json.Unmarshal(data, &state) != nil {
+		return idleStopProgress{}, errors.New("read idle-stop state: parameter does not hold a state object")
+	}
+	if !state.LaunchTime.Equal(h.launchTime) {
+		return idleStopProgress{}, nil
+	}
+	if state.DrainCommandID != "" || state.StopRequested {
+		return idleStopProgress{draining: true}, nil
+	}
+
+	// The timer is advisory. A malformed marker must not hide a drain or make the game unreachable.
+	var timer struct {
+		IdleSince time.Time `json:"idle_since"`
+		Blocked   string    `json:"blocked"`
+	}
+	if l.Config.IdleAfter == 0 || json.Unmarshal(data, &timer) != nil ||
+		timer.Blocked != "" || timer.IdleSince.Before(h.launchTime) || timer.IdleSince.After(l.Now()) {
+		return idleStopProgress{}, nil
+	}
+	return idleStopProgress{stopAt: timer.IdleSince.UTC().Add(l.Config.IdleAfter)}, nil
 }
 
 // FinishStart does the rest of a start once EC2 has accepted it.

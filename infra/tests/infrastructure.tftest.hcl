@@ -599,12 +599,17 @@ run "launcher_sees_the_idle_stop_drain" {
 
   variables {
     launcher  = { package_path = "tests/fixtures/idle-stop.placeholder", sites = { dev = "arn:aws:iam::111122223333:role/site-dev-server" }, cloudflare_token_parameter = "/minecraft-test/cloudflare/token", server_name = "Our server", permissions_boundary_arn = "arn:aws:iam::111122223333:policy/minecraft-launcher-boundary" }
-    idle_stop = { package_path = "tests/fixtures/idle-stop.placeholder" }
+    idle_stop = { package_path = "tests/fixtures/idle-stop.placeholder", idle_minutes = 45 }
   }
 
   override_resource {
     target = aws_instance.world
     values = { id = "i-0fedcba9876543210" }
+  }
+
+  assert {
+    condition     = aws_lambda_function.launcher["dev"].environment[0].variables["IDLE_MINUTES"] == "45"
+    error_message = "The launcher must use the configured idle-stop duration."
   }
 
   assert {

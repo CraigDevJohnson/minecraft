@@ -63,10 +63,11 @@ func (l *Launcher) Stop(ctx context.Context, force bool) (Status, bool, error) {
 	if err != nil {
 		return l.answer(Unknown, unreadable), false, err
 	}
-	state, players, err := l.classify(ctx, h, session)
+	game, err := l.classify(ctx, h, session)
 	if err != nil {
 		return l.answer(Unknown, l.current(h, session)), false, err
 	}
+	state, players := game.state, game.players
 	current := l.current(h, session)
 	switch {
 	case h.state == ec2types.InstanceStateNamePending || state == Starting:
