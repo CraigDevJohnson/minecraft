@@ -28,7 +28,7 @@ on:
         type: boolean
         default: false
       archive:
-        description: For restore, the archive's name in S3, such as 20261016T031500Z.tar.gz
+        description: For restore, select the world and enter 20261016T031500Z.tar.gz or keep/20261016T031500Z.tar.gz for a kept copy
         type: string
         default: ''
       mod:

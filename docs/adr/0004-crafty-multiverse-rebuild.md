@@ -31,7 +31,7 @@ Fourteen stops in one busy day can push every earlier session out of the restore
 - Keep the newest 14 archives with a matching `.sha256` file.
 - For each of the four most recent completed weeks, keep the newest such archive from that week. Weeks start on Monday at 00:00 UTC. Skip the current week and leave empty weeks empty.
 
-An archive in both sets counts once. The policy retains at most 18 pairs per world. It creates no new backups. A replacement host still restores the newest pair. The [Launcher deploy](0007-the-launcher-carries-the-host-adapter.md) delivers this change to the hosts.
+An archive in both sets counts once. The policy retains at most 18 ordinary pairs per world. [Pre-upgrade copies](#pre-upgrade-archives) are separate. A replacement host still restores the newest ordinary pair. The [Launcher deploy](0007-the-launcher-carries-the-host-adapter.md) delivers this change to the hosts.
 
 Pruning removes older archives and their checksums outside these sets. An incomplete upload never counts toward either set. The existing cleanup rule leaves it alone until it falls behind the 14 most recent pairs. If cleanup fails, the next successful backup runs pruning again. Until then the listing can contain more than 18 archives.
 
@@ -47,3 +47,11 @@ Each world can retain up to four extra compressed archives. Overlap reduces the 
 | 5 GB | 20 GB | $0.46 | $1.38 |
 
 These examples use assumed sizes. The [Launcher archive listing](../operations/launcher.md#archives) reports actual sizes in bytes. The estimate covers current archive data only. It excludes checksum files, requests and noncurrent versions. The bucket still expires noncurrent versions after 14 days.
+
+## Pre-upgrade archives
+
+A loader change can make a world unreadable by the previous version. Weekly retention cannot guarantee that the last archive before that change survives. Before replacing a loader jar, the adapter uses the verified archive recorded for the unchanged server folder. This is usually the latest stop. After a manual restore it can be an earlier archive.
+
+The adapter copies the archive and checksum within S3 to `instances/<world>/crafty/keep/` under the same filenames. A copy failure blocks the upgrade. Pruning and automatic recovery consider only top-level archives. A host that finds only kept objects refuses to start a fresh world. An explicit restore still checks the SHA-256 before swapping folders.
+
+Each extra pair incurs copy requests and storage until the [maintainer releases it](../operations/worlds.md#keep-a-rollback-point-before-a-loader-upgrade). The bucket's existing noncurrent version policy still applies after deletion.

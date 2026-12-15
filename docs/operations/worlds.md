@@ -70,6 +70,19 @@ Missing builds alone leave the run green. Pins fails on a bad download, an incon
 
 When changing Geyser, record the build and supported versions in [client compatibility readiness](client-compatibility-readiness.md). Update the matching constants in [check_pins.py](../../scripts/check_pins.py) in the same PR. GeyserMC's support page describes current releases and does not preserve the old build's coverage.
 
+## Keep a rollback point before a loader upgrade
+
+A new loader can upgrade the world in place on its first start. Once the Launcher with this feature is deployed, the adapter keeps a separate copy of the archive that matches the stopped world. You no longer need to record the key by hand.
+
+1. Stop each world and wait for `stopped` before deploying the new pins. A mod change alone does not create a rollback point.
+2. Start each affected world with **Server control**. Before replacing a loader jar, the adapter copies the archive and its checksum to `instances/<world>/crafty/keep/` in S3. If the copy fails, resolve the error and retry the start. The old loader stays in place.
+3. Check the start log for `kept_archive`. If the host result is still pending, run **Server control** with `status` for the same world. In S3, confirm that the archive and its `.sha256` file are both under that world's `keep/` prefix.
+4. If the first start times out after installing the loader, a retry uses the new jar and prints no new key. Check `keep/` for the pair with the timestamp of the stop or restore before the upgrade. Run the [world checks](#the-proof-run-for-a-world) before releasing the copy.
+
+**To roll back**, stop the worlds and deploy the previous compatible pins with a Launcher that supports kept archives. [Restore the affected world](crafty.md#recover-from-an-archive) through **Server control**. Pass the name with its prefix, for example `keep/20261213T110000Z.tar.gz`. Dropping `keep/` selects the ordinary archive, which may have expired. The hub's Backups panel lists ordinary archives only.
+
+**To release a copy**, first confirm that the upgraded world works and has a new verified stop archive. Sign in to the workloads account as **WorkloadsAdmin**. In the S3 console, open the backup bucket and check the world and timestamp under `instances/<world>/crafty/keep/`. Select just the matching archive and its `.sha256` file, then choose **Delete**. Leave the regular archives and older object versions alone. Until release, the pair adds storage and stays outside [automatic pruning](../adr/0004-crafty-multiverse-rebuild.md#pre-upgrade-archives).
+
 ## Add a mod
 
 A mod is added by pull request. Nothing reaches a world that is not pinned here.
@@ -148,7 +161,7 @@ Restoring an older archive by hand needs a world host that has finished its firs
 
 The worlds ran Paper until [ADR 0010](../adr/0010-fabric-and-neoforge-worlds.md). The move needs one Deploy, with every world stopped, and then one start of each world. Its plan shows the Launcher functions' new package and nothing about a host.
 
-1. **The last stop on Paper is the way back.** Each world's newest archive holds it as Paper left it. Note each world's newest key under `instances/<world>/crafty/` before the first start.
+1. **The last stop on Paper is the way back.** Each world's newest archive holds it as Paper left it. For future upgrades, follow [the rollback procedure](#keep-a-rollback-point-before-a-loader-upgrade).
 2. **Start each world.** The adapter adds the loader's jars and mods, changes Crafty's launch command to the loader's jar, and moves the five files Paper keeps with the overworld (the seed, game rules, weather, scheduled events and wandering trader) to the world's data folder. The rest of the world, player data and everything of Paper's stay in place. The first launch downloads Minecraft's server and the loader's libraries, and on `adventure` runs NeoForge's installer, so it takes a few minutes longer. If it passes the start deadline, run `start` again.
 3. **Run the [proof run](#the-proof-run-for-a-world)** for each world: the health workflow, a Java and a Bedrock join, a stop and a start. A Bedrock device asks once more whether to trust each world, because Geyser keeps a new NetherNet identity under its loader's folder.
 4. **Check the world is the one from before**: what was built is still there, in the Nether and the End as well as the Overworld, and newly explored land joins the old without a seam.

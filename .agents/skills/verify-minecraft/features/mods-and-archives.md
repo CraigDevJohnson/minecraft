@@ -1,12 +1,12 @@
 # Mods and archives
 
-Reads and updates per-world optional mod toggles in SSM (`MODS_PARAMETER`) for the next start, lists Crafty backup archives in S3 (`BACKUP_BUCKET`), and restores a chosen `YYYYMMDDTHHMMSSZ.tar.gz` archive before restarting the world.
+Reads and updates per-world optional mod toggles in SSM (`MODS_PARAMETER`) for the next start, lists Crafty backup archives in S3 (`BACKUP_BUCKET`), and restores an ordinary or kept archive before restarting the world.
 
 ## Sub-features
 
 - `GET /mods` reads `runtime/crafty/server.json` combined with `MODS_PARAMETER` to report each world's pinned mods, default flag, and enabled state.
 - `POST /mods` updates one mod (`{"world": "creative", "mod": "worldedit", "enabled": false}`) in SSM; disabled/enabled mod lists are delivered via `--mods=` during the host's next `start`.
-- `GET /server/archives?world=<id>` lists S3 objects under `instances/<world>/crafty/`, returning newest-first `.tar.gz` archive names and sizes (`ListObjectsV2` + optional pagination).
+- `GET /server/archives?world=<id>` lists S3 objects under `instances/<world>/crafty/`, returning ordinary archives first, then complete `keep/` pairs marked `"kept": true`. Each group is newest first by timestamp.
 - `POST /server/restore` takes `{"world": "<id>", "archive": "YYYYMMDDTHHMMSSZ.tar.gz"}` on a stopped server, boots EC2 if stopped, runs `restore --key ...` then `start`, and rejects malformed archive names (`400 bad_request`).
 
 ## How to get to it (user POV)
@@ -43,6 +43,6 @@ $C wait --world survival --status stopped --dns 192.0.2.1 --timeout 20
 
 ## Gotchas
 
-- `POST /server/restore` accepts only the bare timestamped archive filename (`YYYYMMDDTHHMMSSZ.tar.gz`), not the full `instances/<world>/crafty/...` S3 object key.
+- For `POST /server/restore`, use `YYYYMMDDTHHMMSSZ.tar.gz` or `keep/YYYYMMDDTHHMMSSZ.tar.gz`. Full S3 keys should return 400. The stand-in records the requested restore key. The adapter tests cover checksum verification and the folder swap.
 - Stopping a running world after a session automatically appends a fresh synthetic archive timestamp in the S3 stand-in, proving backup completion on `host-drain`.
 - `POST /mods` does not apply to an already running world; its updated mod selection is delivered on the next `start`.

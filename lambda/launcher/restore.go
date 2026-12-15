@@ -28,8 +28,7 @@ const (
 	restoreExecutionSeconds = 1800
 )
 
-// archiveName is the name an archive of the server has in S3, beside its .sha256: the UTC time it was made.
-var archiveName = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}Z\.tar\.gz$`)
+var archiveName = regexp.MustCompile(`^(keep/)?[0-9]{8}T[0-9]{6}Z\.tar\.gz$`)
 
 // ErrBadRestoreRequest means the request names no archive.
 var ErrBadRestoreRequest = errors.New("bad restore request")
@@ -42,7 +41,7 @@ func (l *Launcher) Restore(ctx context.Context, archive string) (Status, bool, e
 		return Status{}, false, ErrNoServer
 	}
 	if !archiveName.MatchString(archive) {
-		return Status{}, false, fmt.Errorf("%w: an archive is named for the time it was made, such as 20261016T031500Z.tar.gz", ErrBadRestoreRequest)
+		return Status{}, false, fmt.Errorf("%w: use an archive name such as 20261016T031500Z.tar.gz or keep/20261016T031500Z.tar.gz", ErrBadRestoreRequest)
 	}
 	key := l.restoreKey(archive)
 	h, err := l.describeHost(ctx)
@@ -156,6 +155,9 @@ func (l *Launcher) restoreSteps(ctx context.Context, session *Session, deadline 
 	}
 	*session = saved
 	session.LaunchTime = h.launchTime
+	if name, ok := strings.CutPrefix(session.RestoreKey, l.restoreKey("")); !ok || !archiveName.MatchString(name) {
+		return errors.New("the restore's record names no archive of this server")
+	}
 	// DNS goes first, as for a start, so the record propagates while the archive unpacks. Its failure never
 	// stops the restore: the start that follows points the hostname again and reports it.
 	session.DNS = "current"
@@ -169,12 +171,6 @@ func (l *Launcher) restoreSteps(ctx context.Context, session *Session, deadline 
 		return err
 	}
 	if session.RestoreCommandID == "" {
-		// The key goes into the command in single quotes, which keep it literal: it must name one of this
-		// world's archives, and LoadManifest checked the world's id, so it holds only lower-case letters,
-		// digits, T, Z, hyphens, slashes and dots.
-		if archive, ok := strings.CutPrefix(session.RestoreKey, l.restoreKey("")); !ok || !archiveName.MatchString(archive) {
-			return errors.New("the restore's record names no archive of this server")
-		}
 		// Delivery and execution together end before the restore's deadline, so the remote restore never
 		// outlives the restore it belongs to and overlaps a retry.
 		timeout := min(restoreExecutionSeconds, int(deadline.Sub(l.Now()).Seconds())-commandDelivery-15)

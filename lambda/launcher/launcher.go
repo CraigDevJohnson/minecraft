@@ -106,6 +106,8 @@ type Session struct {
 	// A stop's drain command on the host, once sent, so a fresh run can follow it where the last one ended.
 	DrainCommandID string    `json:"drain_command_id,omitempty"`
 	DrainSentAt    time.Time `json:"drain_sent_at,omitzero"`
+	// KeptArchive is the pre-upgrade key reported by this start's host adapter.
+	KeptArchive string `json:"kept_archive,omitempty"`
 	// RestoreKey is the S3 key of the archive a restore puts in place of the world.
 	RestoreKey string `json:"restore_key,omitempty"`
 	// A restore's command on the host, once sent, so a fresh run can follow it where the last one ended.
@@ -116,10 +118,12 @@ type Session struct {
 // Status is one world as players see it: the answer to POST /server/start, POST /server/stop and
 // POST /server/restore, and each world's part of the answer to GET /server.
 type Status struct {
-	Name       string     `json:"name"`
-	State      string     `json:"state"`
-	LastKnown  string     `json:"last_known,omitempty"`
-	Connection Connection `json:"connection"`
+	Name         string     `json:"name"`
+	State        string     `json:"state"`
+	LastKnown    string     `json:"last_known,omitempty"`
+	Connection   Connection `json:"connection"`
+	KeptArchive  string     `json:"kept_archive,omitempty"`
+	StartPending bool       `json:"start_pending,omitempty"`
 }
 
 type Connection struct {
@@ -185,7 +189,12 @@ func (l *Launcher) Status(ctx context.Context) (Status, error) {
 		// Keep the current run's record, so a DNS failure stays hidden while AWS can't be read.
 		return l.answer(Unknown, l.current(h, session)), err
 	}
-	return l.answer(state, l.current(h, session)), nil
+	current := l.current(h, session)
+	status := l.answer(state, current)
+	if state == Ready && current.Phase == Ready && !current.LaunchTime.IsZero() && l.validKeptArchive(current.KeptArchive) {
+		status.KeptArchive = current.KeptArchive
+	}
+	return status, nil
 }
 
 // Start starts a stopped or failed server and answers its status. Repeating it while a start is under way,
@@ -403,6 +412,7 @@ func (l *Launcher) current(h host, session Session) Session {
 
 func (l *Launcher) answer(state string, session Session) Status {
 	status := Status{Name: l.Config.ServerName, State: state}
+	status.StartPending = state == Ready && session.Phase == Starting && !overdue(session, l.Now())
 	// The hostname is the verified address only while it follows the host. A start of ours that could not
 	// update it leaves players without a working address, so the page shows none rather than a wrong one.
 	if session.DNS != "failed" {
@@ -489,9 +499,11 @@ func (l *Launcher) FinishStart(ctx context.Context) error {
 	if err := l.waitSSM(ctx); err != nil {
 		return l.fail(ctx, session, err)
 	}
-	if err := l.startGame(ctx); err != nil {
+	kept, err := l.startGame(ctx)
+	if err != nil {
 		return l.fail(ctx, session, err)
 	}
+	session.KeptArchive = kept
 	session.Phase = Ready
 	session.Detail = ""
 	if err := l.saveOwned(ctx, session); errors.Is(err, errFinished) {
@@ -609,33 +621,33 @@ func (l *Launcher) waitSSM(ctx context.Context) error {
 	}
 }
 
-func (l *Launcher) startGame(ctx context.Context) error {
+func (l *Launcher) startGame(ctx context.Context) (string, error) {
 	// Delivery and execution together end before this run's deadline, so the remote start never outlives the
 	// start it belongs to and overlaps a retry.
 	timeout := 600
 	if deadline, ok := ctx.Deadline(); ok {
 		timeout = int(time.Until(deadline).Seconds()) - commandDelivery - 15
 		if timeout < 30 {
-			return errors.New("too little time is left to start the game")
+			return "", errors.New("too little time is left to start the game")
 		}
 	}
 	// The mods, the allowlist and the operators are read now, so a switch or a change made up to this moment
 	// reaches the game.
 	mods, err := l.Mods(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	whitelist, err := l.Whitelist(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	ops, err := l.Ops(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	id, err := l.sendCommand(ctx, l.onHost(startScript(l.Config.Instance, mods, whitelist, ops)), "minecraft launcher start", timeout)
 	if err != nil {
-		return fmt.Errorf("send game start: %w", err)
+		return "", fmt.Errorf("send game start: %w", err)
 	}
 	for {
 		invocation, err := l.SSM.GetCommandInvocation(ctx, &ssm.GetCommandInvocationInput{CommandId: aws.String(id), InstanceId: aws.String(l.Config.HostID)})
@@ -643,15 +655,15 @@ func (l *Launcher) startGame(ctx context.Context) error {
 		switch {
 		case errors.As(err, &missing):
 		case err != nil:
-			return fmt.Errorf("follow game start: %w", err)
+			return "", fmt.Errorf("follow game start: %w", err)
 		case invocation.Status == ssmtypes.CommandInvocationStatusSuccess:
-			return checkStarted(aws.ToString(invocation.StandardOutputContent), invocation.ResponseCode, l.Config.Instance)
+			return l.checkStarted(aws.ToString(invocation.StandardOutputContent), invocation.ResponseCode)
 		case invocation.Status == ssmtypes.CommandInvocationStatusPending, invocation.Status == ssmtypes.CommandInvocationStatusInProgress, invocation.Status == ssmtypes.CommandInvocationStatusDelayed:
 		default:
-			return fmt.Errorf("game start ended with status %s", invocation.Status)
+			return "", fmt.Errorf("game start ended with status %s", invocation.Status)
 		}
 		if err := l.pause(ctx, "the game start did not finish"); err != nil {
-			return err
+			return "", err
 		}
 	}
 }
@@ -695,23 +707,30 @@ func (l *Launcher) sendCommand(ctx context.Context, command, comment string, tim
 	return aws.ToString(output.Command.CommandId), nil
 }
 
+func (l *Launcher) validKeptArchive(key string) bool {
+	name, ok := strings.CutPrefix(key, l.restoreKey(""))
+	return ok && strings.HasPrefix(name, "keep/") && archiveName.MatchString(name)
+}
+
 // checkStarted applies the workstation start's rule: the adapter reports the instance running and ready.
-func checkStarted(output string, code int32, instance string) error {
+func (l *Launcher) checkStarted(output string, code int32) (string, error) {
 	if code != 0 {
-		return errors.New("the host's adapter refused the start")
+		return "", errors.New("the host's adapter refused the start")
 	}
 	var result struct {
 		Instance    string `json:"instance"`
 		Application string `json:"application"`
 		Ready       *bool  `json:"ready"`
+		KeptArchive string `json:"kept_archive"`
 	}
-	if json.Unmarshal([]byte(output), &result) != nil || result.Instance != instance {
-		return errors.New("the host's adapter returned invalid completion evidence")
+	if json.Unmarshal([]byte(output), &result) != nil || result.Instance != l.Config.Instance ||
+		(result.KeptArchive != "" && !l.validKeptArchive(result.KeptArchive)) {
+		return "", errors.New("the host's adapter returned invalid completion evidence")
 	}
 	if result.Application != "running" || result.Ready == nil || !*result.Ready {
-		return errors.New("the game did not report ready after start")
+		return "", errors.New("the game did not report ready after start")
 	}
-	return nil
+	return result.KeptArchive, nil
 }
 
 func (l *Launcher) pause(ctx context.Context, timeout string) error {

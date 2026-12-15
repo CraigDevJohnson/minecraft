@@ -625,6 +625,65 @@ func finishRig(t *testing.T) *rig {
 	return r
 }
 
+func TestReadyReportsOnlyTheCurrentStartsKeptArchive(t *testing.T) {
+	const key = "instances/survival/crafty/keep/" + archiveFile
+	w := newWorlds(t)
+	r := w.survival
+	r.ec2.states = []ec2types.InstanceStateName{ec2types.InstanceStateNameRunning}
+	r.ssm.online = []bool{true}
+	r.setSession(t, Session{RequestedAt: now, LaunchTime: r.ec2.launch, Phase: Starting})
+	r.gameUp = true
+	log, _ := quiet()
+	server := &Server{Launcher: w.worlds, Log: log}
+	read := func() map[string]any {
+		t.Helper()
+		code, body := serve(t, server, "GET", "/server?world=survival")
+		if code != 200 || body["state"] != Ready {
+			t.Fatalf("%d %v", code, body)
+		}
+		return body
+	}
+	if status := read(); status["start_pending"] != true || status["kept_archive"] != nil {
+		t.Fatalf("before SSM answered: %v", status)
+	}
+	if _, body := serve(t, server, "POST", "/server/start"); body["state"] != Ready || body["start_pending"] != true {
+		t.Fatalf("already answering before SSM: %v", body)
+	}
+	r.ssm.invocation = []ssm.GetCommandInvocationOutput{success(strings.Replace(readyOutput, "{", `{"detail":"private","kept_archive":"`+key+`",`, 1))}
+	if err := r.launcher.FinishStart(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if status := read(); status["start_pending"] != nil || status["kept_archive"] != key || status["detail"] != nil || r.session(t).KeptArchive != key || strings.Contains(r.ssm.params[stateName], "private") {
+		t.Fatalf("after SSM answered: %v", status)
+	}
+	if _, body := serve(t, server, "POST", "/server/start"); body["kept_archive"] != nil {
+		t.Fatalf("unchanged start repeated the last result: %v", body)
+	}
+	r.ec2.launch = now.Add(time.Hour)
+	if status := read(); status["kept_archive"] != nil {
+		t.Fatalf("earlier run: %v", status)
+	}
+}
+
+func TestInvalidKeptKeysAreNeverPublished(t *testing.T) {
+	for _, key := range []string{archiveKey, "keep/" + archiveFile, "instances/creative/crafty/keep/" + archiveFile,
+		"instances/survival/crafty/keep/keep/" + archiveFile, "instances/survival/crafty/keep/../" + archiveFile} {
+		r := finishRig(t)
+		r.ssm.invocation = []ssm.GetCommandInvocationOutput{success(strings.Replace(readyOutput, "{", `{"kept_archive":"`+key+`",`, 1))}
+		if err := r.launcher.FinishStart(t.Context()); err == nil || strings.Contains(err.Error(), key) || r.session(t).KeptArchive != "" {
+			t.Fatalf("%q: %v, session %+v", key, err, r.session(t))
+		}
+		session := r.session(t)
+		session.Phase = Ready
+		session.KeptArchive = key
+		r.setSession(t, session)
+		r.gameUp = true
+		if status, err := r.launcher.Status(t.Context()); err != nil || status.State != Ready || status.KeptArchive != "" {
+			t.Fatalf("%q: %v, status %+v", key, err, status)
+		}
+	}
+}
+
 func TestFinishStartRunsTheWorkstationSteps(t *testing.T) {
 	r := finishRig(t)
 	if err := r.launcher.FinishStart(context.Background()); err != nil {

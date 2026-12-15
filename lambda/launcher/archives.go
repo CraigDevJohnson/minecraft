@@ -11,10 +11,9 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
-// maxArchives is how many of a world's archives GET /server/archives lists, the newest first.
 const maxArchives = 50
 
-// ArchiveList is the answer to GET /server/archives: one world's archives in the backup bucket, newest first.
+// ArchiveList is the answer to GET /server/archives: one world's archives in the backup bucket, regular before kept.
 type ArchiveList struct {
 	World    string    `json:"world"`
 	Archives []Archive `json:"archives"`
@@ -25,6 +24,7 @@ type Archive struct {
 	Name     string    `json:"name"`
 	Size     int64     `json:"size"`
 	Modified time.Time `json:"modified"`
+	Kept     bool      `json:"kept,omitempty"`
 }
 
 // Archives lists the archives the host adapter stored for a world under instances/<world>/crafty/ in the backup
@@ -37,24 +37,40 @@ func (w *Worlds) Archives(ctx context.Context, world string) (ArchiveList, error
 	prefix := launcher.restoreKey("")
 	pages := s3.NewListObjectsV2Paginator(w.S3, &s3.ListObjectsV2Input{Bucket: aws.String(w.BackupBucket), Prefix: aws.String(prefix)})
 	archives := []Archive{}
+	checksums := map[string]bool{}
 	for pages.HasMorePages() {
 		page, err := pages.NextPage(ctx)
 		if err != nil {
 			return ArchiveList{}, fmt.Errorf("list the archives: %w", err)
 		}
 		for _, object := range page.Contents {
-			name, _ := strings.CutPrefix(aws.ToString(object.Key), prefix)
+			name, ok := strings.CutPrefix(aws.ToString(object.Key), prefix)
+			if !ok {
+				continue
+			}
+			if archive, ok := strings.CutSuffix(name, ".sha256"); ok {
+				checksums[archive] = true
+				continue
+			}
 			if !archiveName.MatchString(name) {
 				continue
 			}
-			archive := Archive{Name: name, Size: aws.ToInt64(object.Size)}
+			archive := Archive{Name: name, Size: aws.ToInt64(object.Size), Kept: strings.HasPrefix(name, "keep/")}
 			if object.LastModified != nil {
 				archive.Modified = object.LastModified.UTC()
 			}
 			archives = append(archives, archive)
 		}
 	}
-	// Each name is the UTC time its archive was made, so the names sort as the archives were made.
-	slices.SortFunc(archives, func(a, b Archive) int { return strings.Compare(b.Name, a.Name) })
+	archives = slices.DeleteFunc(archives, func(a Archive) bool { return a.Kept && !checksums[a.Name] })
+	slices.SortFunc(archives, func(a, b Archive) int {
+		if a.Kept == b.Kept {
+			return strings.Compare(b.Name, a.Name)
+		}
+		if a.Kept {
+			return 1
+		}
+		return -1
+	})
 	return ArchiveList{World: world, Archives: archives[:min(len(archives), maxArchives)]}, nil
 }

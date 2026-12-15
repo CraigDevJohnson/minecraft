@@ -156,6 +156,75 @@ class LauncherCallTests(unittest.TestCase):
                 self.assertEqual(requests, ["POST /server/restore", "GET /server"])
                 self.assertEqual(self.sent(), [{"archive": "20261016T031500Z.tar.gz"}])
 
+    def test_kept_restore_sends_the_relative_name_and_reports_only_the_selected_world(self):
+        name = "keep/20261016T031500Z.tar.gz"
+        key = "instances/creative/crafty/" + name
+        for archive in (name, key, "s3://backups/" + key):
+            completed, requests = self.call(["restore", "--archive", archive, "--world", "creative"], [
+                (202, {"state": "starting"}), (200, {"state": "ready", "kept_archive": key, "detail": "private"})])
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(self.sent(), [{"world": "creative", "archive": name}])
+            self.assertEqual(requests, ["POST /server/restore", "GET /server?world=creative"])
+            self.assertIn(key, completed.stdout)
+            self.assertNotIn("private", completed.stdout)
+
+    def test_restore_does_not_turn_arbitrary_paths_into_archive_names(self):
+        name = "20261016T031500Z.tar.gz"
+        for prefix in ("instances/other/crafty/keep/", "s3://bucket/instances/other/crafty/keep/", "instances/other/crafty/",
+                       "keep/keep/", "keep/../", "../keep/", "keeper/", "x/keep/", "keep//", "keep/./",
+                       "instances/creative/crafty/keep/keep/", "s3://bucket/x/instances/creative/crafty/keep/",
+                       "s3://a..b/instances/creative/crafty/keep/"):
+            completed, requests = self.call(["restore", "--world", "creative", "--archive", prefix + name], [])
+            self.assertEqual((completed.returncode, requests), (2, []), prefix)
+        completed, requests = self.call(["restore", "--archive", "instances/creative/crafty/keep/" + name], [])
+        self.assertEqual((completed.returncode, requests), (2, []))
+
+    def test_a_ready_ping_can_precede_the_start_result_for_the_first_world(self):
+        key = "instances/survival/crafty/keep/20261016T031500Z.tar.gz"
+        ready = {"state": "ready", "kept_archive": key, "id": "survival"}
+        pending = (200, {"state": "ready", "start_pending": True})
+        completed, requests = self.call(["start"], [(202, {"state": "starting"}), pending,
+                                                   (200, {**ready, "worlds": [ready], "detail": "private"})])
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(requests, ["POST /server/start", "GET /server", "GET /server"])
+        self.assertIn(key, completed.stdout)
+        self.assertNotIn("private", completed.stdout)
+        completed, requests = self.call(["start"], [(202, {"state": "starting"})] + [pending] * 8)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(len(requests), 8)
+        self.assertIn("still pending", completed.stdout)
+        self.assertNotIn("kept_archive", completed.stdout)
+
+        completed, requests = self.call(["start", "--world", "survival"], [pending, (200, ready)])
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn(key, completed.stdout)
+        self.assertEqual(requests, ["POST /server/start", "GET /server?world=survival"])
+
+    def test_follow_waits_out_a_transient_status_but_reports_a_failed_start(self):
+        key = "instances/survival/crafty/keep/20261016T031500Z.tar.gz"
+        pending = [(202, {"state": "starting"}), (200, {"state": "ready", "start_pending": True})]
+        completed, _ = self.call(["start", "--world", "survival"], pending + [
+            (503, {}), (200, {"state": "unknown"}), (200, {"state": "ready", "kept_archive": key})])
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn(key, completed.stdout)
+        completed, _ = self.call(["start", "--world", "survival"], pending + [(200, {"state": "failed"})])
+        self.assertEqual(completed.returncode, 1, completed.stderr)
+        self.assertIn("failed", completed.stderr)
+
+    def test_a_start_does_not_print_an_old_result_or_an_untrusted_key(self):
+        key = "instances/survival/crafty/keep/20261016T031500Z.tar.gz"
+        for invalid in (key.replace("survival", "creative"), key.replace("/keep/", "/"), key + "\nprivate",
+                        key.replace("/keep/", "/keep/keep/"), key + "\n", "s3://bucket/" + key, ["private"]):
+            completed, _ = self.call(["start", "--world", "survival"], [
+                (202, {"state": "starting"}), (200, {"state": "ready", "kept_archive": invalid, "detail": "private"})])
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertNotIn("instances/", completed.stdout)
+            self.assertNotIn("private", completed.stdout)
+        completed, _ = self.call(["start"], [(200, {"state": "ready", "kept_archive": key, "detail": "private"})])
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertNotIn(key, completed.stdout)
+        self.assertNotIn("private", completed.stdout)
+
     def sent(self):
         return [json.loads(line) for line in self.bodies.read_text().splitlines()]
 
@@ -189,6 +258,12 @@ class LauncherCallTests(unittest.TestCase):
         self.assertEqual(requests, ["POST /server/start"])
         self.assertIn("unknown_world", completed.stdout)
         self.assertIn("the launcher answered 409", completed.stderr)
+
+    def test_status_reports_the_http_error_without_printing_a_private_response(self):
+        completed, _ = self.call(["status", "--world", "survival"], [(502, {"Message": "private response"})])
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn("the launcher answered 502", completed.stderr)
+        self.assertNotIn("private response", completed.stdout + completed.stderr)
 
     def test_status_lists_every_world_or_answers_for_the_one_named(self):
         java = {"java": {"address": "creative.mc.example.net"}}
