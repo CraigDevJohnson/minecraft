@@ -6,6 +6,7 @@ Notable changes to the family's Minecraft worlds and the tooling around them, ne
 
 ### Added
 
+- Operators can save a world's mod settings to a file, preview the differences, and reapply only the switches that still differ, even after an interruption (#130).
 - Server control and Task can list a world's archives and run a manual restore drill. The drill restores the newest ordinary backup of a stopped world, waits for it to become ready and times a normal stop (refs #134).
 - After the next Launcher deploy, each world start logs root disk use. At 80% or higher, the Launcher alerts the maintainer and leaves the world ready to play (refs #142).
 - After the next Launcher deploy, `GET /server` reports the estimated stop time of an empty, ready world so The Lobby can show it. The idle policy stays the same ([The Lobby #261](https://github.com/CraigDevJohnson/the-lobby/issues/261)).

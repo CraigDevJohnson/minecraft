@@ -630,6 +630,10 @@ class LauncherCallTests(unittest.TestCase):
         self.assertEqual((result.returncode, calls), (2, []))
         self.assertIn("preview", result.stderr.lower())
         self.assertIn("--confirm", result.stderr)
+        for option in ("--archive", "--edition", "--player"):
+            for flag in ("--file", "--confirm"):
+                result, calls = self.call(["status", option, flag], [], use_profile=True)
+                self.assertEqual((result.returncode, calls), (2, []), (option, flag))
         for action in (["status"], ["start"], ["stop"], ["restore", "--archive", NEWEST_ORDINARY],
                        ["archives", *args[:2]], ["drill", *args[:2]], ["mods"],
                        ["mod-on", *args[:2], "--mod", "sit"], ["mod-off", *args[:2], "--mod", "sit"],

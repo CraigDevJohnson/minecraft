@@ -6,6 +6,8 @@
 #        launcher_call.sh archives --world ID
 #        launcher_call.sh drill --world ID
 #        launcher_call.sh mods
+#        launcher_call.sh mods-save|mods-preview --world ID --file PATH
+#        launcher_call.sh mods-apply --world ID --file PATH --confirm
 #        launcher_call.sh mod-on|mod-off --world ID --mod ID
 #        launcher_call.sh allowlist-add|allowlist-remove --edition java|bedrock --player NAME
 #
@@ -23,14 +25,16 @@
 set -euo pipefail
 
 usage() {
-	printf 'usage: %s status [--world ID] | start [--world ID] | stop [--world ID] [--force] | restore --archive NAME [--world ID] | archives --world ID | drill --world ID | mods | mod-on|mod-off --world ID --mod ID | allowlist-add|allowlist-remove --edition java|bedrock --player NAME\n' "${0##*/}" >&2
+	printf 'usage: %s status [--world ID] | start [--world ID] | stop [--world ID] [--force] | restore --archive NAME [--world ID] | archives --world ID | drill --world ID | mods | mods-save|mods-preview --world ID --file PATH | mods-apply --world ID --file PATH --confirm | mod-on|mod-off --world ID --mod ID | allowlist-add|allowlist-remove --edition java|bedrock --player NAME\n' "${0##*/}" >&2
 	exit 2
 }
 
 action="${1:-}"
 [[ -n "$action" ]] || usage
 shift
+profile_action=""
 case "$action" in
+mods-save | mods-preview | mods-apply) profile_action=true ;;
 archives | drill)
 	if [[ $# != 2 || "$1" != --world || -z "$2" || "$2" == none ]]; then
 		printf '%s requires exactly one --world ID. Select a world.\n' "$action" >&2
@@ -40,17 +44,38 @@ archives | drill)
 esac
 force=""
 world=""
+file=""
+confirm=""
 mod=""
 archive=""
 edition=""
 player=""
 while [[ $# -gt 0 ]]; do
+	if [[ -n "$profile_action" ]]; then
+		case "$1" in
+		--world | --file | --confirm) ;;
+		*) usage ;;
+		esac
+	elif [[ "${2:-}" == --file || "${2:-}" == --confirm ]]; then
+		# Don't consume a profile flag as another option's value.
+		usage
+	fi
 	case "$1" in
 	--force) force=true ;;
 	--world)
+		[[ -z "$profile_action" || -z "$world" ]] || usage
 		world="${2:-}"
 		[[ "$world" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || usage
 		shift
+		;;
+	--file)
+		[[ -n "$profile_action" && -z "$file" && -n "${2:-}" && "$2" != --* ]] || usage
+		file="$2"
+		shift
+		;;
+	--confirm)
+		[[ "$action" == mods-apply && -z "$confirm" ]] || usage
+		confirm=--confirm
 		;;
 	--mod)
 		mod="${2:-}"
@@ -74,6 +99,24 @@ while [[ $# -gt 0 ]]; do
 	# An option missing its value leaves nothing here to shift.
 	shift || usage
 done
+if [[ -n "$profile_action" ]]; then
+	[[ -n "$world" && "$world" != none && -n "$file" ]] || usage
+	if [[ "$action" == mods-apply && -z "$confirm" ]]; then
+		printf 'Run mods-preview first, then pass --confirm to mods-apply.\n' >&2
+		exit 2
+	fi
+	script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+	profile_json=""
+	if [[ "$action" == mods-save ]]; then
+		if [[ -d "$file" ]]; then
+			printf 'Choose a file for the profile. The destination is a directory.\n' >&2
+			exit 1
+		fi
+	else
+		# Use the same profile even if the file changes during credential lookup.
+		profile_json="$(python3 "$script_dir/mod_profiles.py" check "$world" "$file")"
+	fi
+fi
 # The allowlist is one list for every world, and the mods list shows them all.
 case "$action" in
 mods | allowlist-add | allowlist-remove) [[ -z "$world" ]] || usage ;;
@@ -434,6 +477,9 @@ drill() {
 }
 
 case "$action" in
+mods-save | mods-preview | mods-apply)
+	python3 "$script_dir/mod_profiles.py" "$action" "$world" "$file" "$credentials" "$region" "$confirm" <<<"$profile_json"
+	;;
 archives | drill)
 	readonly workflow_minutes=90 setup_and_reporting_minutes=5
 	deadline=$((SECONDS + (workflow_minutes - setup_and_reporting_minutes) * 60))
