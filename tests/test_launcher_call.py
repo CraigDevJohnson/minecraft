@@ -26,6 +26,9 @@ for ((i = 1; i <= $#; i++)); do
   fi
 done
 url="${!#}"
+if [[ "$url" == */mods && -n "$FAKE_PROFILE_CURL" ]]; then
+  printf '%s\\n' "$@" >> "$FAKE_PROFILE_CURL"
+fi
 printf '%s %s\\n' "$method" "${url#https://abc123.lambda-url.us-west-2.on.aws}" >> "$FAKE_CURL_LOG"
 line="$(head -n 1 "$FAKE_CURL_SCENARIO")"
 tail -n +2 "$FAKE_CURL_SCENARIO" > "$FAKE_CURL_SCENARIO.next" && mv "$FAKE_CURL_SCENARIO.next" "$FAKE_CURL_SCENARIO"
@@ -36,6 +39,10 @@ fi
 if [[ "$line" == curl_error* ]]; then
   echo "${line#*	}" >&2
   exit 7
+fi
+if [[ "$line" == invalid_json* ]]; then
+  printf 'private bad json\\n200'
+  exit 0
 fi
 printf '%s\\n%s' "${line#*	}" "${line%%	*}"
 """
@@ -61,6 +68,12 @@ def listing(rows):
 RESTORING = [STOPPED, listing(ROWS), (202, {"state": "starting", "detail": "private"})]
 
 
+def catalog(**settings):
+    mods = [{"id": name, "enabled": enabled, "version": "1.2", "name": name, "default": False}
+            for name, enabled in settings.items()]
+    return 200, {"worlds": [{"id": "survival", "mods": []}, {"id": "creative", "mods": mods}]}
+
+
 class LauncherCallTests(unittest.TestCase):
     """start, stop and restore end green only once the world's server is ready or stopped, whoever began the change."""
 
@@ -76,7 +89,7 @@ class LauncherCallTests(unittest.TestCase):
         sleep.write_text("#!/usr/bin/env bash\nexit 0\n")
         sleep.chmod(sleep.stat().st_mode | stat.S_IXUSR)
 
-    def call(self, action, answers, *, use_profile=False, workflow=False, sleep_seconds=None):
+    def call(self, action, answers, *, use_profile=False, workflow=False, sleep_seconds=None, task=False):
         scenario = self.tmp / "scenario"
         scenario.write_text("".join(f"{status}\t{json.dumps(body)}\n" for status, body in answers))
         log = self.tmp / "requests"
@@ -93,6 +106,15 @@ class LauncherCallTests(unittest.TestCase):
             aws.chmod(aws.stat().st_mode | stat.S_IXUSR)
             env.update(AWS_PROFILE="example", AWS_ACCESS_KEY_ID="", AWS_SECRET_ACCESS_KEY="")
         command = ["bash", str(SCRIPT), *action]
+        profile_action = action[0].startswith("mods-") or task
+        if profile_action:
+            self.curl_args = self.tmp / "curl-args"
+            self.curl_args.write_text("")
+            env["FAKE_PROFILE_CURL"] = str(self.curl_args)
+        if task:
+            for key in ("WORLD", "FILE", "CONFIRM"):
+                env.pop(key, None)
+            command = [str(ROOT / ".tools/bin/task"), *action]
         if sleep_seconds is not None:
             clock = self.tmp / "clock"
             clock.write_text(f"sleep() {{ SECONDS=$((SECONDS + {sleep_seconds})); }}\n")
@@ -107,6 +129,16 @@ class LauncherCallTests(unittest.TestCase):
                        GITHUB_STEP_SUMMARY=str(self.summary))
             command = ["bash", "-eo", "pipefail", "-c", step]
         completed = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, env=env, check=False)
+        if profile_action:
+            output = completed.stdout + completed.stderr
+            self.assertNotRegex(output, r"abc123|AKIAEXAMPLE|Traceback")
+            scrubbed = output.replace(str(self.tmp), "").replace(str(self.tmp.resolve()), "")
+            self.assertNotIn("private", scrubbed)
+            flags = self.curl_args.read_text().splitlines()
+            if flags:
+                credentials = Path(flags[flags.index("--config") + 1])
+                self.assertFalse(credentials.exists())
+                self.assertNotIn("AKIAEXAMPLE", self.curl_args.read_text())
         return completed, log.read_text().splitlines()
 
     def test_start_follows_a_start_someone_else_began(self):
@@ -578,6 +610,242 @@ class LauncherCallTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 1)
         self.assertIn("unknown_mod", completed.stdout)
         self.assertNotIn("from its next start", completed.stdout)
+
+    def profile(self, **settings):
+        path = self.tmp / "saved mods.json"
+        mods = {name: {"enabled": enabled, "version": "1.2"} for name, enabled in settings.items()}
+        path.write_text(json.dumps({"schema_version": 1, "world": "creative", "mods": mods}))
+        return ["--world", "creative", "--file", str(path)]
+
+    def test_profile_options_are_checked_before_credentials(self):
+        args = self.profile(sit=True)
+        for action in ("mods-save", "mods-preview", "mods-apply"):
+            confirm = ["--confirm"] if action == "mods-apply" else []
+            for bad in (args[2:], args[:2], [*args, "--world", "creative"], [*args, "--file", "other"],
+                        [*args[:-1], ""], args[:-1], [*args, "--force"], [*args, "--mod", "sit"], [*args, "--archive", ""],
+                        [*args, "--confirm"], *[["--world", world, *args[2:]]
+                                                for world in ("", "none", "Creative", "x/y", "a" * 33)]):
+                with self.subTest(action=action, bad=bad):
+                    result, calls = self.call([action, *bad, *confirm], [], use_profile=True)
+                    self.assertEqual((result.returncode, calls), (2, []))
+        result, calls = self.call(["mods-apply", *args], [], use_profile=True)
+        self.assertEqual((result.returncode, calls), (2, []))
+        self.assertIn("preview", result.stderr.lower())
+        self.assertIn("--confirm", result.stderr)
+        for option in ("--archive", "--edition", "--player"):
+            for flag in ("--file", "--confirm"):
+                result, calls = self.call(["status", option, flag], [], use_profile=True)
+                self.assertEqual((result.returncode, calls), (2, []), (option, flag))
+        for action in (["status"], ["start"], ["stop"], ["restore", "--archive", NEWEST_ORDINARY],
+                       ["archives", *args[:2]], ["drill", *args[:2]], ["mods"],
+                       ["mod-on", *args[:2], "--mod", "sit"], ["mod-off", *args[:2], "--mod", "sit"],
+                       ["allowlist-add", "--edition", "java", "--player", "AlexTest"],
+                       ["allowlist-remove", "--edition", "java", "--player", "AlexTest"]):
+            for option in (args[2:], ["--confirm"]):
+                result, calls = self.call([*action, *option], [], use_profile=True)
+                self.assertEqual((result.returncode, calls), (2, []), (action, option))
+
+    def test_bad_files_and_wrong_world_fail_before_credentials(self):
+        args = self.profile(sit=True)
+        path = Path(args[-1])
+        valid = json.loads(path.read_text())
+        result, calls = self.call(["mods-save", *args[:-1], str(self.tmp)], [], use_profile=True)
+        self.assertEqual((result.returncode, calls), (1, []))
+        for action in (["mods-preview"], ["mods-apply", "--confirm"]):
+            for contents in ("private", json.dumps({**valid, "schema_version": 2}),
+                             json.dumps({**valid, "world": "survival"}), None):
+                with self.subTest(action=action, contents=contents):
+                    if contents is None:
+                        path.unlink()
+                    else:
+                        path.write_text(contents)
+                    result, calls = self.call([*action, *args], [], use_profile=True)
+                    self.assertEqual((result.returncode, calls), (1, []))
+
+    def test_mod_profile_task_targets_quote_paths_and_require_explicit_confirmation(self):
+        path = self.tmp / "two words ' $(echo oops).json"
+        args = ["WORLD=creative", f"FILE={path}"]
+        for action in ("server:mods-save", "server:mods-preview", "server:mods-apply"):
+            for missing in (args[:1], args[1:]):
+                result, calls = self.call([action, *missing, "CONFIRM=1"], [], task=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls, [])
+        desired, live = catalog(sit=True), catalog(sit=False)
+        result, calls = self.call(["server:mods-save", *args], [desired], task=True)
+        self.assertEqual((result.returncode, calls), (0, ["GET /mods"]), result.stderr)
+        self.assertTrue(path.is_file())
+        result, calls = self.call(["server:mods-preview", *args], [live], task=True)
+        self.assertEqual((result.returncode, calls), (0, ["GET /mods"]), result.stderr)
+        for confirmation in ([], ["CONFIRM=yes"], ["CONFIRM=0"]):
+            result, calls = self.call(["server:mods-apply", *args, *confirmation], [], task=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(calls, [])
+            self.assertIn("--confirm", result.stderr)
+        result, calls = self.call(["server:mods-apply", *args, "CONFIRM=1"], [live, desired, desired], task=True)
+        self.assertEqual((result.returncode, calls), (0, ["GET /mods", "POST /mods", "GET /mods"]), result.stderr)
+
+    def test_mod_profile_save_only_writes_the_selected_world_and_available_versions(self):
+        path = self.tmp / "new folder" / "mods.json"
+        args = ["mods-save", "--file", str(path), "--world", "creative"]
+        answer = catalog(sit=True, flan=False)
+        del answer[1]["worlds"][1]["mods"][0]["version"]
+        result, calls = self.call(args, [answer])
+        self.assertEqual((result.returncode, calls), (0, ["GET /mods"]), result.stderr)
+        expected = {"schema_version": 1, "world": "creative",
+                    "mods": {"flan": {"enabled": False, "version": "1.2"}, "sit": {"enabled": True}}}
+        saved = json.dumps(expected, indent=2, sort_keys=True) + "\n"
+        self.assertEqual(path.read_text(), saved)
+        for bad in (catalog(), (200, {"worlds": []}), (502, {"detail": "private"}), catalog(sit=1)):
+            result, calls = self.call(args, [bad])
+            self.assertEqual((result.returncode, calls), (1, ["GET /mods"]))
+            self.assertEqual(path.read_text(), saved)
+
+    def test_mod_profile_preview_and_apply_leave_new_mods_untouched(self):
+        args = self.profile(sit=False, flan=True, spark=True)
+        live = catalog(spark=True, lithium=False, sit=True, flan=False)
+        result, calls = self.call(["mods-preview", *args], [live])
+        self.assertEqual((result.returncode, calls), (0, ["GET /mods"]), result.stderr)
+        self.assertRegex(result.stdout, r"flan.*off -> on.*1\.2")
+        self.assertRegex(result.stdout, r"sit.*on -> off.*1\.2")
+        self.assertRegex(result.stdout.lower(), r"already matching: 1")
+        self.assertRegex(result.stdout.lower(), r"untouched.*lithium")
+        self.assertIn("no changes", result.stdout.lower())
+        self.assertIn("next start", result.stdout)
+        first = catalog(spark=True, lithium=False, sit=True, flan=True)
+        last = catalog(spark=True, lithium=False, sit=False, flan=True)
+        result, calls = self.call(["mods-apply", *args, "--confirm"], [live, first, last, last])
+        self.assertEqual((result.returncode, calls), (0, ["GET /mods", "POST /mods", "POST /mods", "GET /mods"]))
+        self.assertEqual(self.sent(), [{"world": "creative", "mod": "flan", "enabled": True},
+                                       {"world": "creative", "mod": "sit", "enabled": False}])
+        self.assertIn("next start", result.stdout)
+
+    def test_mod_profile_rejects_every_incompatibility_before_the_first_write(self):
+        args = self.profile(flan=True, removed=True, sit=True)
+        changed = catalog(flan=False, sit=True)
+        changed[1]["worlds"][1]["mods"][1]["version"] = "1.3"
+        for action in (["mods-preview"], ["mods-apply", "--confirm"]):
+            for reply, issues in ((changed, ("removed", "sit", "1.2", "1.3")),
+                                  ((200, {"worlds": []}), ("creative",)),
+                                  ((502, {"detail": "private"}), ("502",))):
+                result, calls = self.call([*action, *args], [reply])
+                self.assertEqual((result.returncode, calls), (1, ["GET /mods"]))
+                for issue in issues:
+                    self.assertIn(issue, result.stderr)
+
+    def test_mod_profile_resumes_only_the_four_outstanding_switches_then_writes_nothing(self):
+        names = "abcdefg"
+        args = ["mods-apply", *self.profile(**dict.fromkeys(reversed(names), True)), "--confirm"]
+        states = [catalog(**{name: index < count for index, name in enumerate(names)}) for count in range(8)]
+        writes = [{"world": "creative", "mod": name, "enabled": True} for name in names]
+        result, calls = self.call(args, [*states[:4], ("curl_error", "private"), states[3]])
+        self.assertEqual((result.returncode, calls), (1, ["GET /mods", *(["POST /mods"] * 4), "GET /mods"]))
+        self.assertEqual(self.sent(), writes[:4])
+        report = result.stdout + result.stderr
+        self.assertIn("Confirmed changes: a, b, c\n", report)
+        self.assertIn("Unknowns: none\n", report)
+        self.assertIn("Remaining differences: d, e, f, g\n", report)
+        self.assertIn("preview", report.lower())
+        result, calls = self.call(args, [*states[3:], states[-1]])
+        self.assertEqual((result.returncode, calls), (0, ["GET /mods", *(["POST /mods"] * 4), "GET /mods"]))
+        self.assertEqual(self.sent(), writes[3:])
+        result, calls = self.call(args, [states[-1]])
+        self.assertEqual((result.returncode, calls), (0, ["GET /mods"]))
+        self.assertEqual(self.sent(), [])
+        self.assertIn("already matches", result.stdout)
+        result, calls = self.call([*args[:2], "survival", *args[3:]], [], use_profile=True)
+        self.assertEqual((result.returncode, calls), (1, []))
+
+    def test_mod_profile_uncertain_writes_are_never_retried_and_read_back_once(self):
+        args = ["mods-apply", "--confirm", *self.profile(a=True, b=True, c=True)]
+        initial = catalog(a=False, b=False, c=False)
+        first = catalog(a=True, b=False, c=False)
+        second = catalog(a=True, b=True, c=False)
+        for interrupted in (("curl_error", "private abc123"), (502, {"detail": "private"}),
+                            ("invalid_json", None), (200, {"detail": "private"})):
+            for readback, confirmed, unknown in ((second, "a, b", "none"), ((503, {"detail": "private"}), "a", "b")):
+                with self.subTest(interrupted=interrupted, readback=readback):
+                    result, calls = self.call(args, [initial, first, interrupted, readback])
+                    self.assertEqual((result.returncode, calls), (1, ["GET /mods", "POST /mods", "POST /mods", "GET /mods"]))
+                    report = result.stdout + result.stderr
+                    self.assertIn("uncertain", report.lower())
+                    self.assertIn(f"Confirmed changes: {confirmed}\n", report)
+                    self.assertIn(f"Unknowns: {unknown}\n", report)
+                    self.assertIn("Remaining differences: c\n", report)
+                    if unknown == "b":
+                        self.assertIn("read-back failed", report.lower())
+        flags = self.curl_args.read_text().splitlines()
+        for flag in ("--disable", "--connect-timeout", "15", "--max-time", "60", "aws:amz:us-west-2:lambda"):
+            self.assertEqual(flags.count(flag), 4)
+        self.assertEqual(flags[0], "--disable")
+        self.assertNotIn("--retry", flags)
+
+    def test_mod_profile_refusal_is_a_known_difference_even_without_readback(self):
+        args = ["mods-apply", "--confirm", *self.profile(a=True, b=True)]
+        for status, code in ((409, "unknown_mod"), (409, "unknown_world"), (400, "bad_request"), (403, "private!")):
+            result, calls = self.call(args, [catalog(a=False, b=False), (status, {"code": code, "detail": "private"}),
+                                             ("curl_error", "private")])
+            self.assertEqual((result.returncode, calls), (1, ["GET /mods", "POST /mods", "GET /mods"]))
+            report = result.stdout + result.stderr
+            self.assertIn(str(status), report)
+            if status != 403:
+                self.assertIn(code, report)
+            self.assertIn("Remaining differences: a, b\n", report)
+            self.assertIn("Unknowns: none", report)
+
+    def test_mod_profile_stops_on_a_mismatch_or_drift_in_any_profile_mod(self):
+        args = ["mods-apply", "--confirm", *self.profile(a=True, b=True, c=True)]
+        initial = catalog(a=False, b=False, c=True)
+        upgraded = catalog(a=True, b=False, c=True)
+        upgraded[1]["worlds"][1]["mods"][0]["version"] = "2"
+        for post in (initial, upgraded, catalog(a=True, b=False, c=False), catalog(a=True, b=True, c=True),
+                     catalog(a=True, b=False)):
+            result, calls = self.call(args, [initial, post, catalog(a=True, b=False)])
+            self.assertEqual((result.returncode, calls), (1, ["GET /mods", "POST /mods", "GET /mods"]))
+            report = result.stdout + result.stderr
+            self.assertIn("conflict", report.lower())
+            self.assertIn("Confirmed changes: a\n", report)
+            self.assertIn("Unknowns: c\n", report)
+            self.assertIn("Remaining differences: b\n", report)
+
+    def test_mod_profile_requires_a_matching_final_readback(self):
+        args = ["mods-apply", "--confirm", *self.profile(sit=False)]
+        initial = catalog(sit=True)
+        for readback in (initial, (502, {"detail": "private"}), ("invalid_json", None)):
+            result, calls = self.call(args, [initial, catalog(sit=False), readback])
+            self.assertEqual((result.returncode, calls), (1, ["GET /mods", "POST /mods", "GET /mods"]))
+            self.assertIn("read-back", (result.stdout + result.stderr).lower())
+
+    def test_mod_profile_conflict_with_failed_readback_marks_drifted_switches_unknown(self):
+        args = ["mods-apply", "--confirm", *self.profile(a=True, b=True, c=True, d=True)]
+        initial = catalog(a=False, b=False, c=True, d=False)
+        first = catalog(a=True, b=False, c=True, d=False)
+        drifted = catalog(a=False, b=True, c=False, d=False)
+        result, calls = self.call(args, [initial, first, drifted, (503, {"detail": "private"})])
+        self.assertEqual((result.returncode, calls), (1, ["GET /mods", "POST /mods", "POST /mods", "GET /mods"]))
+        report = result.stdout + result.stderr
+        self.assertIn("Confirmed changes: none\n", report)
+        self.assertIn("Unknowns: a, b, c\n", report)
+        self.assertIn("Remaining differences: d\n", report)
+
+    def test_mod_profile_http_408_and_mid_apply_unknown_world_mark_unknowns_when_readback_fails(self):
+        args = ["mods-apply", "--confirm", *self.profile(a=True, b=True)]
+        initial = catalog(a=False, b=False)
+        first = catalog(a=True, b=False)
+        result, calls = self.call(args, [initial, first, (408, {"detail": "private"}), (503, {"detail": "private"})])
+        self.assertEqual((result.returncode, calls), (1, ["GET /mods", "POST /mods", "POST /mods", "GET /mods"]))
+        report = result.stdout + result.stderr
+        self.assertIn("uncertain", report.lower())
+        self.assertIn("Confirmed changes: a\n", report)
+        self.assertIn("Unknowns: b\n", report)
+        self.assertIn("Remaining differences: none\n", report)
+
+        result, calls = self.call(args, [initial, first, (200, {"worlds": []}), (503, {"detail": "private"})])
+        self.assertEqual((result.returncode, calls), (1, ["GET /mods", "POST /mods", "POST /mods", "GET /mods"]))
+        report = result.stdout + result.stderr
+        self.assertIn("conflict", report.lower())
+        self.assertIn("Confirmed changes: none\n", report)
+        self.assertIn("Unknowns: a, b\n", report)
+        self.assertIn("Remaining differences: none\n", report)
 
     def test_an_allowlist_change_takes_no_world_and_says_which_running_worlds_it_reached(self):
         answer = {"edition": "java", "operation": "add", "allowlist": "updated", "worlds": ["creative"]}

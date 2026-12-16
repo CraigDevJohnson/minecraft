@@ -64,6 +64,24 @@ tasks:
     desc: List each world's mods and whether each is on
     cmd: ./scripts/launcher_call.sh mods
 
+  server:mods-save:
+    desc: Save the mod settings for WORLD=<id> to FILE=<path>
+    requires:
+      vars: [WORLD, FILE]
+    cmd: ./scripts/launcher_call.sh mods-save --world {{.WORLD | shellQuote}} --file {{.FILE | shellQuote}}
+
+  server:mods-preview:
+    desc: Show which mod switches FILE=<path> would change for WORLD=<id>
+    requires:
+      vars: [WORLD, FILE]
+    cmd: ./scripts/launcher_call.sh mods-preview --world {{.WORLD | shellQuote}} --file {{.FILE | shellQuote}}
+
+  server:mods-apply:
+    desc: Reapply FILE=<path> to WORLD=<id> after previewing it (requires CONFIRM=1)
+    requires:
+      vars: [WORLD, FILE]
+    cmd: ./scripts/launcher_call.sh mods-apply --world {{.WORLD | shellQuote}} --file {{.FILE | shellQuote}} {{if eq .CONFIRM "1"}}--confirm{{end}}
+
   server:mod-on:
     desc: Switch a mod on for a world from its next start; WORLD=<id> MOD=<id>
     cmd: ./scripts/launcher_call.sh mod-on --world "{{.WORLD}}" --mod "{{.MOD}}"

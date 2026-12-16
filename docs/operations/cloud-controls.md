@@ -7,6 +7,7 @@ Nothing about operating the family's worlds runs on a workstation ([ADR 0006](..
 | The `/minecraft` page in The Lobby | each world's status, Start and Stop; on Minecraft Admin, the mods switches, the allowlist, each world's archives with a restore, and each world's operators | Members with the `minecraft` grant; the switches, the allowlist, the archives and the operators on Minecraft Admin need `minecraft-admin` |
 | The **Server control** workflow (GitHub Actions) | status, start, stop (forced if asked), list archives, restore an archive, run a restore drill, list and switch mods, allowlist add or remove | Craig: the job runs only for runs his own account started, through the `server` environment |
 | `task server:status`, `server:start`, `server:stop`, `server:archives`, `server:restore`, `server:drill`, `server:mods`, `server:mod-on`, `server:mod-off`, `server:allowlist` | The same requests from any terminal | Anyone with an AWS profile that may invoke the launcher (`workloads-admin` may) |
+| `task server:mods-save`, `server:mods-preview`, `server:mods-apply` | [Save and reapply a world's mod settings](#save-and-reapply-a-worlds-mod-settings) using a local file | An operator with the same Launcher access |
 
 Each entry point sends SigV4-signed requests to the launcher's Function URL. The launcher does the work in AWS with the same host adapter actions the workstation runbook used. It reads who signed each request: a site's role may do everything but force a stop, which answers it `403` with `forbidden`. The Lobby's Minecraft Admin page, shown only to Members with `minecraft-admin`, lists and changes the allowlist, lists each world's archives and restores one, and makes players operators of a world ([ADR 0011](../adr/0011-minecraft-admin-keeps-players-and-archives.md)).
 
@@ -102,6 +103,30 @@ task server:allowlist OP=remove EDITION=bedrock PLAYER="Sample Player"
 ```
 
 They run [`scripts/launcher_call.sh`](../../scripts/launcher_call.sh), which the workflow runs too. The credentials reach curl through a private file, never its arguments. `server:status` prints the launcher's answer; `server:start`, `server:stop` and `server:restore` follow the server the way the workflow does and exit non-zero when it settles elsewhere; `server:mods`, `server:mod-on` and `server:mod-off` print the launcher's list of mods; `server:allowlist` prints the launcher's answer, `updated` or `unchanged` with the running worlds the change reached.
+
+### Save and reapply a world's mod settings
+
+Before experimenting, save the world's current switches. Choose a new filename to keep an earlier profile. Save replaces an existing file. The example keeps the file under `operator-config/`, which Git ignores.
+
+```sh
+task server:mods-save WORLD=creative FILE=operator-config/mods/building.json
+```
+
+When you want those settings back, preview the differences for the **same world**. Save and preview only read from the Launcher.
+
+```sh
+task server:mods-preview WORLD=creative FILE=operator-config/mods/building.json
+```
+
+Check the versions and each `off -> on` or `on -> off` switch. If a mod disappeared or its version changed, [review the catalog](worlds.md#mod-profiles) before continuing. To make the changes, pass `CONFIRM=1` to Task. If you call the script directly, use `scripts/launcher_call.sh mods-apply --world creative --file operator-config/mods/building.json --confirm`.
+
+```sh
+task server:mods-apply WORLD=creative FILE=operator-config/mods/building.json CONFIRM=1
+```
+
+Apply reads the switches again and changes only those that still differ, one at a time. Avoid switching mods elsewhere during the run. The Launcher has no lock across requests. Apply checks each response and reads the settings back after the last write. The switches take effect at the next start. None of these commands starts or stops a world.
+
+If a write fails, the result is uncertain, or another setting changes, apply stops and reads the settings back once. Check **Confirmed changes**, **Unknowns**, and **Remaining differences**. If the read-back failed, the report uses the replies received before the interruption. A write with a missing reply may have succeeded. Resolve any reported conflict, preview the same file again, then confirm the remaining changes. Apply never retries a write or rolls back earlier switches.
 
 ## Deploys
 

@@ -51,6 +51,14 @@ World and mod ids match `^[a-z][a-z0-9-]{0,31}$`, because they travel unquoted i
 
 Only a mod a world lists can be switched on for it. The mods list the Launcher answers carries each mod's `source`, its page on Modrinth, which the Launcher works out from the pinned `url`; the site links the mod's name to it. A Member with the site's `minecraft-admin` grant switches mods on the site; an operator can use the [Server control workflow](cloud-controls.md#the-server-control-workflow) or `task server:mod-on` and `task server:mod-off`. The Launcher keeps only the switches that differ from the defaults, in `/<resource_prefix>/launcher/mods`, and a switch applies at that world's next start. At that start the adapter downloads and checks any jar it lacks, writes the managed files of the mods that are on, and removes every other jar directly in `mods/`. A mod's own configuration under `config/` and its data in the world folder stay, so switching a mod back on brings its data back.
 
+## Mod profiles
+
+A [mod profile](cloud-controls.md#save-and-reapply-a-worlds-mod-settings) saves the switches that the Launcher would use at one world's next start, including settings that match the defaults. It contains no jars, world data, or mod configuration files.
+
+The JSON file has `schema_version` 1, a `world` ID, and a nonempty `mods` object keyed by mod ID. Each entry has a boolean `enabled` and the catalog `version` when available. A saved version must match the Launcher's version exactly. A profile cannot change a pin.
+
+Preview and apply reject the whole profile if the world differs, a listed mod is missing, or a saved version no longer matches. Mods added since the save keep their current settings. If the catalog changed, save the current settings to a **different file**, transfer the switches you still want to that file, and preview it.
+
 ## Change a server property
 
 Edit `base.server_properties` in [`server.json`](../../runtime/crafty/server.json) for a shared setting, or the world's `server_properties` for an override. Stop all worlds before [Deploy](cloud-controls.md#deploys). The adapter applies the settings before Crafty starts the game, including the first start after a restore. Asking to start a running game leaves it alone.
