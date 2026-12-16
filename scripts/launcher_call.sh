@@ -56,9 +56,6 @@ while [[ $# -gt 0 ]]; do
 		--world | --file | --confirm) ;;
 		*) usage ;;
 		esac
-	elif [[ "${2:-}" == --file || "${2:-}" == --confirm ]]; then
-		# Don't consume a profile flag as another option's value.
-		usage
 	fi
 	case "$1" in
 	--force) force=true ;;
@@ -83,15 +80,18 @@ while [[ $# -gt 0 ]]; do
 		shift
 		;;
 	--archive)
-		archive="${2:-}"
+		[[ -n "${2:-}" && "$2" != --* ]] || usage
+		archive="$2"
 		shift
 		;;
 	--edition)
-		edition="${2:-}"
+		[[ -n "${2:-}" && "$2" != --* ]] || usage
+		edition="$2"
 		shift
 		;;
 	--player)
-		player="${2:-}"
+		[[ -n "${2:-}" && "$2" != --* ]] || usage
+		player="$2"
 		shift
 		;;
 	*) usage ;;
@@ -106,15 +106,14 @@ if [[ -n "$profile_action" ]]; then
 		exit 2
 	fi
 	script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-	profile_json=""
+	validated_profile_snapshot=""
 	if [[ "$action" == mods-save ]]; then
 		if [[ -d "$file" ]]; then
 			printf 'Choose a file for the profile. The destination is a directory.\n' >&2
 			exit 1
 		fi
 	else
-		# Use the same profile even if the file changes during credential lookup.
-		profile_json="$(python3 "$script_dir/mod_profiles.py" check "$world" "$file")"
+		validated_profile_snapshot="$(python3 "$script_dir/mod_profiles.py" check "$world" "$file")"
 	fi
 fi
 # The allowlist is one list for every world, and the mods list shows them all.
@@ -478,7 +477,7 @@ drill() {
 
 case "$action" in
 mods-save | mods-preview | mods-apply)
-	python3 "$script_dir/mod_profiles.py" "$action" "$world" "$file" "$credentials" "$region" "$confirm" <<<"$profile_json"
+	python3 "$script_dir/mod_profiles.py" "$action" "$world" "$file" "$credentials" "$region" "$confirm" <<<"$validated_profile_snapshot"
 	;;
 archives | drill)
 	readonly workflow_minutes=90 setup_and_reporting_minutes=5

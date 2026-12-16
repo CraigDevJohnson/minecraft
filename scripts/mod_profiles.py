@@ -1,5 +1,3 @@
-"""Save and reconcile one world's mod switches through the Launcher's /mods route."""
-
 from __future__ import annotations
 
 import json
@@ -232,7 +230,7 @@ class Launcher:
 
 
 def check_write(mod_id: str, expected: LiveWorld, status: int, body: bytes) -> ApplyOutcome:
-    if 400 <= status < 500:
+    if 400 <= status < 500 and status != 408:
         reason = "conflict" if status == 409 else "failure"
         return ApplyOutcome(mod_id, "refused", f"Launcher {reason} ({http_error(status, body)}).")
     if status != 200:
@@ -240,7 +238,7 @@ def check_write(mod_id: str, expected: LiveWorld, status: int, body: bytes) -> A
     try:
         observed = parse_world(body, expected.world)
     except UnknownWorld as error:
-        return ApplyOutcome(mod_id, "conflict", str(error))
+        return ApplyOutcome(mod_id, "conflict", str(error), drifted=tuple(sorted(expected.mods)))
     except ValueError:
         return ApplyOutcome(mod_id, "uncertain", "Invalid Launcher response.")
     drift = [name for name, mod in expected.mods.items() if observed.mods.get(name) != mod]

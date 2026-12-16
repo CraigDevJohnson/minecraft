@@ -130,8 +130,10 @@ class LauncherCallTests(unittest.TestCase):
             command = ["bash", "-eo", "pipefail", "-c", step]
         completed = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, env=env, check=False)
         if profile_action:
-            if not task:
-                self.assertNotRegex(completed.stdout + completed.stderr, r"private|abc123|AKIAEXAMPLE|Traceback")
+            output = completed.stdout + completed.stderr
+            self.assertNotRegex(output, r"abc123|AKIAEXAMPLE|Traceback")
+            scrubbed = output.replace(str(self.tmp), "").replace(str(self.tmp.resolve()), "")
+            self.assertNotIn("private", scrubbed)
             flags = self.curl_args.read_text().splitlines()
             if flags:
                 credentials = Path(flags[flags.index("--config") + 1])
@@ -824,6 +826,26 @@ class LauncherCallTests(unittest.TestCase):
         self.assertIn("Confirmed changes: none\n", report)
         self.assertIn("Unknowns: a, b, c\n", report)
         self.assertIn("Remaining differences: d\n", report)
+
+    def test_mod_profile_http_408_and_mid_apply_unknown_world_mark_unknowns_when_readback_fails(self):
+        args = ["mods-apply", "--confirm", *self.profile(a=True, b=True)]
+        initial = catalog(a=False, b=False)
+        first = catalog(a=True, b=False)
+        result, calls = self.call(args, [initial, first, (408, {"detail": "private"}), (503, {"detail": "private"})])
+        self.assertEqual((result.returncode, calls), (1, ["GET /mods", "POST /mods", "POST /mods", "GET /mods"]))
+        report = result.stdout + result.stderr
+        self.assertIn("uncertain", report.lower())
+        self.assertIn("Confirmed changes: a\n", report)
+        self.assertIn("Unknowns: b\n", report)
+        self.assertIn("Remaining differences: none\n", report)
+
+        result, calls = self.call(args, [initial, first, (200, {"worlds": []}), (503, {"detail": "private"})])
+        self.assertEqual((result.returncode, calls), (1, ["GET /mods", "POST /mods", "POST /mods", "GET /mods"]))
+        report = result.stdout + result.stderr
+        self.assertIn("conflict", report.lower())
+        self.assertIn("Confirmed changes: none\n", report)
+        self.assertIn("Unknowns: a, b\n", report)
+        self.assertIn("Remaining differences: none\n", report)
 
     def test_an_allowlist_change_takes_no_world_and_says_which_running_worlds_it_reached(self):
         answer = {"edition": "java", "operation": "add", "allowlist": "updated", "worlds": ["creative"]}
