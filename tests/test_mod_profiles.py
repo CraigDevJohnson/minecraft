@@ -26,7 +26,7 @@ class ModProfileTests(unittest.TestCase):
                 profiles.parse_profile(json.dumps(data))
         for entry in (None, {}, True, {"enabled": False, "extra": 1},
                       *[{"enabled": v} for v in (0, 1, "true", None)],
-                      *[{"enabled": True, "version": v} for v in (None, 1, "", " ", "1\n", "1\r2", "a\u2028b")]):
+                      *[{"enabled": True, "version": v} for v in (None, 1, "", " ", " 1.2 ", "1\n", "1\r2", "a\u2028b")]):
             with self.subTest(entry=entry), self.assertRaises(ValueError):
                 profiles.parse_profile(json.dumps({**PROFILE, "mods": {"sit": entry}}))
         with self.assertRaises(ValueError):

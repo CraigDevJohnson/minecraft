@@ -813,6 +813,18 @@ class LauncherCallTests(unittest.TestCase):
             self.assertEqual((result.returncode, calls), (1, ["GET /mods", "POST /mods", "GET /mods"]))
             self.assertIn("read-back", (result.stdout + result.stderr).lower())
 
+    def test_mod_profile_conflict_with_failed_readback_marks_drifted_switches_unknown(self):
+        args = ["mods-apply", "--confirm", *self.profile(a=True, b=True, c=True, d=True)]
+        initial = catalog(a=False, b=False, c=True, d=False)
+        first = catalog(a=True, b=False, c=True, d=False)
+        drifted = catalog(a=False, b=True, c=False, d=False)
+        result, calls = self.call(args, [initial, first, drifted, (503, {"detail": "private"})])
+        self.assertEqual((result.returncode, calls), (1, ["GET /mods", "POST /mods", "POST /mods", "GET /mods"]))
+        report = result.stdout + result.stderr
+        self.assertIn("Confirmed changes: none\n", report)
+        self.assertIn("Unknowns: a, b, c\n", report)
+        self.assertIn("Remaining differences: d\n", report)
+
     def test_an_allowlist_change_takes_no_world_and_says_which_running_worlds_it_reached(self):
         answer = {"edition": "java", "operation": "add", "allowlist": "updated", "worlds": ["creative"]}
         completed, requests = self.call(["allowlist-add", "--edition", "java", "--player", "ExamplePlayer"], [(200, answer)])

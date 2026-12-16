@@ -50,6 +50,7 @@ class ApplyOutcome:
     mod_id: str
     status: Literal["confirmed", "refused", "conflict", "uncertain"]
     detail: str = ""
+    drifted: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -88,7 +89,7 @@ def version_of(mod: dict) -> str | None:
     if "version" not in mod:
         return None
     version = mod["version"]
-    if not isinstance(version, str) or not version.strip() or not version.isprintable():
+    if not isinstance(version, str) or not version.strip() or version != version.strip() or not version.isprintable():
         raise ValueError("Expected a non-blank, single-line version.")
     return version
 
@@ -244,14 +245,16 @@ def check_write(mod_id: str, expected: LiveWorld, status: int, body: bytes) -> A
         return ApplyOutcome(mod_id, "uncertain", "Invalid Launcher response.")
     drift = [name for name, mod in expected.mods.items() if observed.mods.get(name) != mod]
     if drift:
-        return ApplyOutcome(mod_id, "conflict", "Unexpected settings or versions for " + ", ".join(sorted(drift)) + ".")
+        drifted = tuple(sorted(drift))
+        return ApplyOutcome(mod_id, "conflict", "Unexpected settings or versions for " + ", ".join(drifted) + ".", drifted=drifted)
     return ApplyOutcome(mod_id, "confirmed")
 
 
 def summarize(profile: Profile, initial: LiveWorld, outcomes: list[ApplyOutcome], readback: LiveWorld | None) -> ApplyReport:
     if readback is None:
-        confirmed = [o.mod_id for o in outcomes if o.status == "confirmed"]
-        unknowns = [o.mod_id for o in outcomes if o.status in ("uncertain", "conflict")]
+        drifted = {name for o in outcomes for name in o.drifted}
+        unknowns = sorted({o.mod_id for o in outcomes if o.status in ("uncertain", "conflict")} | drifted)
+        confirmed = [o.mod_id for o in outcomes if o.status == "confirmed" and o.mod_id not in unknowns]
         remaining = [name for name, mod in sorted(profile.mods.items())
                      if name not in confirmed and name not in unknowns and initial.mods[name].enabled != mod.enabled]
         return ApplyReport(confirmed, unknowns, remaining)
