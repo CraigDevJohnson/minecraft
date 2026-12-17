@@ -25,10 +25,14 @@ WORKFLOW = {
 }
 CRAFTY = "https://gitlab.com/api/v4/projects/crafty-controller%2Fcrafty-4/releases"
 AWS_CLI = "https://api.github.com/repos/aws/aws-cli/git/matching-refs/tags/2."
+GOVULNCHECK = "https://api.github.com/repos/golang/vuln/git/matching-refs/tags/v"
 GO = "https://go.dev/dl/?mode=json&include=all"
 TOOLS = {name: f"https://api.github.com/repos/{repo}/releases"
          for name, repo in (LOCKED | WORKFLOW).items()}
-TOOLS.update({"crafty": CRAFTY, "aws-cli": AWS_CLI})
+TOOLS.update({"crafty": CRAFTY, "aws-cli": AWS_CLI, "govulncheck": GOVULNCHECK})
+# These publish tags without a GitHub release for each version.
+TAGS = (AWS_CLI, GOVULNCHECK)
+SCRIPTS = {"aws-cli": "scripts/install_aws_cli.sh", "govulncheck": "scripts/scan_go.sh"}
 MODULES = {"lambda/launcher/go.mod": GO, "lambda/idlestop/go.mod": GO}
 TRIPLE = r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
 PAGE_SIZE = 50
@@ -68,12 +72,12 @@ def pinned(name: str) -> Version:
         return version(lock["tools"][name]["version"])
     if name == "crafty":
         return version(json.loads((ROOT / "runtime/crafty/server.json").read_text())["crafty"]["version"])
-    if name == "aws-cli":
-        script = (ROOT / "scripts/install_aws_cli.sh").read_text()
+    if name in SCRIPTS:
+        script = (ROOT / SCRIPTS[name]).read_text()
         assignment, = re.findall(r"(?m)^[ \t]*version=(.*)$", script)
         value, = shlex.split(assignment, comments=True)
         pin = version(value)
-        if pin[0] != 2:
+        if name == "aws-cli" and pin[0] != 2:
             raise ReleaseError("the release feed covers AWS CLI v2 only")
         return pin
     if name in MODULES:
@@ -123,11 +127,11 @@ def fetch(url: str):
 
 
 def stable(source: str, item: dict) -> Version | None:
-    if source == AWS_CLI:
+    if source in TAGS:
         ref = item["ref"]
-        if not ref.startswith("refs/tags/2."):
+        if not ref.startswith("refs/tags/" + source.rpartition("/")[2]):
             raise ValueError
-        tag = ref.removeprefix("refs/tags/")
+        tag = ref.removeprefix("refs/tags/").removeprefix("v")
         if re.fullmatch(TRIPLE + r"(?:dev|a|b|rc)[0-9]+", tag):
             return None
     elif source == GO:
@@ -155,7 +159,7 @@ def stable(source: str, item: dict) -> Version | None:
 
 def releases(source: str) -> list[Version]:
     versions = []
-    paged = source not in (GO, AWS_CLI)
+    paged = source not in (GO, *TAGS)
     more = False
     for page in range(1, MAX_PAGES + 1):
         url = f"{source}?per_page={PAGE_SIZE}&page={page}" if paged else source
