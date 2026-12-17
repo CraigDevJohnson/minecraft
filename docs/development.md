@@ -26,16 +26,17 @@ The approved test seams are infrastructure plan/policy assertions, storage and b
 
 ## Check pinned releases
 
-Every Monday at 07:23 UTC, [Security](https://github.com/CraigDevJohnson/minecraft/actions/workflows/security.yml) checks the release versions that Dependabot leaves to the maintainer. Choose **Run workflow** to check sooner. Neither report changes a pin or needs cloud credentials.
+Every Monday at 07:23 UTC, [Security](https://github.com/CraigDevJohnson/minecraft/actions/workflows/security.yml) checks the release versions that Dependabot leaves to the maintainer. Choose **Run workflow** to check sooner. It also scans both Lambdas for known vulnerabilities. None of these jobs changes a pin or needs cloud credentials.
 
 - `go-toolchains` reads the `toolchain` directive in each Lambda's `go.mod`. It also checks pull requests that change `lambda/`. The runner's Go version plays no part in the comparison.
-- `upstream-drift` checks the four versions in `tools/lock.json`, the three tool downloads in `.github/workflows/security.yml`, the Crafty version in `runtime/crafty/server.json` and the AWS CLI version in `scripts/install_aws_cli.sh`. It also checks that `.opentofu-version` exists and matches the OpenTofu lock.
+- `upstream-drift` checks the four versions in `tools/lock.json`, the three tool downloads in `.github/workflows/security.yml`, the Crafty version in `runtime/crafty/server.json`, the AWS CLI version in `scripts/install_aws_cli.sh` and the scanner version in `scripts/scan_go.sh`. It also checks that `.opentofu-version` exists and matches the OpenTofu lock.
+- `govulncheck` scans each Lambda with the Go version its `go.mod` pins and fails on a known vulnerability the code can reach. It also scans pull requests that change `lambda/`. On a failure, the log ends with the newest patch of the pinned Go line. The job is not a required check, so a new advisory does not block other pull requests. Run `scripts/scan_go.sh` for the same scan. It downloads the pinned Go, the scanner and the advisory database.
 
-Run `python3 scripts/check_upstream.py` for both reports, or add `--go-only` or `--tools-only`. The command reads public release metadata. The offline tests in `task check` use fixtures.
+Run `python3 scripts/check_upstream.py` for both version reports, or add `--go-only` or `--tools-only`. The command reads public release metadata. The offline tests in `task check` use fixtures.
 
 A newer stable patch on the pinned major and minor fails the check. For example, with `1.12.6` pinned, `1.12.13` needs review even when `1.13.11` is available. A newer minor or major alone is informational. If the feed lists no release on the pinned line, the report shows `INFO`. Check the pin for a typo.
 
-A missing pin, incomplete feed or failed request makes the report fail. The public endpoints can rate-limit requests. Retry later if the report shows HTTP 429. This check compares version labels. It does not verify artifact contents or determine whether an advisory affects deployed code. When adding a new tool or Lambda, include it in [the release check](../scripts/check_upstream.py). The AWS CLI feed covers v2 tags only.
+A missing pin, incomplete feed or failed request makes the report fail. The public endpoints can rate-limit requests. Retry later if the report shows HTTP 429. This check compares version labels. It does not verify artifact contents. When adding a new tool or Lambda, include it in [the release check](../scripts/check_upstream.py). The AWS CLI feed covers v2 tags only.
 
 Review updates in a separate PR. Keep download checksums and duplicate pins in sync. Changing the AWS CLI installer [replaces every world host](operations/worlds.md), so plan that change with all worlds stopped.
 

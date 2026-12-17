@@ -18,7 +18,7 @@ import check_upstream
 WORKFLOW = ".github/workflows/security.yml"
 TOFU_RELEASES = "https://api.github.com/repos/opentofu/opentofu/releases"
 CRAFTY_RELEASES = "https://gitlab.com/api/v4/projects/crafty-controller%2Fcrafty-4/releases"
-TOOLS = ["tofu", "task", "shellcheck", "shfmt", "actionlint", "gitleaks", "zizmor", "crafty", "aws-cli"]
+TOOLS = ["tofu", "task", "shellcheck", "shfmt", "actionlint", "gitleaks", "zizmor", "crafty", "aws-cli", "govulncheck"]
 MODULES = ["lambda/launcher/go.mod", "lambda/idlestop/go.mod"]
 
 
@@ -34,7 +34,7 @@ class UpstreamTests(unittest.TestCase):
         self.summary = self.root / "summary"
         self.summary.write_text("Previous step\n")
         for name in ["tools/lock.json", ".opentofu-version", WORKFLOW, "runtime/crafty/server.json",
-                     "scripts/install_aws_cli.sh", *MODULES]:
+                     "scripts/install_aws_cli.sh", "scripts/scan_go.sh", *MODULES]:
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(re.sub(r"\d+\.\d+\.\d+", "2.9.8", (ROOT / name).read_text()))
@@ -48,6 +48,8 @@ class UpstreamTests(unittest.TestCase):
                     [{"version": "go1.9", "stable": True}, {"version": "go2.9rc1", "stable": False}]), {}
         if url == "https://api.github.com/repos/aws/aws-cli/git/matching-refs/tags/2.":
             return [{"ref": "refs/tags/" + v} for v in self.versions], {}
+        if url == "https://api.github.com/repos/golang/vuln/git/matching-refs/tags/v":
+            return [{"ref": "refs/tags/v" + v} for v in self.versions], {}
         if url.partition("?")[0] == CRAFTY_RELEASES:
             return ([{"tag_name": v, "upcoming_release": False} for v in self.versions] +
                     [{"tag_name": "2.9.99", "upcoming_release": True}]), {}
@@ -92,8 +94,8 @@ class UpstreamTests(unittest.TestCase):
             self.assertIn(f"OK {name} pinned 2.9.8, latest on this line 2.9.8", output)
         for name in MODULES:
             self.assertIn(f"OK {name} pinned go2.9.8, latest on this line 2.9.8", output)
-        self.assertEqual(len(set(self.calls)), 10)
-        self.assertEqual(len(self.calls), 10)
+        self.assertEqual(len(set(self.calls)), 11)
+        self.assertEqual(len(self.calls), 11)
 
     def test_all_outdated_by_numeric_patch_even_with_a_newer_minor(self):
         self.versions = ["2.10.0", "2.9.10", "2.9.9"]

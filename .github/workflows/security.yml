@@ -122,3 +122,21 @@ jobs:
             fi
           fi
           python3 scripts/check_upstream.py --go-only
+
+  govulncheck:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out source and the first parent of the pull request merge
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Scan both Lambdas with their pinned Go
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] && git diff --quiet HEAD^1 HEAD -- lambda/; then
+            echo "No Lambda changes. Skipping the vulnerability scan."
+            exit 0
+          fi
+          scripts/scan_go.sh
