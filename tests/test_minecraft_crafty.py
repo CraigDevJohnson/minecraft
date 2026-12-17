@@ -1774,7 +1774,6 @@ class ContentTests(unittest.TestCase):
         jars = {artifact["name"]: self.server / artifact["path"] for artifact in self.manifest["artifacts"]}
         adapter, api, host = self.adapter()
         adapter.start("family")
-        # The survival world's defaults: both of its mods, and the claims configuration GriefPrevention ships.
         managed = {item["path"]: item for item in self.manifest["managed_files"]}
         self.assertEqual(claims.read_bytes(), crafty._managed_file_bytes(managed["config/flan/flan_config.json"]))
         self.assertTrue(jars["flan"].exists() and jars["sit"].exists())
@@ -1782,7 +1781,7 @@ class ContentTests(unittest.TestCase):
         (claims.parent / "ClaimData").mkdir()
         claims.write_bytes(b"edited while the mod was off")
         api.is_running = False
-        adapter, api, host = self.adapter(api, content_manifest(mods=["sit"]))
+        adapter, api, host = self.adapter(api, content_manifest(mods=["sit", "ledger"]))
         adapter.start("family")
         self.assertFalse(jars["flan"].exists())
         self.assertTrue(jars["sit"].exists())
@@ -2297,9 +2296,17 @@ class ContentTests(unittest.TestCase):
         code, _, api, host = self.cli_start("--mods=")
         self.assertEqual((code, self.plugins()), (0, base))
         self.assertEqual([call for call in host.calls if call[0] == "fetch"], [])
-        # Without the flag, the mods the manifest turns on for the world: both come back.
         code, _, api, host = self.cli_start()
-        self.assertEqual((code, self.plugins()), (0, sorted([*base, "sit-2.0.0.jar", "flan-26.3-1.12.8.b-fabric.jar"])))
+        without_ledger = [*base, "sit-2.0.0.jar", "flan-26.3-1.12.8.b-fabric.jar"]
+        self.assertEqual((code, self.plugins()), (0, sorted([*without_ledger, "ledger.jar", "fabric-language-kotlin.jar"])))
+        config = self.server / "config" / "ledger.toml"
+        self.assertEqual(config.read_bytes(), b"[database]\nautoPurgeDays = 30\n")
+        database = self.server / "survival" / "ledger.sqlite"
+        database.write_bytes(b"history")
+        code, _, api, host = self.cli_start("--mods=flan,sit")
+        self.assertEqual((code, self.plugins()), (0, sorted(without_ledger)))
+        self.assertEqual(config.read_bytes(), b"[database]\nautoPurgeDays = 30\n")
+        self.assertEqual(database.read_bytes(), b"history")
 
     def test_the_cli_start_refuses_a_mod_or_a_world_the_manifest_does_not_list_before_anything_changes(self):
         (self.server / "mods" / "Old.jar").write_bytes(b"old")
@@ -3329,7 +3336,8 @@ class ProvisionTests(unittest.TestCase):
         self.assertIn("level-name=survival\n", properties)
         self.assertIn("white-list=true\n", properties)
         self.assertEqual(sorted(path.name for path in (self.server / "mods").glob("*.jar")),
-                         ["Floodgate-Fabric.jar", "Geyser-Fabric.jar", "fabric-api.jar", "flan-26.3-1.12.8.b-fabric.jar", "sit-2.0.0.jar"])
+                         ["Floodgate-Fabric.jar", "Geyser-Fabric.jar", "fabric-api.jar", "fabric-language-kotlin.jar",
+                          "flan-26.3-1.12.8.b-fabric.jar", "ledger.jar", "sit-2.0.0.jar"])
         # S3 held nothing for the world, so nothing was restored, and the marker went last.
         self.assertFalse(any(call[:2] == ("s3", "cp-down") for call in self.host.calls))
         self.assertEqual(json.loads(self.marker.read_text()), {"restored": None})
@@ -3734,7 +3742,8 @@ class ManifestTests(unittest.TestCase):
         # One host per world (ADR 0009): the first is the default, and each has the mods it starts with.
         self.assertEqual([world["id"] for world in manifest["worlds"]], ["survival", "creative", "adventure"])
         self.assertEqual({world["id"]: sorted(name for name, default in world["mods"].items() if default) for world in manifest["worlds"]},
-                         {"survival": ["flan", "sit"], "creative": ["flan", "worldedit"], "adventure": ["flan-neoforge"]})
+                         {"survival": ["flan", "ledger", "sit"], "creative": ["flan", "ledger", "worldedit"],
+                          "adventure": ["flan-neoforge"]})
         # Multiverse left with the worlds' own hosts.
         self.assertFalse([path for path in (mod["path"] for mod in manifest["mods"].values()) if "multiverse" in path.lower()])
 
@@ -3743,11 +3752,13 @@ class ManifestTests(unittest.TestCase):
         base, fabric, neoforge = manifest["base"], manifest["loaders"]["fabric"], manifest["loaders"]["neoforge"]
         loader = [artifact["name"] for artifact in fabric["artifacts"]]
         creative = crafty.world_content(manifest, "creative")
-        self.assertEqual([artifact["name"] for artifact in creative["artifacts"]], [*loader, "flan", "worldedit"])
-        self.assertEqual([item["path"] for item in creative["managed_files"]],
-                         [GEYSER_CONFIG, "config/flan/flan_config.json", "config/worldedit/worldedit.properties"])
-        # WorldEdit reads Java properties, and lets players in creative mode use it: nobody is an operator.
-        self.assertEqual(crafty._managed_file_bytes(creative["managed_files"][2]), b"use-in-creative=true\n")
+        self.assertEqual([artifact["name"] for artifact in creative["artifacts"]],
+                         [*loader, "fabric-language-kotlin", "flan", "ledger", "worldedit"])
+        managed = {item["path"]: content.verified_managed_file_bytes(item) for item in creative["managed_files"]}
+        self.assertEqual(set(managed), {GEYSER_CONFIG, "config/flan/flan_config.json", "config/ledger.toml",
+                                        "config/worldedit/worldedit.properties"})
+        self.assertEqual(managed["config/ledger.toml"], b"[database]\nautoPurgeDays = 30\n")
+        self.assertEqual(managed["config/worldedit/worldedit.properties"], b"use-in-creative=true\n")
         self.assertEqual(creative["jar"], "fabric-server-launch.jar")
         self.assertEqual(creative["server_properties"], {**base["server_properties"], "level-name": "creative", "gamemode": "creative",
                                                          "force-gamemode": True, "motd": "Creative"})
@@ -3766,7 +3777,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(bare["managed_files"][0]["path"], "config/Geyser-NeoForge/config.yml")
         self.assertEqual(bare["server_properties"]["gamemode"], "survival")
         # Only a mod the manifest lists for the world can be on there, and only a world it holds.
-        for world, mods in (("adventure", ["graves"]), ("adventure", ["sit", "essential-commands"]), ("family", None)):
+        for world, mods in (("adventure", ["ledger"]), ("adventure", ["graves"]), ("adventure", ["sit", "essential-commands"]), ("family", None)):
             with self.subTest(world=world, mods=mods), self.assertRaises(crafty.CraftyError):
                 crafty.world_content(manifest, world, mods)
         self.assertEqual(manifest, json.loads(MANIFEST.read_text()))  # the manifest itself is left as loaded
@@ -3860,6 +3871,7 @@ class ManifestTests(unittest.TestCase):
         self.refused(mod({"loaders": []}), "the loaders it runs on")
         self.refused(mod({"loaders": ["paper"]}), "the loaders it runs on")
         self.refused(lambda manifest: manifest["worlds"][2]["mods"].update(flan=True), "run on its loader")
+        self.refused(lambda manifest: manifest["worlds"][2]["mods"].update(ledger=False), "run on its loader")
         self.refused(lambda manifest: manifest["worlds"][2].update(loader="paper"), "every world needs")
 
     def test_a_world_has_a_unique_id_its_own_properties_and_mods_from_the_catalog(self):

@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "revision": "geyser-2026-12-14-1335",
+  "revision": "ledger-2026-12-17-1.3.25",
   "crafty": {
     "image": "registry.gitlab.com/crafty-controller/crafty-4@sha256:7b6e87514259549647e15ceeaf73d238792e6d77e2c79fc744d5badc8d6e997c",
     "version": "4.11.0"
@@ -349,6 +349,43 @@
       "sha256": "b18b0bb66fc8455fbf43f8a54e226952c630ab0cfee433e6585520c0e591538b",
       "summary": "Shared code for other mods; on whenever one needs it."
     },
+    "fabric-language-kotlin": {
+      "name": "Fabric Language Kotlin",
+      "version": "1.14.4+kotlin.2.5.0",
+      "loaders": [
+        "fabric"
+      ],
+      "path": "mods/fabric-language-kotlin.jar",
+      "url": "https://cdn.modrinth.com/data/Ha28R6CL/versions/5gm6MHc3/fabric-language-kotlin-1.14.4%2Bkotlin.2.5.0.jar",
+      "sha256": "d26682a52384a51f63d5e052e62d18629c4465edaa39a6d2d094046a3add277b",
+      "summary": "Shared code for other mods; on whenever one needs it."
+    },
+    "ledger": {
+      "name": "Ledger",
+      "version": "1.3.25",
+      "loaders": [
+        "fabric"
+      ],
+      "path": "mods/ledger.jar",
+      "url": "https://cdn.modrinth.com/data/LVN9ygNV/versions/pxv5cN0d/ledger-1.3.25.jar",
+      "sha256": "d2433b5c314bfd2a04bc41d77007a0382e219c9173a6de541184c8da6851f260",
+      "summary": "Records who changed each block so an operator can undo one player's damage.",
+      "needs": [
+        "fabric-language-kotlin"
+      ],
+      "managed_files": [
+        {
+          "path": "config/ledger.toml",
+          "format": "toml-v1",
+          "content": {
+            "database": {
+              "autoPurgeDays": 30
+            }
+          },
+          "sha256": "3cd65ce87a94cc11bc08e8243316531fa0251b33005a7063453f8c3da96b6466"
+        }
+      ]
+    },
     "graves": {
       "name": "Universal Graves",
       "version": "3.13.0",
@@ -464,6 +501,7 @@
       "mods": {
         "flan": true,
         "sit": true,
+        "ledger": true,
         "lithium": false,
         "fallingtree": false,
         "essential-commands": false,
@@ -492,6 +530,7 @@
       "mods": {
         "flan": true,
         "worldedit": true,
+        "ledger": true,
         "lithium": false,
         "essential-commands": false,
         "spark": false,
