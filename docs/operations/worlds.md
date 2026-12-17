@@ -10,13 +10,13 @@ Status: the first Deploy ran on 2026-11-11 (Deploy runs 42983546750 and 42985094
 
 - **`base`** is the server properties the worlds share (the port, the allowlist switches, `max-players`, and so on).
 - **`loaders`** is what each loader's server holds. `fabric` has Fabric's server launcher (the `jar` Crafty launches), Fabric API, and Geyser and Floodgate for Fabric. `neoforge` has NeoForge's starter jar (the `jar` Crafty launches), NeoForge's installer, and Geyser and Floodgate for NeoForge. Each also has Geyser's approved configuration, under that loader's own folder in `config/`.
-- **`mods`** is the catalog. A mod is a Fabric or NeoForge mod with an id, a `name`, a `version`, the `loaders` it runs on, a jar `path` under `mods/`, a `url`, a `sha256`, a `summary` for the mods page, and optionally `managed_files`: configuration the adapter writes at each start while the mod is on, and `needs`: the ids of library mods in the catalog that must load with it. A start puts a needed library on with the mod and takes it off with the last mod that needs it. A library is listed by no world, so the mods page does not show it. A managed file a mod wrote stays in place when the mod is off.
+- **`mods`** is the catalog. A mod is a Fabric or NeoForge mod with an id, a `name`, a `version`, the `loaders` it runs on, a jar `path` under `mods/`, a `url`, a `sha256`, a `summary` for the mods page, and optionally `managed_files`: configuration the adapter writes at each start while the mod is on, and `needs`: the ids of library mods in the catalog that must load with it. A start puts a needed library on with the mod and takes it off with the last mod that needs it. A library is listed by no world, so the mods page does not show it. Managed files can be canonical JSON, Java properties or TOML. They stay in place when the mod is off.
 - **`worlds`** is an ordered list. Its order is the display order, and the first world is the one a request that names no world means. Each world has an `id`, a `name`, its `loader`, `server_properties` of its own (`level-name`, `gamemode`, `motd`), and `mods`: each catalog id the world may run, with `true` or `false` for its default. A world may list only mods that run on its loader.
 
 | World | Loader | Game mode | Mods on by default |
 | --- | --- | --- | --- |
-| `survival` | Fabric | survival | Flan, Sit |
-| `creative` | Fabric | creative, forced | Flan, WorldEdit |
+| `survival` | Fabric | survival | Flan, Sit, Ledger |
+| `creative` | Fabric | creative, forced | Flan, WorldEdit, Ledger |
 | `adventure` | NeoForge | survival | Flan |
 
 Every world lists every mod that has a build for its loader, so a `minecraft-admin` Member can switch any of them on. Apart from the defaults above, each is off until switched on. Flan has a build for each loader, so the catalog holds it twice: `flan` for the Fabric worlds and `flan-neoforge` for `adventure`.
@@ -26,6 +26,7 @@ Every world lists every mod that has a build for its loader, so a `minecraft-adm
 | Flan | Claim land with a golden hoe | all three |
 | WorldEdit | Bulk building tools for players in creative mode | all three |
 | Sit | Sit on stairs with a click | all three |
+| [Ledger](#undo-one-players-damage) | Records block changes so an operator can undo one player's damage | `survival`, `creative` |
 | Lithium | Speeds up the server without changing how the game plays | all three |
 | spark | Shows what is slowing the server down (`/spark`) | all three |
 | Chunky | Builds the map ahead of time (`/chunky`) | all three |
@@ -41,7 +42,7 @@ Every world lists every mod that has a build for its loader, so a `minecraft-adm
 
 When a mod joins the catalog, list it for every world whose loader it runs on.
 
-Healing Campfire, No Hostiles Around Campfire, Replanting Crops, Starter Kit and Zombie Proof Doors need the Collective library, which the catalog holds with Polymer as `collective` and `polymer`.
+Healing Campfire, No Hostiles Around Campfire, Replanting Crops, Starter Kit and Zombie Proof Doors need Collective (`collective`). Universal Graves needs Polymer (`polymer`). Ledger needs Fabric Language Kotlin (`fabric-language-kotlin`).
 
 Lithium, spark and Chunky have a jar for each loader, so each is in the catalog twice, like Flan.
 
@@ -50,6 +51,21 @@ Lithium, spark and Chunky have a jar for each loader, so each is in the catalog 
 World and mod ids match `^[a-z][a-z0-9-]{0,31}$`, because they travel unquoted in the commands the Launcher sends. A world may not set `server-port`, `online-mode`, `white-list`, `enforce-whitelist`, `enable-rcon` or `enable-query`. The adapter refuses a manifest that breaks these rules, and the Launcher refuses to start up unless the manifest's world ids are exactly the worlds OpenTofu gave it.
 
 Only a mod a world lists can be switched on for it. The mods list the Launcher answers carries each mod's `source`, its page on Modrinth, which the Launcher works out from the pinned `url`; the site links the mod's name to it. A Member with the site's `minecraft-admin` grant switches mods on the site; an operator can use the [Server control workflow](cloud-controls.md#the-server-control-workflow) or `task server:mod-on` and `task server:mod-off`. The Launcher keeps only the switches that differ from the defaults, in `/<resource_prefix>/launcher/mods`, and a switch applies at that world's next start. At that start the adapter downloads and checks any jar it lacks, writes the managed files of the mods that are on, and removes every other jar directly in `mods/`. A mod's own configuration under `config/` and its data in the world folder stay, so switching a mod back on brings its data back.
+
+## Undo one player's damage
+
+Join `survival` or `creative` as an operator of that world. You must be in game to see the preview. On `adventure`, NeoForge cannot run Ledger, so use a [whole-world restore](crafty.md#recover-from-an-archive).
+
+1. Stand by the damage. Run `/ledger inspect` and left-click a block or right-click a face to see its history. Finish with `/ledger inspect off`.
+2. Search nearby with `/ledger search after:1h range:10`. This covers the last hour within 10 blocks of you. Check the source, action and time. TNT or lava can appear as `@tnt` or `@lava` instead of a player.
+3. For blocks a player broke, replace `<player>` with the name in the results. Run `/ledger preview rollback source:<player> after:1h range:10 action:block-break`. For other damage, match the source and action in the results. Keep the time and range small, especially for a shared source like `@tnt` that can include other explosions.
+4. Check the build and the work around it. If anything else would change, run `/ledger preview cancel` and narrow the search. If the preview fixes only the damage, run `/ledger preview apply`. Check that the missing blocks are back and nearby work is untouched.
+
+Ledger can undo only changes it logged since it first ran on that world. It purges entries older than 30 days.
+
+The record of who placed or broke each block is player data. Keep it on the host and in the world's archives. Each archive includes the world folder's `ledger.sqlite`, so older archives can still hold entries that Ledger has purged. Switching Ledger off removes both jars at the next start and keeps the database and `config/ledger.toml`.
+
+No Ledger rollback has been run on a live world yet.
 
 ## Mod profiles
 
@@ -107,7 +123,7 @@ A mod is added by pull request. Nothing reaches a world that is not pinned here.
 2. **Find the pin.** Use the exact release file's HTTPS URL, with no query string and no `latest` in the path, on one of the download hosts the adapter allows: `github.com`, `cdn.modrinth.com`, `download.geysermc.org`, `meta.fabricmc.net` or `maven.neoforged.net`. For a mod Modrinth hosts, run the **Pins** workflow by hand with `modrinth_version` set to the version's eight-character id. It prints the file's URL, its name and the SHA-256 of the file as downloaded, after checking the download against the SHA-512 Modrinth publishes. For a GitHub release, download the jar once and take its SHA-256 (`sha256sum <file>`).
 3. **Add it to `mods`** in `server.json` under a new id, with its `name`, `version`, `loaders` (`fabric`, `neoforge` or both), `path` (`mods/<file>.jar`), `url`, `sha256`, and a one-sentence `summary` of what the mod does, which the mods page shows. If Modrinth lists a required dependency other than Fabric API, add that library to the catalog too and name it in the mod's `needs`.
 4. **List it under the worlds that may run it**, in each world's `mods`, with `true` to have it on by default or `false` to leave it for a Member to switch on.
-5. **Give it managed files only if it needs them.** A managed file is canonical JSON (`"format": "canonical-json-v1"`), which is also valid YAML, or Java properties (`"format": "properties-v1"`: one `key=value` line per key), with the SHA-256 of its rendered bytes. The adapter refuses a manifest whose checksum does not match.
+5. **Give it managed files only if it needs them.** Set `format` to `canonical-json-v1` for JSON (also valid YAML), `properties-v1` for Java properties (`key=value`) or `toml-v1` for TOML. For TOML, give `content` one or more nonempty tables of integers or booleans. Table names and keys use only `A-Z`, `a-z`, `0-9`, `_` and `-`. The adapter sorts tables and keys and writes `[table]` and `key = value` lines with a final newline. Pin the SHA-256 of the rendered bytes. The adapter refuses a manifest whose checksum does not match.
 6. **Change the `revision`** string, run `.tools/bin/task check`, and open the pull request. `task check` is offline and can only tell that a pin is well formed. The Pins workflow runs on the pull request, downloads every pinned file and fails on a SHA-256 that does not match. Do not merge with it red.
 7. **Deploy** after the merge, with every world stopped ([cloud controls](cloud-controls.md#deploys)). The plan shows the Launcher functions' new package and nothing about a host. The mod reaches each world that lists it at that world's next start.
 
