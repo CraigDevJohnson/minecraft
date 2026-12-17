@@ -202,6 +202,12 @@ class UpstreamTests(unittest.TestCase):
         self.assertIn("ERROR aws-cli the release feed covers AWS CLI v2 only", output)
         self.assertFalse(any("aws/aws-cli" in url for url in self.calls))
 
+    def test_the_scanner_pin_may_be_on_any_major(self):
+        (self.root / "scripts/scan_go.sh").write_text("version=1.9.0 # govulncheck\n")
+        self.versions = ["2.9.8", "1.9.3", "1.10.0"]
+        self.assertIn("UPDATE govulncheck pinned 1.9.0, latest on this line 1.9.3, newer line 2.9.8",
+                      self.report("--tools-only", status=1))
+
     def test_tofu_file_is_required_and_must_agree(self):
         path = self.root / ".opentofu-version"
         path.unlink()

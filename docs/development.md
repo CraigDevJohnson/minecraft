@@ -36,7 +36,7 @@ Run `python3 scripts/check_upstream.py` for both version reports, or add `--go-o
 
 A newer stable patch on the pinned major and minor fails the check. For example, with `1.12.6` pinned, `1.12.13` needs review even when `1.13.11` is available. A newer minor or major alone is informational. If the feed lists no release on the pinned line, the report shows `INFO`. Check the pin for a typo.
 
-A missing pin, incomplete feed or failed request makes the report fail. The public endpoints can rate-limit requests. Retry later if the report shows HTTP 429. This check compares version labels. It does not verify artifact contents. When adding a new tool or Lambda, include it in [the release check](../scripts/check_upstream.py). The AWS CLI feed covers v2 tags only.
+A missing pin, incomplete feed or failed request makes the report fail. The public endpoints can rate-limit requests. Retry later if the report shows HTTP 429. This check compares version labels. It does not verify artifact contents. When adding a new tool or Lambda, include it in [the release check](../scripts/check_upstream.py). Add a new Lambda to [the vulnerability scan](../scripts/scan_go.sh) too. The AWS CLI feed covers v2 tags only.
 
 Review updates in a separate PR. Keep download checksums and duplicate pins in sync. Changing the AWS CLI installer [replaces every world host](operations/worlds.md), so plan that change with all worlds stopped.
 

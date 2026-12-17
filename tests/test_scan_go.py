@@ -23,7 +23,7 @@ class ScanGoTests(unittest.TestCase):
         for name in ("scripts", "bin", "lambda/launcher", "lambda/idlestop"):
             (self.root / name).mkdir(parents=True)
         shutil.copy(ROOT / "scripts/scan_go.sh", self.root / "scripts")
-        (self.root / "scripts/check_upstream.py").write_text("print('newest patch', flush=True)\nraise SystemExit(1)\n")
+        (self.root / "scripts/check_upstream.py").write_text("import sys\nprint('newest patch', *sys.argv[1:], flush=True)\nraise SystemExit(1)\n")
         (self.root / "bin/go").write_text(GO)
         (self.root / "bin/go").chmod(0o755)
         self.pin("launcher", "toolchain go1.26.4 // why\n")
@@ -38,12 +38,14 @@ class ScanGoTests(unittest.TestCase):
         env = {**os.environ, "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}", "CALLS": str(calls),
                "FINDINGS": findings, "GOTOOLCHAIN": "local"}
         result = subprocess.run([self.root / "scripts/scan_go.sh"], env=env, capture_output=True, text=True)
-        return result, [line.split()[:2] for line in calls.read_text().splitlines()]
+        return result, [line.split() for line in calls.read_text().splitlines()]
 
     def test_each_module_is_scanned_with_the_go_its_own_file_pins(self):
         result, calls = self.scan()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, [["launcher", "go1.26.4"], ["idlestop", "go1.25.9"]])
+        self.assertEqual([call[:2] for call in calls], [["launcher", "go1.26.4"], ["idlestop", "go1.25.9"]])
+        for call in calls:
+            self.assertRegex(" ".join(call[2:]), r"^run golang\.org/x/vuln/cmd/govulncheck@v\d+\.\d+\.\d+ \./\.\.\.$")
         self.assertIn("lambda/launcher, go1.26.4 from go.mod", result.stdout)
         self.assertNotIn("newest patch", result.stdout)
 
@@ -53,14 +55,14 @@ class ScanGoTests(unittest.TestCase):
                 result, calls = self.scan(findings=module)
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(len(calls), 2)
-                self.assertTrue(result.stdout.endswith("newest patch\n"), result.stdout)
+                self.assertTrue(result.stdout.endswith("newest patch --go-only\n"), result.stdout)
 
     def test_a_module_without_a_pin_fails_instead_of_using_another_go(self):
         self.pin("launcher", "")
         result, calls = self.scan()
         self.assertEqual(result.returncode, 1)
         self.assertIn("lambda/launcher/go.mod has no toolchain directive", result.stderr)
-        self.assertEqual(calls, [["idlestop", "go1.25.9"]])
+        self.assertEqual([call[:2] for call in calls], [["idlestop", "go1.25.9"]])
 
 
 if __name__ == "__main__":
