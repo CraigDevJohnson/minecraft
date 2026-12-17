@@ -2296,16 +2296,18 @@ class ContentTests(unittest.TestCase):
         code, _, api, host = self.cli_start("--mods=")
         self.assertEqual((code, self.plugins()), (0, base))
         self.assertEqual([call for call in host.calls if call[0] == "fetch"], [])
+        config = self.server / "config" / "ledger.toml"
+        self.assertFalse(config.exists())
         code, _, api, host = self.cli_start()
         without_ledger = [*base, "sit-2.0.0.jar", "flan-26.3-1.12.8.b-fabric.jar"]
         self.assertEqual((code, self.plugins()), (0, sorted([*without_ledger, "ledger.jar", "fabric-language-kotlin.jar"])))
-        config = self.server / "config" / "ledger.toml"
         self.assertEqual(config.read_bytes(), b"[database]\nautoPurgeDays = 30\n")
         database = self.server / "survival" / "ledger.sqlite"
         database.write_bytes(b"history")
+        config.write_bytes(b"edited\n")
         code, _, api, host = self.cli_start("--mods=flan,sit")
         self.assertEqual((code, self.plugins()), (0, sorted(without_ledger)))
-        self.assertEqual(config.read_bytes(), b"[database]\nautoPurgeDays = 30\n")
+        self.assertEqual(config.read_bytes(), b"edited\n")
         self.assertEqual(database.read_bytes(), b"history")
 
     def test_the_cli_start_refuses_a_mod_or_a_world_the_manifest_does_not_list_before_anything_changes(self):
@@ -3744,6 +3746,10 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual({world["id"]: sorted(name for name, default in world["mods"].items() if default) for world in manifest["worlds"]},
                          {"survival": ["flan", "ledger", "sit"], "creative": ["flan", "ledger", "worldedit"],
                           "adventure": ["flan-neoforge"]})
+        libraries = {need for mod in manifest["mods"].values() for need in mod.get("needs", [])}
+        self.assertEqual(libraries, {"collective", "fabric-language-kotlin", "polymer"})
+        for world in manifest["worlds"]:
+            self.assertTrue(libraries.isdisjoint(world["mods"]), world["id"])
         # Multiverse left with the worlds' own hosts.
         self.assertFalse([path for path in (mod["path"] for mod in manifest["mods"].values()) if "multiverse" in path.lower()])
 
@@ -3764,8 +3770,9 @@ class ManifestTests(unittest.TestCase):
                                                          "force-gamemode": True, "motd": "Creative"})
         self.assertEqual(creative["crafty"], manifest["crafty"])
         # The mods named replace the defaults, and none leaves the base alone.
-        self.assertEqual([artifact["name"] for artifact in crafty.world_content(manifest, "creative", ["flan"])["artifacts"]],
-                         [*loader, "flan"])
+        only_flan = crafty.world_content(manifest, "creative", ["flan"])
+        self.assertEqual([artifact["name"] for artifact in only_flan["artifacts"]], [*loader, "flan"])
+        self.assertEqual([item["path"] for item in only_flan["managed_files"]], [GEYSER_CONFIG, "config/flan/flan_config.json"])
         # A library a mod needs goes on with it, once, and leaves with the last mod that needs it.
         self.assertEqual([artifact["name"] for artifact in crafty.world_content(manifest, "survival", ["healing-campfire", "starter-kit"])["artifacts"]],
                          [*loader, "collective", "healing-campfire", "starter-kit"])
@@ -3845,7 +3852,9 @@ class ManifestTests(unittest.TestCase):
 
     def test_toml_requires_nonempty_tables_with_simple_names_and_integer_or_boolean_values(self):
         for tables in ({}, [], {"log": {}}, {"log": [1]}, {"a.b": {"n": 1}}, {"log": {"bad key": 1}},
-                       {"log": {"n": "1"}}, {"log": {"n": 1.5}}, {"log": {"n": None}}, {"log": {"n": {"x": 1}}}):
+                       {"log": {"n": "1"}}, {"log": {"n": 1.5}}, {"log": {"n": None}}, {"log": {"n": {"x": 1}}},
+                       {"": {"n": 1}}, {"log": {"": 1}}, {"log\n": {"n": 1}}, {"log": {"n\n": 1}},
+                       {"log": {"n": 1 << 63}}, {"log": {"n": (-1 << 63) - 1}}):
             with self.subTest(tables=tables), self.assertRaisesRegex(ValueError, "cannot be written"):
                 content.verified_managed_file_bytes({"format": "toml-v1", "content": tables})
 

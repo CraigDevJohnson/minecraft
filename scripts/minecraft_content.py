@@ -54,8 +54,8 @@ def _managed_file_bytes(managed: dict) -> bytes:
                 raise ValueError("a TOML table needs a simple name and at least one setting")
             lines.append(f"[{table}]\n")
             for key, value in sorted(settings.items()):
-                if not name.fullmatch(key) or not isinstance(value, (bool, int)):
-                    raise ValueError("a TOML setting needs a simple key and a boolean or integer value")
+                if not name.fullmatch(key) or not isinstance(value, (bool, int)) or not -1 << 63 <= value < 1 << 63:
+                    raise ValueError("a TOML setting needs a simple key and a boolean or 64-bit integer value")
                 text = str(value).lower() if isinstance(value, bool) else str(value)
                 lines.append(f"{key} = {text}\n")
         return "".join(lines).encode()
