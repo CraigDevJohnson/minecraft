@@ -955,6 +955,9 @@ def cmd_cli(args: argparse.Namespace) -> int:
             bad_prop_rejected = True
         record_check("properties-v1-rejects-invalid-key", bad_prop_rejected)
 
+        toml_bytes = minecraft_content._managed_file_bytes({"format": "toml-v1", "content": {"database": {"autoPurgeDays": 30}}})
+        record_check("toml-v1-canonical-bytes", toml_bytes == b"[database]\nautoPurgeDays = 30\n", toml_bytes.decode("utf-8"))
+
         json_bytes = minecraft_content._managed_file_bytes({"format": "canonical-json-v1", "content": {"b": 1, "a": True}})
         record_check("canonical-json-v1-bytes", json_bytes == b'{"a":true,"b":1}\n', json_bytes.decode("utf-8"))
 

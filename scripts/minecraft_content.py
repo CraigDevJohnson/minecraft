@@ -41,7 +41,24 @@ def _approved_geyser(config_version: int, *, dual_transport: bool = False, webrt
 
 def _managed_file_bytes(managed: dict) -> bytes:
     """canonical-json-v1: sorted keys, compact UTF-8 JSON, and one final LF. properties-v1, for a mod that reads
-    Java properties: one key=value line per key, sorted, with true and false for booleans."""
+    Java properties: one key=value line per key, sorted, with true and false for booleans.
+    toml-v1: sorted tables of sorted integer or boolean settings."""
+    if managed.get("format") == "toml-v1":
+        tables = managed.get("content")
+        if not isinstance(tables, dict) or not tables:
+            raise ValueError("a TOML file needs at least one table")
+        name = re.compile(r"[A-Za-z0-9_-]+")
+        lines = []
+        for table, settings in sorted(tables.items()):
+            if not name.fullmatch(table) or not isinstance(settings, dict) or not settings:
+                raise ValueError("a TOML table needs a simple name and at least one setting")
+            lines.append(f"[{table}]\n")
+            for key, value in sorted(settings.items()):
+                if not name.fullmatch(key) or not isinstance(value, (bool, int)):
+                    raise ValueError("a TOML setting needs a simple key and a boolean or integer value")
+                text = str(value).lower() if isinstance(value, bool) else str(value)
+                lines.append(f"{key} = {text}\n")
+        return "".join(lines).encode()
     if managed.get("format") == "properties-v1":
         lines = []
         for key, value in sorted(managed["content"].items()):

@@ -3823,6 +3823,21 @@ class ManifestTests(unittest.TestCase):
             repin(geyser)
         self.refused(raknet, "the same Bedrock transport")
 
+    def test_toml_sorts_tables_and_keys_and_checks_the_rendered_bytes(self):
+        expected = b"[database]\nautoPurgeDays = 30\n[log_2]\nblocks = true\nlog-items = false\n"
+        managed = {"format": "toml-v1", "sha256": hashlib.sha256(expected).hexdigest(),
+                   "content": {"log_2": {"log-items": False, "blocks": True}, "database": {"autoPurgeDays": 30}}}
+        self.assertEqual(content.verified_managed_file_bytes(managed), expected)
+        managed["content"]["database"]["autoPurgeDays"] = -1
+        with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+            content.verified_managed_file_bytes(managed)
+
+    def test_toml_requires_nonempty_tables_with_simple_names_and_integer_or_boolean_values(self):
+        for tables in ({}, [], {"log": {}}, {"log": [1]}, {"a.b": {"n": 1}}, {"log": {"bad key": 1}},
+                       {"log": {"n": "1"}}, {"log": {"n": 1.5}}, {"log": {"n": None}}, {"log": {"n": {"x": 1}}}):
+            with self.subTest(tables=tables), self.assertRaisesRegex(ValueError, "cannot be written"):
+                content.verified_managed_file_bytes({"format": "toml-v1", "content": tables})
+
     def test_a_properties_file_holds_simple_pairs(self):
         managed = {"format": "properties-v1", "content": {"use-in-creative": True, "max-radius": 64, "name": "a b"}}
         self.assertEqual(crafty._managed_file_bytes(managed), b"max-radius=64\nname=a b\nuse-in-creative=true\n")
