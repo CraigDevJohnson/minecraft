@@ -32,8 +32,8 @@ import xml.sax.saxutils as xmlutils
 
 WORLDS_ORDER = ("survival", "creative", "adventure")
 DEFAULT_WORLD_MODS = {
-    "survival": ["flan", "sit"],
-    "creative": ["flan", "worldedit"],
+    "survival": ["flan", "ledger", "sit"],
+    "creative": ["flan", "ledger", "worldedit"],
     "adventure": ["flan-neoforge"],
 }
 ALLOWED_EXTERNAL_HOSTS = {
