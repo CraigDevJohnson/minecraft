@@ -21,24 +21,16 @@ import (
 	"github.com/aws/smithy-go"
 )
 
-// The family goals read two answers of a world from the readings its stops store beside their archives
-// (docs/adr/0012-family-goals-read-world-totals.md): the world's counters at the newest confirmed stop, and each
-// player's positive contribution to one counter since the stop a goal began at. A reading holds only the five
-// counters of each player under a digest of the player's server identity; names come from the allowlist of record.
-// The function reads these objects only, by keys built here from a world and a stamp, and no archive.
 const (
-	readingSchema = 1
-	// readingBodyLimit bounds one reading, which the adapter keeps under 200 KiB.
-	readingBodyLimit  = 1 << 20
-	maxReadingPlayers = 1024
-	// maxGoalSpan is how long a reading lives in S3 (infra/storage.tf), so a goal cannot reach past its baseline.
-	maxGoalSpan   = 120 * 24 * time.Hour
-	totalsTimeout = 5 * time.Second
+	readingSchema     = 1
+	readingBodyLimit  = 200 << 10
+	maxReadingPlayers = 512
+	maxGoalSpan       = 120 * 24 * time.Hour
+	totalsTimeout     = 5 * time.Second
 	// safeInteger is the largest count the site can hold exactly.
 	safeInteger = 1<<53 - 1
 	stampLayout = "20060102T150405Z"
-	// totalsTime is the one way a time travels in these routes: UTC, to the second.
-	totalsTime = "2006-01-02T15:04:05Z"
+	totalsTime  = "2006-01-02T15:04:05Z"
 )
 
 var (
@@ -119,16 +111,14 @@ type PlayerScore struct {
 	Rank    int    `json:"rank"`
 }
 
-// reading is one stop's object, decoded and checked: its time and each player's counters under the player's digest.
 type reading struct {
 	takenAt time.Time
 	players map[string]CounterSet
 }
 
-// errReadingAbsent is the one failure of reading an object that is not a fault: there is no such reading.
 var errReadingAbsent = errors.New("no such reading")
 
-// readingDigest is what a reading holds in place of a player's UUID, as the host adapter computes it.
+// See ADR 0012 and reading_digest in scripts/minecraft_crafty.py.
 func readingDigest(world, uuid string) string {
 	sum := sha256.Sum256([]byte("minecraft-reading:v1:" + world + ":" + uuid))
 	return hex.EncodeToString(sum[:])
@@ -138,16 +128,25 @@ func readingKey(world string, stamp time.Time) string {
 	return "instances/" + world + "/readings/" + stamp.UTC().Format(stampLayout) + ".json"
 }
 
-// readReading fetches and checks the reading stored at stamp, which must be the one object the key names and
-// must say it is that world's, taken at that stamp.
-func (w *Worlds) readReading(ctx context.Context, world string, stamp time.Time) (reading, error) {
-	output, err := w.S3.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(w.BackupBucket), Key: aws.String(readingKey(world, stamp))})
+func (w *Worlds) readingAt(ctx context.Context, world string, stamp time.Time) (reading, error) {
+	key := readingKey(world, stamp)
+	output, err := w.S3.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(w.BackupBucket), Key: aws.String(key)})
 	if err != nil {
 		var refused smithy.APIError
-		// S3 answers a missing object with AccessDenied when the caller may not list the bucket, as this function
-		// may not (infra/launcher.tf): an object it cannot read is as absent as one that is not there.
-		if errors.As(err, &refused) && slices.Contains([]string{"NoSuchKey", "NotFound", "AccessDenied"}, refused.ErrorCode()) {
-			return reading{}, fmt.Errorf("%w (S3 %s)", errReadingAbsent, refused.ErrorCode())
+		if errors.As(err, &refused) {
+			switch refused.ErrorCode() {
+			case "NoSuchKey", "NotFound":
+				return reading{}, errReadingAbsent
+			case "AccessDenied":
+				// S3 can return 403 for a missing key with prefix-scoped ListBucket.
+				// Only a successful empty listing proves that the reading is absent.
+				listing, listErr := w.S3.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+					Bucket: aws.String(w.BackupBucket), Prefix: aws.String(key), MaxKeys: aws.Int32(1),
+				})
+				if listErr == nil && !aws.ToBool(listing.IsTruncated) && len(listing.Contents) == 0 {
+					return reading{}, errReadingAbsent
+				}
+			}
 		}
 		return reading{}, fmt.Errorf("read the reading: %w", err)
 	}
@@ -162,14 +161,12 @@ func (w *Worlds) readReading(ctx context.Context, world string, stamp time.Time)
 	return decodeReading(body, world, stamp)
 }
 
-// decodeReading accepts only the reading the host adapter writes: its schema, this world, this stamp, the five
-// counters of every player as counts the site can hold, and nothing else.
 func decodeReading(body []byte, world string, stamp time.Time) (reading, error) {
 	var raw struct {
-		Schema  int                         `json:"schema"`
-		World   string                      `json:"world"`
-		TakenAt string                      `json:"taken_at"`
-		Players map[string]map[string]int64 `json:"players"`
+		Schema  int                          `json:"schema"`
+		World   string                       `json:"world"`
+		TakenAt string                       `json:"taken_at"`
+		Players map[string]map[string]*int64 `json:"players"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
@@ -191,19 +188,18 @@ func decodeReading(body []byte, world string, stamp time.Time) (reading, error) 
 		}
 		var set CounterSet
 		for _, name := range counterNames {
-			count, ok := counts[name]
-			if !ok || count < 0 || count > safeInteger {
+			count := counts[name]
+			if count == nil || *count < 0 || *count > safeInteger {
 				return reading{}, errors.New("the reading holds a faulty count")
 			}
-			*set.field(name) = count
+			*set.field(name) = *count
 		}
 		players[digest] = set
 	}
 	return reading{takenAt: takenAt, players: players}, nil
 }
 
-// confirmedStops answers the stamps of a world's confirmed ordinary stops, oldest first: the archives of its
-// listing that have their checksum beside them, as a restore offers them, which a failed stop never leaves.
+// An ordinary archive and its checksum establish the stop even when its optional reading failed.
 func (w *Worlds) confirmedStops(ctx context.Context, launcher *Launcher) ([]time.Time, error) {
 	pairs, err := w.listArchives(ctx, launcher.restoreKey(""), "")
 	if err != nil {
@@ -223,7 +219,6 @@ func (w *Worlds) confirmedStops(ctx context.Context, launcher *Launcher) ([]time
 	return stops, nil
 }
 
-// unconfirmed wraps what could not be confirmed, so the caller answers 502 without exposing it.
 func unconfirmed(err error) error {
 	return fmt.Errorf("%w: %w", ErrTotalsUnconfirmed, err)
 }
@@ -244,7 +239,7 @@ func (w *Worlds) Totals(ctx context.Context, world string) (Totals, error) {
 	if len(stops) == 0 {
 		return Totals{}, fmt.Errorf("%w: the world has no confirmed stop", ErrNoTotals)
 	}
-	newest, err := w.readReading(ctx, world, stops[len(stops)-1])
+	newest, err := w.readingAt(ctx, world, stops[len(stops)-1])
 	switch {
 	case errors.Is(err, errReadingAbsent):
 		return Totals{}, fmt.Errorf("%w: %w", ErrNoTotals, err)
@@ -288,7 +283,6 @@ func (w *Worlds) Contributions(ctx context.Context, query ContributionQuery) (Co
 	if err != nil {
 		return Contributions{}, unconfirmed(err)
 	}
-	// The newest confirmed stop before the cutoff is the sample, whether or not its reading arrived.
 	at := -1
 	for i, stop := range stops {
 		if stop.Before(query.Before) {
@@ -298,7 +292,7 @@ func (w *Worlds) Contributions(ctx context.Context, query ContributionQuery) (Co
 	if at < 0 || stops[at].Before(query.Start) {
 		return Contributions{}, unconfirmed(errors.New("no confirmed stop between the baseline and the cutoff"))
 	}
-	start, err := w.readReading(ctx, query.World, query.Start)
+	start, err := w.readingAt(ctx, query.World, query.Start)
 	switch {
 	case errors.Is(err, errReadingAbsent):
 		return Contributions{}, fmt.Errorf("%w: the baseline: %w", ErrNoTotals, err)
@@ -307,7 +301,7 @@ func (w *Worlds) Contributions(ctx context.Context, query ContributionQuery) (Co
 	}
 	latest := start
 	if !stops[at].Equal(query.Start) {
-		if latest, err = w.readReading(ctx, query.World, stops[at]); err != nil {
+		if latest, err = w.readingAt(ctx, query.World, stops[at]); err != nil {
 			return Contributions{}, unconfirmed(fmt.Errorf("the sample: %w", err))
 		}
 	}
@@ -336,19 +330,22 @@ func (w *Worlds) Contributions(ctx context.Context, query ContributionQuery) (Co
 	return answer, nil
 }
 
-// leaderboard ranks the listed players among those who contributed: by score, then case-insensitive name, then
-// edition. Someone no longer on the allowlist, or never on it, has a score in the total and no row.
 func (w *Worlds) leaderboard(ctx context.Context, world string, scores map[string]int64) ([]PlayerScore, error) {
 	var list []Listed
 	if err := w.read(ctx, w.AllowlistParameter, "allowlist", &list); err != nil {
 		return nil, err
 	}
+	if list == nil {
+		return nil, errors.New("allowlist is not a list")
+	}
 	rows := []PlayerScore{}
+	seen := make(map[string]bool, len(list))
 	for _, entry := range list {
 		uuid := strings.ToLower(entry.UUID)
-		if !canonicalUUID.MatchString(uuid) {
-			continue
+		if !canonicalUUID.MatchString(uuid) || seen[uuid] || validatePlayerName(entry.Edition, entry.Name) != nil {
+			return nil, errors.New("unconfirmed player identity")
 		}
+		seen[uuid] = true
 		if score := scores[readingDigest(world, uuid)]; score > 0 {
 			rows = append(rows, PlayerScore{Edition: entry.Edition, Name: entry.Name, Score: score})
 		}
@@ -370,15 +367,11 @@ func (w *Worlds) leaderboard(ctx context.Context, world string, scores map[strin
 	return rows, nil
 }
 
-// totalsRequest is a valid GET /server/totals: a world, and a goal's query when it asked for one.
 type totalsRequest struct {
 	world string
 	goal  *ContributionQuery
 }
 
-// parseTotalsQuery accepts exactly the shapes of the two reads: ?world=<id>, or all of world, counter, start,
-// before and leaderboard. Anything else, a repeated field, a time that is not UTC to the second, a cutoff not after
-// the start or further than a reading lives, and a malformed query are refused.
 func parseTotalsQuery(raw string) (totalsRequest, bool) {
 	values, err := url.ParseQuery(raw)
 	if err != nil {

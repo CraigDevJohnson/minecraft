@@ -108,8 +108,7 @@ func (m *Manifest) world(id string) (World, bool) {
 	return World{}, false
 }
 
-// BackupS3 is what the function asks of the backup bucket: a listing of a world's archives, and a goal reading by
-// its key. It never reads an archive.
+// BackupS3 lists backup metadata and retrieves goal readings.
 type BackupS3 interface {
 	s3.ListObjectsV2APIClient
 	GetObject(ctx context.Context, input *s3.GetObjectInput, options ...func(*s3.Options)) (*s3.GetObjectOutput, error)
@@ -132,9 +131,8 @@ type Worlds struct {
 	ModsParameter      string
 	AllowlistParameter string
 	OperatorsParameter string
-	// S3 lists each world's archives in BackupBucket and reads the goal readings its stops store there.
-	S3           BackupS3
-	BackupBucket string
+	S3                 BackupS3
+	BackupBucket       string
 	// LookupPlayer resolves a Java name or Bedrock gamertag to the account the server knows.
 	LookupPlayer func(ctx context.Context, edition, name string) (Player, error)
 }

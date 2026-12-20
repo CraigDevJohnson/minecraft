@@ -1422,6 +1422,8 @@ def make_aws_handler(state: StandinState):
                             sha_key = arch["key"] + ".sha256"
                             if arch.get("sha256") and sha_key.startswith(prefix):
                                 all_objs.append({"key": sha_key, "size": 65, "last_modified": arch["last_modified"]})
+                    if prefix in state.readings:
+                        all_objs.append({"key": prefix, "size": len(state.readings[prefix]), "last_modified": iso_z(utc_now())})
                     all_objs.sort(key=lambda o: o["key"])
                     start_idx = int(token) if token.isdigit() else 0
                     page = all_objs[start_idx : start_idx + max_keys]
@@ -1479,9 +1481,6 @@ def make_aws_handler(state: StandinState):
                     return
 
                 if method == "GET" and key:
-                    # The launcher's role may read only a world's goal readings (infra/launcher.tf); any other key is
-                    # refused and recorded, so a run shows what the launcher asked for. S3 answers AccessDenied, not
-                    # NoSuchKey, for a missing key without bucket-wide ListBucket; the stand-in mirrors the policy.
                     key = urllib.parse.unquote(key)
                     if not re.fullmatch(r"instances/[a-z0-9-]+/readings/[0-9]{8}T[0-9]{6}Z\.json", key):
                         state.record("s3", "GetObject", key, 403, {"refused": True})

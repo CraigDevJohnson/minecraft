@@ -165,6 +165,16 @@ class OperatorRoleExampleTests(unittest.TestCase):
                 with self.subTest(source=path.name, action=action):
                     self.assertTrue(any(s["Effect"] == "Allow" and covers(s, action) for s in boundary))
 
+    def test_launcher_boundary_reads_only_goal_snapshots_in_its_account(self):
+        reads = [s for s in statements("launcher-boundary") if s["Effect"] == "Allow" and covers(s, "s3:GetObject")]
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(reads[0]["Condition"], {"StringEquals": {"s3:ResourceAccount": ACCOUNT}})
+        prefix = "arn:aws:s3:::example-prefix-backups/instances/survival/"
+        self.assertTrue(covers(reads[0], "s3:GetObject", prefix + "readings/20261221T010000Z.json"))
+        for suffix in ("crafty/20261221T010000Z.tar.gz", "crafty/keep/20261221T010000Z.tar.gz",
+                       "readings/other.json", "readings/20261221T010000Z.json.sha256"):
+            self.assertFalse(covers(reads[0], "s3:GetObject", prefix + suffix), suffix)
+
     def test_boundary_bucket_access_stays_in_the_deployment_account(self):
         bucket_statements = [s for s in self.boundary if any(a.startswith("s3:") for a in as_list(s["Action"]))]
         self.assertGreaterEqual(len(bucket_statements), 2)

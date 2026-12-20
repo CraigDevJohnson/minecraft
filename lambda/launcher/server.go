@@ -46,6 +46,7 @@ type Server struct {
 	// Operator reports whether the request came from an operator rather than a Lobby site: only an operator
 	// may force a stop. Nil admits nobody.
 	Operator func(*http.Request) bool
+	Site     func(*http.Request) bool
 
 	mu        sync.Mutex
 	lastKnown map[string]string
@@ -314,13 +315,14 @@ func (s *Server) archives(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// totals answers the family goals' two reads of a world: its counters at its newest confirmed stop, or with a
-// goal's query each player's positive contribution to one counter since the goal's baseline. The answer names no
-// one unless the leaderboard is asked for, and nothing logged names a player or carries a reading.
 func (s *Server) totals(w http.ResponseWriter, r *http.Request) {
 	request, ok := parseTotalsQuery(r.URL.RawQuery)
 	if !ok {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "bad_request"})
+		return
+	}
+	if request.goal != nil && request.goal.Leaderboard && (s.Site == nil || !s.Site(r)) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"code": "forbidden"})
 		return
 	}
 	var answer any
@@ -334,10 +336,10 @@ func (s *Server) totals(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, ErrUnknownWorld):
 		writeJSON(w, http.StatusConflict, map[string]string{"code": "unknown_world"})
 	case errors.Is(err, ErrNoTotals):
-		s.Log.Info("totals", "world", request.world, "outcome", "no_totals", "detail", err.Error())
+		s.Log.Info("totals", "world", request.world, "outcome", "no_totals")
 		writeJSON(w, http.StatusNotFound, map[string]string{"code": "no_totals"})
 	case err != nil:
-		s.Log.Error("totals", "world", request.world, "err", err)
+		s.Log.Error("totals", "world", request.world, "outcome", "totals_unconfirmed")
 		writeJSON(w, http.StatusBadGateway, map[string]string{"code": "totals_unconfirmed"})
 	default:
 		writeJSON(w, http.StatusOK, answer)

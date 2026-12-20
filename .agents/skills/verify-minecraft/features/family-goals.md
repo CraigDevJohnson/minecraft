@@ -11,7 +11,7 @@
 
 ## How to get to it (user POV)
 
-The Lobby's family goals page shows each goal's progress and, for players who opted in, the leaderboard. It calls this route with the site's signed role.
+The Minecraft Launcher shows a World's progress to Members with Minecraft access. When Minecraft Admin enables the leaderboard, these Members can see the current contributors' usernames and scores. The site signs the request.
 
 ## Driving it with control-minecraft
 
@@ -28,20 +28,25 @@ $C request GET "/server/totals?world=survival" --expect-status 404 --expect-json
 $C reading --stop 1 --seed-allowlist --step stop-1
 $C request GET "/server/totals?world=survival" --expect-status 200 --expect-json totals.diamond_ore=42 --step totals-stop-1
 $C reading --stop 2 --step stop-2
-$C request GET "/server/totals?$G&leaderboard=1" --expect-status 200 --expect-json total=12 --expect-json players.2.rank=3 --step leaderboard
+$C request GET "/server/totals?$G&leaderboard=1" --expect-status 403 --expect-json code=forbidden --step unsigned
+$C invoke GET "/server/totals?$G&leaderboard=1" --caller operator --expect-status 403 --expect-json code=forbidden --step operator
+$C invoke GET "/server/totals?$G&leaderboard=1" --caller site --expect-status 200 --expect-json total=12 --expect-json players.2.rank=3 --step leaderboard
 $C request GET "/server/totals?$G&leaderboard=0" --expect-status 200 --expect-json total=12 --step private
 $C invoke GET "/server/totals?world=survival" --caller site --expect-status 200 --expect-json totals.logs=125 --step function-url
 
 # 3. A later stop whose reading failed is never covered by an older one
 $C reading --stop 2 --stamp 20261222T050000Z --fail upload --step failed-upload    # prints one warning, no names
 $C request GET "/server/totals?world=survival" --expect-status 404 --expect-json code=no_totals --step newest-has-none
-$C request GET "/server/totals?$G&leaderboard=1" --expect-status 502 --expect-json code=totals_unconfirmed --step not-masked
+$C invoke GET "/server/totals?$G&leaderboard=1" --caller site --expect-status 502 --expect-json code=totals_unconfirmed --step not-masked
 $C reading --stop 1 --stamp 20261223T050000Z --fail stats --step unreadable-stats   # warning names no player
 
-# 4. A denied read is an absent reading
+# 4. Check a missing object, then a present one the role cannot read
 $C state s3 --fault reading-denied
-$C request GET "/server/totals?world=survival" --expect-status 404 --step denied
+$C request GET "/server/totals?world=survival" --expect-status 404 --expect-json code=no_totals --step confirmed-missing
+$C reading --stop 2 --stamp 20261224T050000Z --step confirmed-reading
+$C request GET "/server/totals?world=survival" --expect-status 502 --expect-json code=totals_unconfirmed --step denied
 $C state s3 --fault none
+$C request GET "/server/totals?world=survival" --expect-status 200 --expect-json totals.logs=125 --step readable
 ```
 
 Remove a player from the allowlist with `POST /__control/state` `{"ssm_param": {"name": "/minecraft/verify/allowlist", "value": "<json>"}}` and the same goal answer keeps its `total` and drops that player's row. `state show` lists the stored `readings` keys.

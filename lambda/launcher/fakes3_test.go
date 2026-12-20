@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"strings"
 	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -21,11 +22,9 @@ type fakeS3 struct {
 	missingToken bool
 	onList       func()
 	asked        []s3.ListObjectsV2Input
-	// objects answers GetObject by key; a key it lacks is NoSuchKey, or getErr's error when that is set. got lists
-	// every key asked for.
-	objects map[string][]byte
-	getErr  error
-	got     []string
+	objects      map[string][]byte
+	getErr       error
+	got          []string
 }
 
 func (f *fakeS3) GetObject(ctx context.Context, input *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
@@ -61,6 +60,12 @@ func (f *fakeS3) ListObjectsV2(_ context.Context, input *s3.ListObjectsV2Input, 
 		return nil, f.err
 	}
 	output := &s3.ListObjectsV2Output{IsTruncated: aws.Bool(f.missingToken)}
+	if key := aws.ToString(input.Prefix); strings.Contains(key, "/readings/") {
+		if _, found := f.objects[key]; found {
+			output.Contents = []s3types.Object{{Key: input.Prefix}}
+		}
+		return output, nil
+	}
 	if page < len(f.pages) {
 		output.Contents = f.pages[page]
 	}

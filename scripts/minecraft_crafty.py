@@ -78,15 +78,13 @@ KEEP_WEEKS = 4
 CRASH_CHECK_SECONDS = 30
 POLL_SECONDS = 5
 STORAGE_FIELDS = ("size_bytes", "available_bytes", "used_percent")
-# The goal reading each confirmed stop stores beside its archive (docs/adr/0012-family-goals-read-world-totals.md): the
-# counters it holds, and the most of the world's statistics it reads, for as long, before it gives up.
-READING_COUNTERS = ("diamond_ore", "logs", "mob_kills", "crafted", "ender_dragon")
 READING_PLAYERS = 512
+READING_BODY_LIMIT = 200 * 1024
 READING_ENTRIES = 4096
 READING_FILE_LIMIT = 1024 * 1024
 READING_BYTES = 16 * 1024 * 1024
-READING_READ_SECONDS = 20
-READING_UPLOAD_SECONDS = 15
+READING_READ_SECONDS = 3
+READING_UPLOAD_SECONDS = 4
 SAFE_INTEGER = 2**53 - 1
 STATS_FILE = re.compile(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.json", re.IGNORECASE)
 DIAMOND_ORES = ("minecraft:diamond_ore", "minecraft:deepslate_diamond_ore")
@@ -268,7 +266,7 @@ class Host:
 
     def store_reading(self, region: str, bucket: str, key: str, body: Path) -> None:
         """Create the goal reading's object, never replacing one, within a short limit of its own."""
-        command = ["aws", "--region", region, "--output", "json", "--no-cli-pager", "--cli-connect-timeout", "5",
+        command = ["aws", "--region", region, "--output", "json", "--no-cli-pager", "--cli-connect-timeout", "2",
                    "--cli-read-timeout", str(READING_UPLOAD_SECONDS), "s3api", "put-object", "--bucket", bucket, "--key", key,
                    "--body", str(body), "--content-type", "application/json", "--if-none-match", "*"]
         try:
@@ -1021,9 +1019,7 @@ class Adapter:
         return {"key": key, "sha256": digest}
 
     def record_reading(self, instance: str, server: dict, archive_key: str) -> None:
-        """Store the player counters of the world just archived as instances/<world>/readings/<archive stamp>.json,
-        the one object the family goals read. The step is optional: whatever goes wrong prints one warning that
-        names no player, and the stop, its archive and its backup record stay as they are."""
+        """Publish optional goal counters only after the backup succeeds (ADR 0012)."""
         backup = self.config["backup"]
         stamp = archive_key.rsplit("/", 1)[-1].removesuffix(".tar.gz")
         try:
@@ -1032,14 +1028,15 @@ class Adapter:
             taken_at = datetime.datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").strftime("%Y-%m-%dT%H:%M:%SZ")
             body = json.dumps({"schema": 1, "world": instance, "taken_at": taken_at, "players": players},
                               sort_keys=True, separators=(",", ":")).encode() + b"\n"
+            if len(body) > READING_BODY_LIMIT:
+                raise ReadingError("the goal reading is too large")
             staging = self.root / "crafty" / "staging"
             staging.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile("wb", dir=staging, suffix=".reading", delete=False) as output:
+            key = f"instances/{instance}/readings/{stamp}.json"
+            with tempfile.NamedTemporaryFile("wb", dir=staging, suffix=".reading") as output:
                 output.write(body)
-            try:
-                self.host.store_reading(backup["region"], backup["bucket"], f"instances/{instance}/readings/{stamp}.json", Path(output.name))
-            finally:
-                Path(output.name).unlink(missing_ok=True)
+                output.flush()
+                self.host.store_reading(backup["region"], backup["bucket"], key, Path(output.name))
         except ReadingError as exc:
             reason = str(exc)
         except (CraftyError, OSError):
@@ -1574,6 +1571,10 @@ class _ServerFolder:
             raise CraftyError(f"{path} in the server folder is not reached through plain folders") from exc
         return current, name
 
+    def open_directory(self, path: str) -> int:
+        """Return an open descriptor for a directory under the server root. The caller closes it."""
+        return self._parent(path + "/")[0]
+
     def read_properties(self) -> bytes:
         try:
             fd = os.open("server.properties", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
@@ -1726,7 +1727,7 @@ class _Reading:
         (players/stats) wins over the legacy one (stats) for the same UUID, so a player counts once."""
         level = self.level_name()
         try:
-            os.close(self.folder._parent(f"{level}/x")[0])
+            os.close(self.folder.open_directory(level))
         except FileNotFoundError:
             raise ReadingError("the world folder is missing") from None
         except CraftyError:
@@ -1735,24 +1736,25 @@ class _Reading:
         found = {**self.layout(f"{level}/stats", current), **current}
         if len(found) > READING_PLAYERS:
             raise ReadingError("the world has too many players' statistics")
-        return {reading_digest(self.world, uuid): self.counters(data) for uuid, data in sorted(found.items())}
+        players = {reading_digest(self.world, uuid): self.counters(data) for uuid, data in found.items()}
+        self.check_time()
+        return players
 
     def level_name(self) -> str:
         name = "world"
         for _, logical, _, _ in _property_lines(self.folder.read_properties()):
             if logical:
-                line = logical.decode("utf-8", "replace")
-                key, value = re.fullmatch(r"((?:\\.|[^\\=:\t\f ])*)[ \t\f]*[=:]?[ \t\f]*(.*)", line).groups()
-                if _unescape_property(key) == "level-name":
-                    name = _unescape_property(value)
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+                key, value = _property_pair(logical)
+                if key == "level-name":
+                    name = value
+        if not name or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
             raise ReadingError("the level name is not a plain folder name")
         return name
 
     def layout(self, directory: str, skip) -> dict:
         """UUID to bytes of each statistics file in directory except those of skip; nothing when it is not there."""
         try:
-            fd, _ = self.folder._parent(f"{directory}/x")
+            fd = self.folder.open_directory(directory)
         except FileNotFoundError:
             return {}
         except CraftyError:
@@ -1775,9 +1777,12 @@ class _Reading:
         finally:
             os.close(fd)
 
-    def read(self, fd: int, name: str) -> bytes:
+    def check_time(self) -> None:
         if self.monotonic() > self.deadline:
             raise ReadingError("reading the statistics took too long")
+
+    def read(self, fd: int, name: str) -> bytes:
+        self.check_time()
         try:
             descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
             with os.fdopen(descriptor, "rb") as stream:
@@ -1803,7 +1808,7 @@ class _Reading:
             raise ReadingError("a statistics file holds no statistics")
         mined, killed, custom, crafted = (stats.get(f"minecraft:{name}", {}) for name in ("mined", "killed", "custom", "crafted"))
 
-        def count(value=0) -> int:
+        def count(value: object) -> int:
             if type(value) is not int or not 0 <= value <= SAFE_INTEGER:
                 raise ReadingError("a statistic is not a count")
             return value
@@ -2175,6 +2180,16 @@ def _property_lines(data: bytes):
         parts.clear()
 
 
+def _property_pair(logical: bytes) -> tuple[str | None, str | None]:
+    """Split at the first unescaped Java property separator."""
+    try:
+        line = logical.decode("utf-8")
+    except UnicodeDecodeError:
+        line = logical.decode("latin-1")
+    key, value = re.fullmatch(r"((?:\\.|[^\\=:\t\f ])*)[ \t\f]*[=:]?[ \t\f]*(.*)", line).groups()
+    return _unescape_property(key), _unescape_property(value)
+
+
 def merge_properties(current: bytes, values: dict) -> tuple[bytes, list[str]]:
     wanted = _property_values(values)
     entries, last = [], {}
@@ -2184,15 +2199,9 @@ def merge_properties(current: bytes, values: dict) -> tuple[bytes, list[str]]:
         newline = ending or newline
         if not logical:
             continue
-        try:
-            line = logical.decode("utf-8")
-        except UnicodeDecodeError:
-            line = logical.decode("latin-1")
-        # The first unescaped separator ends the key. Only the last occurrence takes effect.
-        key, value = re.fullmatch(r"((?:\\.|[^\\=:\t\f ])*)[ \t\f]*[=:]?[ \t\f]*(.*)", line).groups()
-        key = _unescape_property(key)
+        key, value = _property_pair(logical)
         if key in wanted:
-            last[key] = len(entries) - 1, ending, _unescape_property(value)
+            last[key] = len(entries) - 1, ending, value
 
     changed, missing = [], []
     for key, text in sorted(wanted.items()):

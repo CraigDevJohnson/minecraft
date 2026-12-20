@@ -1419,6 +1419,7 @@ class ContentTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.server = self.root / "crafty" / "servers" / SERVER_ID
         (self.server / "survival").mkdir(parents=True)
+        (self.server / "world").mkdir()  # Default level before server.properties exists.
         (self.server / "survival" / "level.dat").write_bytes(b"world")
         self.manifest = content_manifest()
         self.raknet = content_manifest("raknet")
@@ -1431,10 +1432,6 @@ class ContentTests(unittest.TestCase):
         self.original_geyser_jar = (self.server / "mods" / "Geyser-Fabric.jar").read_bytes()
         (self.server / GEYSER_CONFIG).write_bytes(crafty._managed_file_bytes(self.raknet["managed_files"][0]))
         provisioned(self.root)
-        # These tests are about the pinned content; the goal reading of a stop has its own tests (ReadingTests).
-        patcher = unittest.mock.patch.object(crafty.Adapter, "record_reading")
-        patcher.start()
-        self.addCleanup(patcher.stop)
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -3737,12 +3734,12 @@ class ReadingTests(unittest.TestCase):
         self.put("players/stats", self.UUID_A, stats_document(**{"minecraft:mined": {**logs, **not_logs}}))
         self.put("players/stats", self.UUID_B, stats_document())
         self.assertEqual(self.stop()[1], "")
-        counters = {crafty.reading_digest("survival", uuid): value for uuid, value in self.reading()["players"].items()}
-        self.assertEqual(self.reading()["players"][crafty.reading_digest("survival", self.UUID_A)],
+        players = self.reading()["players"]
+        self.assertEqual(players[crafty.reading_digest("survival", self.UUID_A)],
                          {"diamond_ore": 0, "logs": 18, "mob_kills": 0, "crafted": 0, "ender_dragon": 0})
-        self.assertEqual(self.reading()["players"][crafty.reading_digest("survival", self.UUID_B)],
-                         dict.fromkeys(crafty.READING_COUNTERS, 0))
-        self.assertEqual(len(counters), 2)
+        self.assertEqual(players[crafty.reading_digest("survival", self.UUID_B)],
+                         {"diamond_ore": 0, "logs": 0, "mob_kills": 0, "crafted": 0, "ender_dragon": 0})
+        self.assertEqual(len(players), 2)
 
     def test_the_current_layout_wins_over_the_legacy_one_and_a_player_counts_once(self):
         self.put("players/stats", self.UUID_A, stats_document(**{"minecraft:mined": {"minecraft:diamond_ore": 8}}))
@@ -3862,6 +3859,7 @@ class ReadingTests(unittest.TestCase):
     def test_the_reading_is_bounded_in_files_size_players_and_time(self):
         self.put("players/stats", self.UUID_A)
         cases = [
+            ("READING_BODY_LIMIT", 10, "the goal reading is too large"),
             ("READING_FILE_LIMIT", 10, "the statistics files are too large"),
             ("READING_BYTES", 10, "the statistics files are too large"),
             ("READING_PLAYERS", 0, "the world has too many players' statistics"),

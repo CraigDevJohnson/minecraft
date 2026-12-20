@@ -19,8 +19,6 @@ import (
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
-// The synthetic family of tests/fixtures/family-goals, shared with The Lobby: two stops of the survival world, the
-// readings the host adapter wrote for them from statistics files in both layouts, and the answers they give.
 const (
 	firstStop  = "20261220T031000Z"
 	secondStop = "20261221T041500Z"
@@ -45,7 +43,6 @@ func stampTime(t *testing.T, stamp string) time.Time {
 	return at
 }
 
-// goalRig is a worlds rig holding the fixture's archives and readings.
 type goalRig struct {
 	*worldsRig
 	reads int // GetParameter calls on the allowlist
@@ -65,7 +62,6 @@ func newGoalRig(t *testing.T) *goalRig {
 	return g
 }
 
-// archive lists a confirmed stop of a world, or with checksum false one whose upload never got its checksum.
 func (g *goalRig) archive(world, stamp string, checksum bool) {
 	prefix := "instances/" + world + "/crafty/" + stamp + ".tar.gz"
 	page := []s3types.Object{object(prefix, 1000, now)}
@@ -113,7 +109,6 @@ func sameJSON(t *testing.T, got any, want []byte) {
 }
 
 func TestTheHostAndTheLauncherAgreeOnAPlayersDigest(t *testing.T) {
-	// The fixture's readings are what the host adapter wrote; the Launcher finds the same player by its own digest.
 	if !strings.Contains(string(fixture(t, "reading-before.json")), `"`+readingDigest("survival", alexUUID)+`"`) {
 		t.Fatalf("the digest %s is not in the host's reading", readingDigest("survival", alexUUID))
 	}
@@ -129,7 +124,6 @@ func TestTotalsAnswersTheNewestConfirmedStopAndNoPlayer(t *testing.T) {
 		t.Fatal(err)
 	}
 	sameJSON(t, totals, fixture(t, "totals-after.json"))
-	// Only that stop's reading was read: no archive, no older stop, and no allowlist.
 	if len(g.bucket.got) != 1 || g.bucket.got[0] != "instances/survival/readings/"+secondStop+".json" || g.reads != 0 {
 		t.Fatalf("read %v, allowlist %d times", g.bucket.got, g.reads)
 	}
@@ -195,7 +189,6 @@ func TestTheGoalOnTheBaselineStopItselfIsZeroWithAnEmptyArray(t *testing.T) {
 	if asJSON(t, answer) != want {
 		t.Fatalf("%s", asJSON(t, answer))
 	}
-	// Only the baseline's reading was read.
 	if len(g.bucket.got) != 1 {
 		t.Fatalf("read %v", g.bucket.got)
 	}
@@ -208,7 +201,6 @@ func TestTheCutoffIsExclusiveAndNoPlayAfterTheDeadlineCounts(t *testing.T) {
 	if err != nil || answer.Total != 0 || answer.TakenAt != "2026-12-20T03:10:00Z" {
 		t.Fatalf("%+v %v", answer, err)
 	}
-	// A later stop of the same world, after the deadline, changes nothing.
 	g.archive("survival", "20261230T120000Z", true)
 	g.reading(t, "survival", "20261230T120000Z", strings.ReplaceAll(string(fixture(t, "reading-after.json")), "2026-12-21T04:15:00Z", "2026-12-30T12:00:00Z"))
 	before, err := g.worlds.Contributions(context.Background(), goal(t, "diamond_ore", "20261222T070000Z", true))
@@ -252,6 +244,25 @@ func TestAPlayerOnTheAllowlistWhoDidNotPlayHasNoRowAndAnUnreadableAllowlistIsNot
 	}
 }
 
+func TestTheLeaderboardRefusesConflictingNamesAndMalformedPlayerRecords(t *testing.T) {
+	for _, list := range []string{
+		`[{"edition":"java","uuid":"` + alexUUID + `","name":"AlexTest"},{"edition":"java","uuid":"` + alexUUID + `","name":"BuilderTest"}]`,
+		`[{"edition":"java","uuid":"` + alexUUID + `","name":"not a java name"}]`,
+		`[{"edition":"bedrock","uuid":"` + alexUUID + `","name":""}]`,
+		`[{"edition":"other","uuid":"` + alexUUID + `","name":"AlexTest"}]`,
+		`null`,
+	} {
+		g := newGoalRig(t)
+		g.shared.params[allowlistName] = list
+		if _, err := g.worlds.Contributions(context.Background(), goal(t, "diamond_ore", "20261222T070000Z", true)); !errors.Is(err, ErrTotalsUnconfirmed) {
+			t.Errorf("unreliable allowlist returned %v", err)
+		}
+		if p, err := g.worlds.Contributions(context.Background(), goal(t, "diamond_ore", "20261222T070000Z", false)); err != nil || p.Total != 12 || p.Players != nil {
+			t.Error("family-only read depended on names")
+		}
+	}
+}
+
 func TestTiesShareARankAndOrderByNameThenEdition(t *testing.T) {
 	g := newGoalRig(t)
 	uuids := map[string]string{"zed": "00000000-0000-0000-0001-000000000001", "Bob": "00000000-0000-0000-0001-000000000002",
@@ -277,7 +288,6 @@ func TestTiesShareARankAndOrderByNameThenEdition(t *testing.T) {
 	for _, row := range *answer.Players {
 		order = append(order, fmt.Sprintf("%s/%s:%d:%d", row.Name, row.Edition, row.Score, row.Rank))
 	}
-	// Equal names that differ only in case keep a stable order of their own, by edition, then by spelling.
 	if got, want := strings.Join(order, " "), "top/java:9:1 Alex/bedrock:5:2 alex/java:5:2 Bob/java:5:2 zed/java:5:2"; got != want {
 		t.Fatalf("got %s want %s", got, want)
 	}
@@ -285,7 +295,6 @@ func TestTiesShareARankAndOrderByNameThenEdition(t *testing.T) {
 
 func TestARestoreNeverMakesAScoreNegativeAndAPlayerNewerThanTheBaselineStartsAtZero(t *testing.T) {
 	g := newGoalRig(t)
-	// The world went back: everyone's counters fell below the baseline, and a new player holds a count.
 	alex, bedrock, builder := alexUUID, "00000000-0000-0000-0009-000000000002", "b0b00000-0000-4000-8000-000000000003"
 	row := func(uuid string, diamonds int) string {
 		return fmt.Sprintf(`%q:{"diamond_ore":%d,"logs":0,"mob_kills":0,"crafted":0,"ender_dragon":0}`, readingDigest("survival", uuid), diamonds)
@@ -311,7 +320,7 @@ func TestOnlyAConfirmedStopCanBeASampleAndAFailedUploadIsNeverMaskedByAnOlderRea
 		t.Fatalf("a goal sampled at a stop without its reading: %v", err)
 	}
 	for _, key := range g.bucket.got {
-		if strings.Contains(key, secondStop) && len(g.bucket.got) > 4 {
+		if strings.Contains(key, secondStop) {
 			t.Fatalf("the older reading was read in its place: %v", g.bucket.got)
 		}
 	}
@@ -347,7 +356,6 @@ func TestAMissingBaselineOrNoStopAtAllIsNoTotalsAndAnOutOfOrderBaselineIsUnconfi
 	if _, err := empty.worlds.Totals(context.Background(), "survival"); !errors.Is(err, ErrNoTotals) {
 		t.Fatalf("a world that never stopped: %v", err)
 	}
-	// A baseline after the newest stop before the cutoff cannot be: nothing confirms it.
 	g = newGoalRig(t)
 	late := goal(t, "diamond_ore", "20261222T070000Z", true)
 	late.Start = stampTime(t, "20261221T120000Z")
@@ -379,7 +387,6 @@ func TestAnUnknownWorldAsksS3Nothing(t *testing.T) {
 func TestOneWorldsReadingsAreNeverReadForAnother(t *testing.T) {
 	g := newGoalRig(t)
 	g.archive("creative", "20261221T050000Z", true)
-	// The creative stop's key holds the survival reading: it says survival, so it is no creative reading.
 	g.bucket.objects["instances/creative/readings/20261221T050000Z.json"] = fixture(t, "reading-after.json")
 	if _, err := g.worlds.Totals(context.Background(), "creative"); !errors.Is(err, ErrTotalsUnconfirmed) {
 		t.Fatalf("%v", err)
@@ -429,6 +436,7 @@ func TestAFaultyReadingIsNeverAZeroOrAPartialAnswer(t *testing.T) {
 		"an unknown counter":          player(`{"diamond_ore":1,"logs":2,"mob_kills":3,"crafted":4,"ender_dragon":0,"deaths":1}`),
 		"a missing counter":           player(`{"diamond_ore":1,"logs":2,"mob_kills":3,"crafted":4}`),
 		"a counter renamed":           player(`{"diamond_ore":1,"logs":2,"mob_kills":3,"crafted":4,"dragon":0}`),
+		"a null count":                player(`{"diamond_ore":null,"logs":2,"mob_kills":3,"crafted":4,"ender_dragon":0}`),
 		"a negative count":            player(`{"diamond_ore":-1,"logs":2,"mob_kills":3,"crafted":4,"ender_dragon":0}`),
 		"a fractional count":          player(`{"diamond_ore":1.5,"logs":2,"mob_kills":3,"crafted":4,"ender_dragon":0}`),
 		"a text count":                player(`{"diamond_ore":"1","logs":2,"mob_kills":3,"crafted":4,"ender_dragon":0}`),
@@ -488,7 +496,7 @@ func TestAFaultyReadingIsNeverAZeroOrAPartialAnswer(t *testing.T) {
 	})
 }
 
-func TestAnUnavailableStoreIsUnconfirmedAndAMissingOrDeniedReadingIsAbsent(t *testing.T) {
+func TestUnavailableAndDeniedReadingsStayDistinctFromMissingReadings(t *testing.T) {
 	g := newGoalRig(t)
 	g.bucket.err = errors.New("S3 is down")
 	if _, err := g.worlds.Totals(context.Background(), "survival"); !errors.Is(err, ErrTotalsUnconfirmed) {
@@ -499,10 +507,21 @@ func TestAnUnavailableStoreIsUnconfirmedAndAMissingOrDeniedReadingIsAbsent(t *te
 	if _, err := g.worlds.Totals(context.Background(), "survival"); !errors.Is(err, ErrTotalsUnconfirmed) {
 		t.Fatalf("a failed read: %v", err)
 	}
-	// S3 answers 403 AccessDenied for a key that is not there when the caller cannot list the bucket.
 	g.bucket.getErr = &smithy.GenericAPIError{Code: "AccessDenied", Message: "denied"}
+	if _, err := g.worlds.Totals(context.Background(), "survival"); !errors.Is(err, ErrTotalsUnconfirmed) {
+		t.Fatalf("a denied read for an existing object: %v", err)
+	}
+	if _, err := g.worlds.Contributions(context.Background(), goal(t, "logs", "20261222T070000Z", true)); !errors.Is(err, ErrTotalsUnconfirmed) {
+		t.Fatalf("a denied baseline: %v", err)
+	}
+	missing := readingKey("survival", stampTime(t, secondStop))
+	delete(g.bucket.objects, missing)
 	if _, err := g.worlds.Totals(context.Background(), "survival"); !errors.Is(err, ErrNoTotals) {
-		t.Fatalf("a denied read: %v", err)
+		t.Fatalf("an absent object with a denied read: %v", err)
+	}
+	last := g.bucket.asked[len(g.bucket.asked)-1]
+	if last.Prefix == nil || *last.Prefix != missing || last.MaxKeys == nil || *last.MaxKeys != 1 {
+		t.Fatal("a missing reading must be checked by its exact key only")
 	}
 	g.bucket.getErr = &smithy.GenericAPIError{Code: "InternalError", Message: "oops"}
 	if _, err := g.worlds.Totals(context.Background(), "survival"); !errors.Is(err, ErrTotalsUnconfirmed) {
@@ -567,7 +586,6 @@ func TestParseTotalsQueryAcceptsExactlyTheTwoShapes(t *testing.T) {
 			t.Errorf("%s was accepted: %s", name, raw)
 		}
 	}
-	// The longest goal a reading outlives is accepted, to the second.
 	if _, ok := parseTotalsQuery(strings.Replace(goalQuery, "2027-01-02T07%3A00%3A00Z", "2027-04-19T03%3A10%3A00Z", 1)); !ok {
 		t.Error("a goal of exactly the reading's lifetime was refused")
 	}
@@ -621,7 +639,7 @@ func TestTheTotalsRouteAnswersEachOutcomeWithItsOwnCode(t *testing.T) {
 func TestTheTotalsRouteLogsNoNamesDigestsOrReadings(t *testing.T) {
 	g := newGoalRig(t)
 	log, logged := quiet()
-	server := &Server{Launcher: g.worlds, Log: log}
+	server := &Server{Launcher: g.worlds, Log: log, Site: anyone}
 	const query = "/server/totals?world=survival&counter=diamond_ore&start=2026-12-20T03%3A10%3A00Z&before=2027-01-02T07%3A00%3A00Z&leaderboard=1"
 	if code, body := serve(t, server, "GET", query); code != 200 || len(body["players"].([]any)) != 3 {
 		t.Fatalf("%d %v", code, body)
@@ -633,6 +651,10 @@ func TestTheTotalsRouteLogsNoNamesDigestsOrReadings(t *testing.T) {
 	delete(g.bucket.objects, readingKey("survival", stampTime(t, secondStop)))
 	if code, _ := serve(t, server, "GET", "/server/totals?world=survival"); code != 404 {
 		t.Fatalf("%d", code)
+	}
+	g.bucket.getErr = errors.New("provider echoed private data: AlexTest")
+	if code, _ := serve(t, server, "GET", "/server/totals?world=survival"); code != 502 {
+		t.Fatalf("provider error: %d", code)
 	}
 	for _, private := range []string{"AlexTest", "Bedrock Two", "BuilderTest", alexUUID, readingDigest("survival", alexUUID), "diamond_ore\":"} {
 		if strings.Contains(logged.String(), private) {
@@ -655,9 +677,19 @@ func TestTotalsIsAFunctionURLRouteForASiteAndNotAChangeToTheStatusRoute(t *testi
 			t.Fatalf("%s answered %d", method, recorder.Code)
 		}
 	}
-	// GET /server keeps its shape and reads no reading.
 	g.bucket.got = nil
 	if code, body := serve(t, &Server{Launcher: g.worlds, Log: log}, "GET", "/server"); code != 200 || body["worlds"] == nil || len(g.bucket.got) != 0 {
 		t.Fatalf("%d %v %v", code, body, g.bucket.got)
+	}
+}
+
+func TestLocalCallerCannotReadUsernames(t *testing.T) {
+	g := newGoalRig(t)
+	log, _ := quiet()
+	server := &Server{Launcher: g.worlds, Log: log}
+	const q = "/server/totals?world=survival&counter=diamond_ore&start=2026-12-20T03%3A10%3A00Z&before=2027-01-02T07%3A00%3A00Z&leaderboard=1"
+	code, body := serve(t, server, "GET", q)
+	if code != 403 || body["code"] != "forbidden" || g.reads != 0 || len(g.bucket.got) != 0 {
+		t.Errorf("an unsigned call read a named leaderboard, status %d", code)
 	}
 }
