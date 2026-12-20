@@ -144,6 +144,14 @@ resource "aws_iam_role_policy" "launcher" {
         }
       },
       {
+        # The family goals read each world's goal readings (ADR 0012): the host adapter writes one small JSON per
+        # confirmed stop, and nothing else in the bucket (archives, Crafty state) can be read through this role.
+        Sid      = "ReadGoalReadingsOnly"
+        Effect   = "Allow"
+        Action   = ["s3:GetObject"]
+        Resource = [for id in local.world_ids : "${local.backup_bucket_arn}/instances/${id}/readings/????????T??????Z.json"]
+      },
+      {
         Sid      = "ReadOnlyCloudflareToken"
         Effect   = "Allow"
         Action   = ["ssm:GetParameter"]

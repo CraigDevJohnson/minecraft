@@ -1,0 +1,50 @@
+{
+  "world": "survival",
+  "identities": {
+    "alex": {"edition": "java", "name": "AlexTest", "uuid": "a1e00000-0000-4000-8000-000000000001"},
+    "bedrock-two": {"edition": "bedrock", "name": "Bedrock Two", "uuid": "00000000-0000-0000-0009-000000000002"},
+    "builder": {"edition": "java", "name": "BuilderTest", "uuid": "b0b00000-0000-4000-8000-000000000003"}
+  },
+  "stops": [
+    {
+      "stamp": "20261220T031000Z",
+      "files": [
+        {"layout": "players/stats", "identity": "alex", "stats": {
+          "minecraft:mined": {"minecraft:diamond_ore": 7, "minecraft:deepslate_diamond_ore": 5, "minecraft:oak_log": 40, "minecraft:stripped_oak_log": 20, "minecraft:stone": 900},
+          "minecraft:custom": {"minecraft:mob_kills": 7, "minecraft:play_time": 99999},
+          "minecraft:crafted": {"minecraft:oak_planks": 12, "minecraft:stick": 8},
+          "minecraft:killed": {"minecraft:zombie": 3}
+        }},
+        {"layout": "stats", "identity": "bedrock-two", "stats": {
+          "minecraft:mined": {"minecraft:diamond_ore": 20, "minecraft:deepslate_diamond_ore": 10, "minecraft:spruce_log": 25, "minecraft:birch_log": 15, "minecraft:oak_wood": 8},
+          "minecraft:custom": {"minecraft:mob_kills": 5},
+          "minecraft:crafted": {"minecraft:crafting_table": 1, "minecraft:torch": 10}
+        }}
+      ]
+    },
+    {
+      "stamp": "20261221T041500Z",
+      "files": [
+        {"layout": "players/stats", "identity": "alex", "stats": {
+          "minecraft:mined": {"minecraft:diamond_ore": 8, "minecraft:deepslate_diamond_ore": 9, "minecraft:oak_log": 45, "minecraft:stripped_oak_log": 25},
+          "minecraft:custom": {"minecraft:mob_kills": 9},
+          "minecraft:crafted": {"minecraft:oak_planks": 14, "minecraft:stick": 11}
+        }},
+        {"layout": "stats", "identity": "alex", "stats": {
+          "minecraft:mined": {"minecraft:diamond_ore": 3},
+          "minecraft:custom": {"minecraft:mob_kills": 1}
+        }},
+        {"layout": "stats", "identity": "bedrock-two", "stats": {
+          "minecraft:mined": {"minecraft:diamond_ore": 22, "minecraft:deepslate_diamond_ore": 13, "minecraft:spruce_log": 28, "minecraft:birch_log": 17},
+          "minecraft:custom": {"minecraft:mob_kills": 6},
+          "minecraft:crafted": {"minecraft:crafting_table": 1, "minecraft:torch": 11}
+        }},
+        {"layout": "players/stats", "identity": "builder", "stats": {
+          "minecraft:mined": {"minecraft:diamond_ore": 2, "minecraft:oak_log": 10},
+          "minecraft:custom": {"minecraft:mob_kills": 1},
+          "minecraft:crafted": {"minecraft:oak_planks": 5}
+        }}
+      ]
+    }
+  ]
+}

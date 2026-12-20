@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -19,6 +21,29 @@ type fakeS3 struct {
 	missingToken bool
 	onList       func()
 	asked        []s3.ListObjectsV2Input
+	// objects answers GetObject by key; a key it lacks is NoSuchKey, or getErr's error when that is set. got lists
+	// every key asked for.
+	objects map[string][]byte
+	getErr  error
+	got     []string
+}
+
+func (f *fakeS3) GetObject(ctx context.Context, input *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := aws.ToString(input.Key)
+	f.got = append(f.got, key)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+	body, ok := f.objects[key]
+	if !ok {
+		return nil, &s3types.NoSuchKey{}
+	}
+	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(body))}, nil
 }
 
 func (f *fakeS3) ListObjectsV2(_ context.Context, input *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {

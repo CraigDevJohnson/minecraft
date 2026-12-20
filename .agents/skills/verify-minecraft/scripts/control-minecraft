@@ -572,6 +572,85 @@ def cmd_state(args: argparse.Namespace) -> int:
     return 0 if st == 200 else 1
 
 
+def cmd_reading(args: argparse.Namespace) -> int:
+    """Store one confirmed stop's goal reading in the stand-in S3, written by the repository's own adapter code
+    (Adapter.record_reading) from a synthetic statistics folder built from tests/fixtures/family-goals."""
+    import contextlib
+    import io
+
+    repo = repo_root()
+    rdir, meta = load_run(repo, args.run)
+    ctrl_url = f"http://127.0.0.1:{meta['ports']['control']}"
+    scripts_dir = str(repo / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import minecraft_crafty as crafty  # type: ignore[import-not-found]
+
+    fixtures = repo / "tests" / "fixtures" / "family-goals"
+    scenario = json.loads((fixtures / "stops.json").read_text(encoding="utf-8"))
+    if not 1 <= args.stop <= len(scenario["stops"]):
+        print(json.dumps({"error": f"--stop must be 1..{len(scenario['stops'])}"}), file=sys.stderr)
+        return 1
+    stop = scenario["stops"][args.stop - 1]
+    stamp = args.stamp or stop["stamp"]
+    world = args.world
+
+    if args.seed_allowlist:
+        allowlist = (fixtures / "allowlist.json").read_text(encoding="utf-8")
+        if args.without:
+            allowlist = json.dumps([entry for entry in json.loads(allowlist) if entry["name"] != args.without])
+        http_json("POST", f"{ctrl_url}/__control/state", {"ssm_param": {"name": "/minecraft/verify/allowlist", "value": allowlist}})
+
+    class StandinHost:
+        monotonic = staticmethod(time.monotonic)
+
+        def store_reading(self, region: str, bucket: str, key: str, body: Path) -> None:
+            if args.fail == "upload":
+                raise crafty.CraftyError("AWS put-object failed")
+            status, _, _ = http_json(
+                "POST", f"{ctrl_url}/__control/state",
+                {"reading": {"key": key, "body_b64": base64.b64encode(body.read_bytes()).decode("ascii")}},
+            )
+            if status != 200:
+                raise crafty.CraftyError("AWS put-object failed")
+
+    scratch = Path(tempfile.mkdtemp(prefix="reading-", dir=meta["scratch_dir"]))
+    try:
+        folder = scratch / "crafty" / "servers" / "verify-server"
+        (folder / "world").mkdir(parents=True)
+        (folder / "server.properties").write_text("level-name=world\n", encoding="utf-8")
+        for index, file in enumerate(stop["files"]):
+            where = folder / "world" / file["layout"]
+            where.mkdir(parents=True, exist_ok=True)
+            uuid = scenario["identities"][file["identity"]]["uuid"]
+            text = json.dumps({"stats": file["stats"], "DataVersion": 4000})
+            (where / f"{uuid}.json").write_text("{not json" if args.fail == "stats" and index == 0 else text, encoding="utf-8")
+        config = {
+            "schema_version": 1, "runtime": "crafty", "crafty_url": "https://127.0.0.1:8443", "token_file": "/unused",
+            "data_root": str(scratch), "instances": {world: {"server_name": world, "java_port": 25565}},
+            "backup": {"bucket": "minecraft-verify-backups", "region": "us-west-2"},
+        }
+        adapter = crafty.Adapter(config, None, StandinHost())
+        key = f"instances/{world}/crafty/{stamp}.tar.gz"
+        warnings = io.StringIO()
+        with contextlib.redirect_stderr(warnings):
+            adapter.record_reading(world, {"path": crafty.CONTAINER_SERVERS + "verify-server"}, key)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+    if not args.no_archive:
+        http_json("POST", f"{ctrl_url}/__control/state", {"archive": {"world": world, "key": key, "sha256": hashlib.sha256(key.encode()).hexdigest()}})
+    names = [identity["name"] for identity in scenario["identities"].values()]
+    leaked = [name for name in names if name in warnings.getvalue()]
+    expected_warning = args.fail != "none"
+    ok = bool(warnings.getvalue()) == expected_warning and not leaked
+    append_jsonl(rdir / "steps.jsonl", {"ts": time.time(), "step": args.step or f"reading {world} {stamp}", "ok": ok, "fail": args.fail})
+    print(json.dumps({"ok": ok, "world": world, "stamp": stamp, "archive_added": not args.no_archive,
+                      "reading_key": f"instances/{world}/readings/{stamp}.json", "warning": warnings.getvalue().strip(),
+                      "names_in_warning": leaked}, indent=2))
+    return 0 if ok else 1
+
+
 def cmd_wait(args: argparse.Namespace) -> int:
     repo = repo_root()
     _, meta = load_run(repo, args.run)
@@ -1271,7 +1350,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("mojang", ["none", "503", "429"]),
         ("geyser", ["none", "503", "429"]),
         ("cloudflare", ["none", "500", "429"]),
-        ("s3", ["none", "500", "head-missing"]),
+        ("s3", ["none", "500", "head-missing", "reading-denied"]),
     ]:
         pf = ps_sub.add_parser(svc)
         pf.add_argument("--fault", choices=choices, default="none")
@@ -1330,6 +1409,16 @@ def build_parser() -> argparse.ArgumentParser:
     pe.add_argument("--restored", action="append")
     pe.add_argument("--request-seen", action="append")
 
+    prd = sub.add_parser("reading", help="Store a confirmed stop's goal reading (real adapter code, synthetic statistics) and its archive in the stand-in S3")
+    prd.add_argument("--world", default="survival", choices=["survival", "creative", "adventure"])
+    prd.add_argument("--stop", type=int, default=1, help="Which stop of tests/fixtures/family-goals/stops.json (1-based)")
+    prd.add_argument("--stamp", help="Archive stamp to use in place of the fixture's, e.g. 20261222T000000Z")
+    prd.add_argument("--fail", choices=["none", "upload", "stats"], default="none", help="upload: the host cannot store the reading; stats: a statistics file is unreadable")
+    prd.add_argument("--no-archive", action="store_true", help="Store the reading only, with no archive beside it")
+    prd.add_argument("--seed-allowlist", action="store_true", help="Seed the family allowlist from the fixture first")
+    prd.add_argument("--without", help="With --seed-allowlist, leave this invented name off the allowlist")
+    prd.add_argument("--step")
+
     pcli = sub.add_parser("cli", help="Run repo offline CLI scripts in isolated stand-in env")
     pcli.add_argument("cli_tool", choices=["check-pins", "access", "content"])
     pcli.add_argument("--corrupt-sha", action="store_true")
@@ -1351,6 +1440,7 @@ def main(argv: list[str] | None = None) -> int:
         "request": cmd_request,
         "invoke": cmd_invoke,
         "invoke-idlestop": cmd_invoke_idlestop,
+        "reading": cmd_reading,
         "state": cmd_state,
         "wait": cmd_wait,
         "expect": cmd_expect,

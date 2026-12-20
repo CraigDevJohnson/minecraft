@@ -1,0 +1,53 @@
+# Family goals
+
+`GET /server/totals` answers a world's counters at its last confirmed stop, or a goal's total and optional leaderboard, from the readings the host adapter stores at each confirmed stop (`instances/<world>/readings/<stamp>.json`, [ADR 0012](../../../../docs/adr/0012-family-goals-read-world-totals.md)).
+
+## Sub-features
+
+- `?world=<id>` returns `{world, taken_at, totals}` for the five counters. `404 no_totals` when no confirmed stop, or the newest stop, has no reading.
+- `?world&counter&start&before&leaderboard=1|0` returns `{..., total, players?}`; contributions are the gain since `start` per player, names only from the allowlist, ranks `1, 1, 3`. `leaderboard=0` has no `players`.
+- `400 bad_request`, `409 unknown_world`, `502 totals_unconfirmed` (faulty or missing sample reading, failed listing); a failed upload is never counted as zero or covered by an older stop.
+- The Launcher asks S3 only for reading keys. The stand-in answers any other `GetObject` with a recorded, refused `403`.
+
+## How to get to it (user POV)
+
+The Lobby's family goals page shows each goal's progress and, for players who opted in, the leaderboard. It calls this route with the site's signed role.
+
+## Driving it with control-minecraft
+
+`control-minecraft reading` runs the repository's own `Adapter.record_reading` over a synthetic statistics folder built from `tests/fixtures/family-goals/stops.json` (invented players `AlexTest`, `Bedrock Two`, `BuilderTest`; current and legacy layouts) and stores the result, and the stop's archive, in the stand-in S3. The real Go Launcher then serves it.
+
+```sh
+C=.agents/skills/verify-minecraft/scripts/control-minecraft
+G='world=survival&counter=diamond_ore&start=2026-12-20T03%3A10%3A00Z&before=2027-01-02T07%3A00%3A00Z'
+
+# 1. Before any reading the newest stop has none
+$C request GET "/server/totals?world=survival" --expect-status 404 --expect-json code=no_totals --step no-reading
+
+# 2. First confirmed stop (also seeds the fixture allowlist), then the second
+$C reading --stop 1 --seed-allowlist --step stop-1
+$C request GET "/server/totals?world=survival" --expect-status 200 --expect-json totals.diamond_ore=42 --step totals-stop-1
+$C reading --stop 2 --step stop-2
+$C request GET "/server/totals?$G&leaderboard=1" --expect-status 200 --expect-json total=12 --expect-json players.2.rank=3 --step leaderboard
+$C request GET "/server/totals?$G&leaderboard=0" --expect-status 200 --expect-json total=12 --step private
+$C invoke GET "/server/totals?world=survival" --caller site --expect-status 200 --expect-json totals.logs=125 --step function-url
+
+# 3. A later stop whose reading failed is never covered by an older one
+$C reading --stop 2 --stamp 20261222T050000Z --fail upload --step failed-upload    # prints one warning, no names
+$C request GET "/server/totals?world=survival" --expect-status 404 --expect-json code=no_totals --step newest-has-none
+$C request GET "/server/totals?$G&leaderboard=1" --expect-status 502 --expect-json code=totals_unconfirmed --step not-masked
+$C reading --stop 1 --stamp 20261223T050000Z --fail stats --step unreadable-stats   # warning names no player
+
+# 4. A denied read is an absent reading
+$C state s3 --fault reading-denied
+$C request GET "/server/totals?world=survival" --expect-status 404 --step denied
+$C state s3 --fault none
+```
+
+Remove a player from the allowlist with `POST /__control/state` `{"ssm_param": {"name": "/minecraft/verify/allowlist", "value": "<json>"}}` and the same goal answer keeps its `total` and drops that player's row. `state show` lists the stored `readings` keys.
+
+## Edge cases the stand-in models
+
+- The stand-in does not run the Launcher's IAM policy; it only refuses `GetObject` on keys that are not `instances/<world>/readings/<stamp>.json`. The real policy and the lifecycle rule are checked by the OpenTofu tests only.
+- S3 answers `403 AccessDenied` for a missing key without bucket-wide `ListBucket`; the stand-in answers `404 NoSuchKey` for a missing reading and `403` with `--fault reading-denied`.
+- The adapter under test is the real one; only its S3 upload is replaced.

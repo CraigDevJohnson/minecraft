@@ -6,6 +6,7 @@ Notable changes to the family's Minecraft worlds and the tooling around them, ne
 
 ### Added
 
+- After the next Launcher deploy and the launcher boundary's next version, each confirmed stop stores a private reading of the world's player counters, and `GET /server/totals` serves a world's totals and a goal's total with an optional leaderboard of players on the allowlist, for The Lobby's family goals. Readings expire after 120 days. A stop whose reading fails keeps the totals unavailable until the next stop and changes nothing else ([The Lobby #282](https://github.com/CraigDevJohnson/the-lobby/issues/282)).
 - The weekly Security workflow scans both Lambdas with their pinned Go and fails on a known vulnerability their code can reach. Pull requests that change `lambda/` get the same scan (#139).
 - Operators can save a world's mod settings to a file, preview the differences, and reapply only the switches that still differ, even after an interruption (#130).
 - Server control and Task can list a world's archives and run a manual restore drill. The drill restores the newest ordinary backup of a stopped world, waits for it to become ready and times a normal stop (refs #134).

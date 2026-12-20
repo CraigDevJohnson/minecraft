@@ -37,6 +37,10 @@ type fakeLauncher struct {
 	players     []PlayerName
 	archives    ArchiveList
 	listed      []string // the world of each archives read
+	totals      Totals
+	goal        Contributions
+	goalAsked   []ContributionQuery
+	totalsAsked []string
 	operators   OperatorsList
 	opResult    OperatorResult
 	opRequests  []OperatorRequest
@@ -103,6 +107,16 @@ func (f *fakeLauncher) AllowlistPlayers(context.Context) ([]PlayerName, error) {
 func (f *fakeLauncher) Archives(_ context.Context, world string) (ArchiveList, error) {
 	f.listed = append(f.listed, world)
 	return f.archives, f.err
+}
+
+func (f *fakeLauncher) Totals(_ context.Context, world string) (Totals, error) {
+	f.totalsAsked = append(f.totalsAsked, world)
+	return f.totals, f.err
+}
+
+func (f *fakeLauncher) Contributions(_ context.Context, query ContributionQuery) (Contributions, error) {
+	f.goalAsked = append(f.goalAsked, query)
+	return f.goal, f.err
 }
 
 func (f *fakeLauncher) Operators(context.Context) (OperatorsList, error) { return f.operators, f.err }

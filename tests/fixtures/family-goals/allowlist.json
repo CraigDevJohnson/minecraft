@@ -1,0 +1,5 @@
+[
+  {"edition": "java", "uuid": "a1e00000-0000-4000-8000-000000000001", "name": "AlexTest"},
+  {"edition": "bedrock", "uuid": "00000000-0000-0000-0009-000000000002", "name": "Bedrock Two"},
+  {"edition": "java", "uuid": "b0b00000-0000-4000-8000-000000000003", "name": "BuilderTest"}
+]

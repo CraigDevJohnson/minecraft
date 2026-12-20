@@ -124,7 +124,8 @@ before launching a new one.
   `pending`, `running`, `stopping`, `--hold`, `--no-ip`, `--fault`), SSM
   (`Online`, `ConnectionLost`, `absent`), adapter `command` mode, `game` fields,
   `ping` (`up`, `down`, `hang`, `bad-json`, `--players`), `archive`, `idle`,
-  `dns`, or external service faults (`mojang`, `geyser`, `cloudflare`, `s3`).
+  `dns`, or external service faults (`mojang`, `geyser`, `cloudflare`, `s3`,
+  including `s3 --fault reading-denied`).
 - `control-minecraft request METHOD PATH [...]` — Direct HTTP call to
   `launcher-local`.
 - `control-minecraft invoke METHOD PATH [--caller site|operator] [...]` —
@@ -142,6 +143,9 @@ before launching a new one.
   verified by the run CA against the local `PinsServer`; `content` and `access`
   exercise `scripts/minecraft_content.py` and `scripts/minecraft_access.py`
   with stand-in inputs and assertions).
+- `control-minecraft reading [--stop N] [--stamp S] [--fail upload|stats] [--no-archive] [--seed-allowlist]` —
+  Store a confirmed stop's goal reading, built by the real adapter from
+  synthetic statistics (invented players), and its archive in the stand-in S3.
 - `control-minecraft evidence` — Capture logs, requests JSONL, state snapshot,
   and `summary.md` under `.verify/<run id>/`.
 - `control-minecraft runs` / `cleanup` — List recorded runs or safely tear down

@@ -18,7 +18,7 @@ const MemberHeader = "X-Lobby-Member"
 
 // Server is the web side the site and the operator's workflow call: GET /server, POST /server/start,
 // POST /server/stop, GET and POST /server/allowlist, GET /server/archives, POST /server/restore, GET and
-// POST /server/operators, GET /mods and POST /mods.
+// POST /server/operators, GET /server/totals, GET /mods and POST /mods.
 type Server struct {
 	Launcher interface {
 		// Worlds answers the worlds' ids in the order the page shows them. The first is the default.
@@ -29,6 +29,8 @@ type Server struct {
 		AllowlistPlayers(context.Context) ([]PlayerName, error)
 		Allowlist(context.Context, AllowlistRequest) (AllowlistResult, error)
 		Archives(ctx context.Context, world string) (ArchiveList, error)
+		Totals(ctx context.Context, world string) (Totals, error)
+		Contributions(ctx context.Context, query ContributionQuery) (Contributions, error)
 		Restore(ctx context.Context, world, archive string) (Status, bool, error)
 		Operators(context.Context) (OperatorsList, error)
 		ChangeOperator(context.Context, OperatorRequest) (OperatorResult, error)
@@ -101,6 +103,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /server/allowlist", s.allowlistPlayers)
 	mux.HandleFunc("POST /server/allowlist", s.allowlist)
 	mux.HandleFunc("GET /server/archives", s.archives)
+	mux.HandleFunc("GET /server/totals", s.totals)
 	mux.HandleFunc("POST /server/restore", s.restore)
 	mux.HandleFunc("GET /server/operators", s.operators)
 	mux.HandleFunc("POST /server/operators", s.changeOperator)
@@ -308,6 +311,36 @@ func (s *Server) archives(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"code": "archives_unconfirmed"})
 	default:
 		writeJSON(w, http.StatusOK, list)
+	}
+}
+
+// totals answers the family goals' two reads of a world: its counters at its newest confirmed stop, or with a
+// goal's query each player's positive contribution to one counter since the goal's baseline. The answer names no
+// one unless the leaderboard is asked for, and nothing logged names a player or carries a reading.
+func (s *Server) totals(w http.ResponseWriter, r *http.Request) {
+	request, ok := parseTotalsQuery(r.URL.RawQuery)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "bad_request"})
+		return
+	}
+	var answer any
+	var err error
+	if request.goal == nil {
+		answer, err = s.Launcher.Totals(r.Context(), request.world)
+	} else {
+		answer, err = s.Launcher.Contributions(r.Context(), *request.goal)
+	}
+	switch {
+	case errors.Is(err, ErrUnknownWorld):
+		writeJSON(w, http.StatusConflict, map[string]string{"code": "unknown_world"})
+	case errors.Is(err, ErrNoTotals):
+		s.Log.Info("totals", "world", request.world, "outcome", "no_totals", "detail", err.Error())
+		writeJSON(w, http.StatusNotFound, map[string]string{"code": "no_totals"})
+	case err != nil:
+		s.Log.Error("totals", "world", request.world, "err", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"code": "totals_unconfirmed"})
+	default:
+		writeJSON(w, http.StatusOK, answer)
 	}
 }
 
