@@ -210,6 +210,39 @@ func TestTheCutoffIsExclusiveAndNoPlayAfterTheDeadlineCounts(t *testing.T) {
 	sameJSON(t, before, fixture(t, "contributions-after.json"))
 }
 
+func TestCompletedGoalKeepsItsFinalSampleAfterArchivePruning(t *testing.T) {
+	g := newGoalRig(t)
+	q := goal(t, "diamond_ore", "20261222T070000Z", false)
+	before, err := g.worlds.Contributions(context.Background(), q)
+	if err != nil || before.Total != 12 {
+		t.Fatalf("before pruning: %v %v", before, err)
+	}
+	// Only the older weekly archive and later stops remain after pruning.
+	g.bucket.pages = nil
+	g.archive("survival", firstStop, true)
+	for hour := 0; hour < 14; hour++ {
+		g.archive("survival", fmt.Sprintf("20261223T%02d0000Z", hour), true)
+	}
+	const prefix = "instances/survival/readings/confirmed/"
+	g.bucket.objects[prefix+secondStop] = nil
+	g.bucket.objects["instances/creative/readings/confirmed/20261222T010000Z"] = nil
+	g.bucket.objects[prefix+"20261222T020000Z.json"] = nil
+	g.bucket.objects[prefix+"20261222T070000Z"] = nil
+	after, err := g.worlds.Contributions(context.Background(), q)
+	if err != nil || after.Total != before.Total || after.TakenAt != before.TakenAt {
+		t.Fatalf("after pruning: %v %v", after, err)
+	}
+	g.bucket.pages[0] = g.bucket.pages[0][2:]
+	after, err = g.worlds.Contributions(context.Background(), q)
+	if err != nil || after.Total != 12 {
+		t.Fatalf("no weekly archive: %v %v", after, err)
+	}
+	g.bucket.objects[prefix+"20261222T010000Z"] = nil
+	if _, err := g.worlds.Contributions(context.Background(), q); !errors.Is(err, ErrTotalsUnconfirmed) {
+		t.Fatalf("pruned stop missing its reading: %v", err)
+	}
+}
+
 func TestARemovedPlayersScoreStillCountsInTheTotalButHasNoRow(t *testing.T) {
 	g := newGoalRig(t)
 	g.shared.params[allowlistName] = `[{"edition":"java","uuid":"a1e00000-0000-4000-8000-000000000001","name":"AlexTest"},{"edition":"bedrock","uuid":"00000000-0000-0000-0009-000000000002","name":"Bedrock Two"}]`

@@ -219,6 +219,43 @@ func (w *Worlds) confirmedStops(ctx context.Context, launcher *Launcher) ([]time
 	return stops, nil
 }
 
+// Archive pruning keeps the stop timestamp even when no counters could be saved.
+// Otherwise an older weekly backup could silently replace a goal's final sample.
+func (w *Worlds) finalStop(ctx context.Context, q ContributionQuery, stops []time.Time) (time.Time, error) {
+	var newest time.Time
+	for _, stop := range stops {
+		if stop.Before(q.Before) {
+			newest = stop
+		}
+	}
+	if len(stops) > 0 && stops[len(stops)-1].Before(q.Before) {
+		return newest, nil
+	}
+	prefix := "instances/" + q.World + "/readings/confirmed/"
+	pages := s3.NewListObjectsV2Paginator(w.S3, &s3.ListObjectsV2Input{Bucket: aws.String(w.BackupBucket), Prefix: aws.String(prefix)},
+		func(o *s3.ListObjectsV2PaginatorOptions) { o.StopOnDuplicateToken = true })
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(ctx)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if aws.ToBool(page.IsTruncated) && !pages.HasMorePages() {
+			return time.Time{}, errors.New("incomplete stop list")
+		}
+		for _, item := range page.Contents {
+			stamp, ok := strings.CutPrefix(aws.ToString(item.Key), prefix)
+			if !ok {
+				continue
+			}
+			stop, err := time.Parse(stampLayout, stamp)
+			if err == nil && stop.After(newest) && stop.Before(q.Before) {
+				newest = stop
+			}
+		}
+	}
+	return newest, nil
+}
+
 func unconfirmed(err error) error {
 	return fmt.Errorf("%w: %w", ErrTotalsUnconfirmed, err)
 }
@@ -283,13 +320,11 @@ func (w *Worlds) Contributions(ctx context.Context, query ContributionQuery) (Co
 	if err != nil {
 		return Contributions{}, unconfirmed(err)
 	}
-	at := -1
-	for i, stop := range stops {
-		if stop.Before(query.Before) {
-			at = i
-		}
+	sample, err := w.finalStop(ctx, query, stops)
+	if err != nil {
+		return Contributions{}, unconfirmed(err)
 	}
-	if at < 0 || stops[at].Before(query.Start) {
+	if sample.IsZero() || sample.Before(query.Start) {
 		return Contributions{}, unconfirmed(errors.New("no confirmed stop between the baseline and the cutoff"))
 	}
 	start, err := w.readingAt(ctx, query.World, query.Start)
@@ -300,8 +335,8 @@ func (w *Worlds) Contributions(ctx context.Context, query ContributionQuery) (Co
 		return Contributions{}, unconfirmed(err)
 	}
 	latest := start
-	if !stops[at].Equal(query.Start) {
-		if latest, err = w.readingAt(ctx, query.World, stops[at]); err != nil {
+	if !sample.Equal(query.Start) {
+		if latest, err = w.readingAt(ctx, query.World, sample); err != nil {
 			return Contributions{}, unconfirmed(fmt.Errorf("the sample: %w", err))
 		}
 	}

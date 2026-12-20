@@ -1422,8 +1422,9 @@ def make_aws_handler(state: StandinState):
                             sha_key = arch["key"] + ".sha256"
                             if arch.get("sha256") and sha_key.startswith(prefix):
                                 all_objs.append({"key": sha_key, "size": 65, "last_modified": arch["last_modified"]})
-                    if prefix in state.readings:
-                        all_objs.append({"key": prefix, "size": len(state.readings[prefix]), "last_modified": iso_z(utc_now())})
+                    for name, payload in state.readings.items():
+                        if name.startswith(prefix):
+                            all_objs.append({"key": name, "size": len(payload), "last_modified": iso_z(utc_now())})
                     all_objs.sort(key=lambda o: o["key"])
                     start_idx = int(token) if token.isdigit() else 0
                     page = all_objs[start_idx : start_idx + max_keys]

@@ -219,9 +219,12 @@ class FakeHost:
         self.calls.append(("s3", "put-reading", key))
         if self.reading_failure:
             raise self.reading_failure
-        if key in self.stored:
+        if body is None:
+            self.stored[key] = b""
+        elif key in self.stored:
             raise crafty.CraftyError("AWS put-object failed")
-        self.stored[key] = body.read_bytes()
+        else:
+            self.stored[key] = body.read_bytes()
 
     def aws(self, region, *arguments):
         self.calls.append(arguments)
@@ -1099,7 +1102,7 @@ class AdapterTests(unittest.TestCase):
             host.stored[f"{prefix}202609{day:02d}T000000Z.tar.gz.sha256"] = b"x"
         host.stored[f"{prefix}notes.txt"] = b"keep"
         adapter.prune(config(self.root)["backup"], prefix)
-        kept = sorted(host.stored)
+        kept = sorted(key for key in host.stored if key.startswith(prefix))
         self.assertEqual(len(kept), 2 * crafty.KEEP_ARCHIVES + 1)
         self.assertNotIn(f"{prefix}20260901T000000Z.tar.gz.sha256", kept)
         self.assertIn(f"{prefix}notes.txt", kept)
@@ -3946,6 +3949,46 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(keys, [f"{prefix}{self.STAMP}.tar.gz"])
         self.assertTrue(all(key.startswith(prefix) for key in present))
         self.assertNotIn("readings", " ".join(present))
+
+    def test_pruning_keeps_confirmation_even_for_a_stop_whose_reading_failed(self):
+        self.put("players/stats", self.UUID_A)
+        stamps = [f"20261221T{hour:02d}0000Z" for hour in range(crafty.KEEP_ARCHIVES + 3)]
+        for index, stamp in enumerate(stamps):
+            self.host.now = lambda: utc(stamp)
+            self.host.reading_failure = crafty.CraftyError("unavailable") if index == 1 else None
+            _, warning = self.stop()
+            self.assertEqual(bool(warning), index == 1)
+        prefix = "instances/survival/"
+        for stamp in stamps[:3]:
+            self.assertNotIn(prefix + "crafty/" + stamp + ".tar.gz", self.host.stored)
+            self.assertEqual(self.host.stored.get(prefix + "readings/confirmed/" + stamp), b"")
+        self.assertIn(prefix + "readings/" + stamps[0] + ".json", self.host.stored)
+        self.assertNotIn(prefix + "readings/" + stamps[1] + ".json", self.host.stored)
+
+    def test_a_failed_confirmation_defers_pruning_without_invalidating_the_new_backup(self):
+        prefix = "instances/survival/crafty/"
+        for hour in range(crafty.KEEP_ARCHIVES):
+            key = f"{prefix}20261221T{hour:02d}0000Z.tar.gz"
+            self.host.stored[key] = b"archive"
+            self.host.stored[key + ".sha256"] = b"checksum"
+        self.host.now = lambda: utc("20261221T180000Z")
+        put = self.host.store_reading
+
+        def fail_marker(region, bucket, key, body):
+            if body is None:
+                raise crafty.CraftyError("could not record stop")
+            put(region, bucket, key, body)
+
+        self.host.store_reading = fail_marker
+        answer, warnings = self.stop()
+        self.assertEqual(answer["backup"], "complete")
+        self.assertIn("could not prune", warnings)
+        self.assertIn(prefix + "20261221T000000Z.tar.gz.sha256", self.host.stored)
+        self.assertIn(prefix + "20261221T180000Z.tar.gz.sha256", self.host.stored)
+        self.host.store_reading = put
+        self.adapter.prune(self.adapter.config["backup"], prefix)
+        self.assertNotIn(prefix + "20261221T000000Z.tar.gz", self.host.stored)
+        self.assertIn("instances/survival/readings/confirmed/20261221T000000Z", self.host.stored)
 
     def test_a_stop_without_a_provisioned_host_reads_nothing(self):
         (self.root / "crafty" / "state" / "survival-provisioned").unlink()

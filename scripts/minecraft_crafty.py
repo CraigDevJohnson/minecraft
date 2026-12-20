@@ -264,11 +264,12 @@ class Host:
         if code:
             raise CraftyError("AWS upload failed")
 
-    def store_reading(self, region: str, bucket: str, key: str, body: Path) -> None:
-        """Create the goal reading's object, never replacing one, within a short limit of its own."""
+    def store_reading(self, region: str, bucket: str, key: str, body: Path | None) -> None:
+        """Write an immutable reading or an empty, repeatable confirmation when its archive is pruned."""
         command = ["aws", "--region", region, "--output", "json", "--no-cli-pager", "--cli-connect-timeout", "2",
-                   "--cli-read-timeout", str(READING_UPLOAD_SECONDS), "s3api", "put-object", "--bucket", bucket, "--key", key,
-                   "--body", str(body), "--content-type", "application/json", "--if-none-match", "*"]
+                   "--cli-read-timeout", str(READING_UPLOAD_SECONDS), "s3api", "put-object", "--bucket", bucket, "--key", key]
+        if body is not None:
+            command.extend(["--body", str(body), "--content-type", "application/json", "--if-none-match", "*"])
         try:
             result = subprocess.run(command, capture_output=True, timeout=READING_UPLOAD_SECONDS, check=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1062,6 +1063,11 @@ class Adapter:
         for key in keys:
             if key >= oldest_recent or key in weekly:
                 continue
+            if f"{key}.sha256" in present:
+                # A goal can end at a stop whose archive ages out, even when that stop's reading failed.
+                stamp = key.removeprefix(prefix).removesuffix(".tar.gz")
+                marker = f"{prefix.removesuffix('crafty/')}readings/confirmed/{stamp}"
+                self.host.store_reading(backup["region"], backup["bucket"], marker, None)
             self.host.aws(backup["region"], "s3api", "delete-object", "--bucket", backup["bucket"], "--key", key)
             self.host.aws(backup["region"], "s3api", "delete-object", "--bucket", backup["bucket"], "--key", f"{key}.sha256")
 

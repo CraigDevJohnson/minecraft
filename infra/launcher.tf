@@ -140,7 +140,11 @@ resource "aws_iam_role_policy" "launcher" {
         Action   = ["s3:ListBucket"]
         Resource = [local.backup_bucket_arn]
         Condition = {
-          StringLike = { "s3:prefix" = concat([for id in local.world_ids : "instances/${id}/crafty/*"], local.goal_reading_keys) }
+          StringLike = { "s3:prefix" = concat(
+            [for id in local.world_ids : "instances/${id}/crafty/*"],
+            [for id in local.world_ids : "instances/${id}/readings/confirmed/"],
+            local.goal_reading_keys,
+          ) }
         }
       },
       {

@@ -638,7 +638,10 @@ def cmd_reading(args: argparse.Namespace) -> int:
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
-    if not args.no_archive:
+    if args.no_archive:
+        marker = f"instances/{world}/readings/confirmed/{stamp}"
+        http_json("POST", f"{ctrl_url}/__control/state", {"reading": {"key": marker, "body_b64": ""}})
+    else:
         http_json("POST", f"{ctrl_url}/__control/state", {"archive": {"world": world, "key": key, "sha256": hashlib.sha256(key.encode()).hexdigest()}})
     names = [identity["name"] for identity in scenario["identities"].values()]
     leaked = [name for name in names if name in warnings.getvalue()]
@@ -1414,7 +1417,7 @@ def build_parser() -> argparse.ArgumentParser:
     prd.add_argument("--stop", type=int, default=1, help="Which stop of tests/fixtures/family-goals/stops.json (1-based)")
     prd.add_argument("--stamp", help="Archive stamp to use in place of the fixture's, e.g. 20261222T000000Z")
     prd.add_argument("--fail", choices=["none", "upload", "stats"], default="none", help="upload: the host cannot store the reading; stats: a statistics file is unreadable")
-    prd.add_argument("--no-archive", action="store_true", help="Store the reading only, with no archive beside it")
+    prd.add_argument("--no-archive", action="store_true", help="Model a confirmed stop after archive pruning with only its timestamp marker and any reading")
     prd.add_argument("--seed-allowlist", action="store_true", help="Seed the family allowlist from the fixture first")
     prd.add_argument("--without", help="With --seed-allowlist, leave this invented name off the allowlist")
     prd.add_argument("--step")

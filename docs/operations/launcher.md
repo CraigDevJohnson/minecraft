@@ -149,6 +149,8 @@ The host writes `instances/<world>/readings/<archive stamp>.json` after recordin
 
 The Launcher has `s3:GetObject` only for `instances/<world>/readings/????????T??????Z.json`. It lists ordinary archives to find confirmed stops. [S3 can return 403 for a missing object](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html). After a denied read the Launcher checks the exact reading key with `ListObjectsV2`. Only a successful empty listing confirms absence. A present but unreadable object or a failed listing returns `502`.
 
+Pruning keeps an empty marker at `instances/<world>/readings/confirmed/<archive stamp>` before deleting a verified archive. This preserves the date of a finished goal's last stop even if that stop has no readable counters. The Launcher can list those timestamps. It reads no marker contents. Each marker expires after 120 days. If the marker write fails, the current backup stays complete and pruning retries at the next stop.
+
 ### Roll out family goals
 
 1. An administrator publishes the [updated boundary](operator-role/launcher-boundary.json.example) with `ReadGoalReadings` following [cloud controls](cloud-controls.md#one-time-setup).

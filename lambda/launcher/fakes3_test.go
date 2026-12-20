@@ -61,8 +61,10 @@ func (f *fakeS3) ListObjectsV2(_ context.Context, input *s3.ListObjectsV2Input, 
 	}
 	output := &s3.ListObjectsV2Output{IsTruncated: aws.Bool(f.missingToken)}
 	if key := aws.ToString(input.Prefix); strings.Contains(key, "/readings/") {
-		if _, found := f.objects[key]; found {
-			output.Contents = []s3types.Object{{Key: input.Prefix}}
+		for object := range f.objects {
+			if strings.HasPrefix(object, key) {
+				output.Contents = append(output.Contents, s3types.Object{Key: aws.String(object)})
+			}
 		}
 		return output, nil
 	}

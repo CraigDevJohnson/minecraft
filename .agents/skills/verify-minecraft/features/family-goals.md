@@ -47,6 +47,15 @@ $C reading --stop 2 --stamp 20261224T050000Z --step confirmed-reading
 $C request GET "/server/totals?world=survival" --expect-status 502 --expect-json code=totals_unconfirmed --step denied
 $C state s3 --fault none
 $C request GET "/server/totals?world=survival" --expect-status 200 --expect-json totals.logs=125 --step readable
+
+# 5. Only the first archive and a post-deadline archive remain. The final score stays at 12.
+$C state archive clear survival
+$C state archive add survival 20261220T031000Z
+$C state archive add survival 20270103T010000Z
+$C reading --stop 2 --no-archive --step pruned-stop
+$C request GET "/server/totals?$G&leaderboard=0" --expect-status 200 --expect-json total=12 --step after-pruning
+$C reading --stop 2 --stamp 20261225T050000Z --fail upload --no-archive --step pruned-failure
+$C request GET "/server/totals?$G&leaderboard=0" --expect-status 502 --expect-json code=totals_unconfirmed --step no-older-score
 ```
 
 Remove a player from the allowlist with `POST /__control/state` `{"ssm_param": {"name": "/minecraft/verify/allowlist", "value": "<json>"}}` and the same goal answer keeps its `total` and drops that player's row. `state show` lists the stored `readings` keys.

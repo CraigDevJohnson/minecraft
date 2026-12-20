@@ -14,11 +14,13 @@ A failed reading prints one warning without player details. It cannot invalidate
 
 The site stores the goal settings and the starting stop time. For each goal the Launcher finds the newest confirmed ordinary stop before the exclusive cutoff. It subtracts each player's starting counter from their counter at that stop. A new player starts at zero. A decrease after a restore contributes zero. The family total includes contributions from players who have since left.
 
+Before pruning a confirmed archive, the host preserves its timestamp as an empty object under `instances/<world>/readings/confirmed/`. If that write fails, pruning waits for another stop. Even a stop that failed to save its counters needs a marker. Otherwise the Launcher could silently substitute an older weekly backup for the final stop.
+
 Only a site role signed through the Function URL can request leaderboard rows. A leaderboard request joins positive scores to the current allowlist. Renaming a player preserves their score. Removing them removes their name. Tied scores share a rank, ordered by name and then edition. The [totals route](../operations/launcher.md#family-goals) sends no account identifiers to the site.
 
 ## Consequences
 
 - The Launcher can read only stamped JSON readings. It lists archive names to establish which stops completed. When S3 denies a read, it can check the precise reading key. An unavailable or faulty reading never earns a guessed score.
-- The bucket expires only the readings after 120 days. The existing rule removes superseded versions after 14 days. A separate rule clears expired delete markers under the reading prefixes. A goal needs its starting reading for its whole duration.
+- The bucket expires readings and confirmation markers 120 days after each object is written. The existing rule removes superseded versions after 14 days. A separate rule clears expired delete markers under the reading prefixes. A goal needs its starting reading for its whole duration.
 - The Owner must publish the updated Launcher boundary and approve a Deploy before live use. A World needs a start with the updated adapter and a successful stop for its first reading.
 - Storing the players' names in each reading would keep old names after a removal or rename. Saving just the latest totals would lose the starting point and the last stop before the deadline.
