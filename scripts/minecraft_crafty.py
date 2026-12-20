@@ -78,6 +78,19 @@ KEEP_WEEKS = 4
 CRASH_CHECK_SECONDS = 30
 POLL_SECONDS = 5
 STORAGE_FIELDS = ("size_bytes", "available_bytes", "used_percent")
+READING_PLAYERS = 512
+READING_BODY_LIMIT = 200 * 1024
+READING_ENTRIES = 4096
+READING_FILE_LIMIT = 1024 * 1024
+READING_BYTES = 16 * 1024 * 1024
+READING_READ_SECONDS = 3
+READING_UPLOAD_SECONDS = 4
+SAFE_INTEGER = 2**53 - 1
+STATS_FILE = re.compile(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.json", re.IGNORECASE)
+DIAMOND_ORES = ("minecraft:diamond_ore", "minecraft:deepslate_diamond_ore")
+# Vanilla logs and their stripped logs, not wood, hyphae or stems.
+LOGS = tuple(f"minecraft:{stripped}{tree}_log" for stripped in ("", "stripped_")
+             for tree in ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "pale_oak"))
 PLAYER_FILE_LIMIT = 4096
 ALLOWLIST_LIMIT = 1024 * 1024
 PROPERTIES_LIMIT = 1024 * 1024
@@ -99,6 +112,10 @@ LISTED = re.compile(LOG_LINE + r"There are (?:no whitelisted players|\d+ whiteli
 
 class CraftyError(Exception):
     """A request that must not be reported as success."""
+
+
+class ReadingError(Exception):
+    """Why a stop has no goal reading. The text is fixed and names no player, so it may be printed."""
 
 
 def load_config(path: Path) -> dict:
@@ -246,6 +263,19 @@ class Host:
             raise
         if code:
             raise CraftyError("AWS upload failed")
+
+    def store_reading(self, region: str, bucket: str, key: str, body: Path | None) -> None:
+        """Write an immutable reading or an empty, repeatable confirmation when its archive is pruned."""
+        command = ["aws", "--region", region, "--output", "json", "--no-cli-pager", "--cli-connect-timeout", "2",
+                   "--cli-read-timeout", str(READING_UPLOAD_SECONDS), "s3api", "put-object", "--bucket", bucket, "--key", key]
+        if body is not None:
+            command.extend(["--body", str(body), "--content-type", "application/json", "--if-none-match", "*"])
+        try:
+            result = subprocess.run(command, capture_output=True, timeout=READING_UPLOAD_SECONDS, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise CraftyError("AWS put-object could not finish") from exc
+        if result.returncode:
+            raise CraftyError("AWS put-object failed")
 
     # How long a download may take, read included. With Crafty's 5 minutes to come up, a restore still answers
     # inside the launcher's 30-minute command limit with its own reason.
@@ -801,6 +831,7 @@ class Adapter:
             self.record(instance, backup="failed", boot_id=self.host.boot_id())
             raise
         self.record(instance, backup="complete", **stored, boot_id=self.host.boot_id(), fingerprint=before)
+        self.record_reading(instance, server, stored["key"])
         return result
 
     def unchanged_backup(self, instance: str) -> dict | None:
@@ -988,6 +1019,35 @@ class Adapter:
             print(f"warning: could not prune old archives: {exc}", file=sys.stderr)
         return {"key": key, "sha256": digest}
 
+    def record_reading(self, instance: str, server: dict, archive_key: str) -> None:
+        """Publish optional goal counters only after the backup succeeds (ADR 0012)."""
+        backup = self.config["backup"]
+        stamp = archive_key.rsplit("/", 1)[-1].removesuffix(".tar.gz")
+        try:
+            with _ServerFolder(self.server_dir(server)) as folder:
+                players = _Reading(folder, instance, self.host.monotonic).players()
+            taken_at = datetime.datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").strftime("%Y-%m-%dT%H:%M:%SZ")
+            body = json.dumps({"schema": 1, "world": instance, "taken_at": taken_at, "players": players},
+                              sort_keys=True, separators=(",", ":")).encode() + b"\n"
+            if len(body) > READING_BODY_LIMIT:
+                raise ReadingError("the goal reading is too large")
+            staging = self.root / "crafty" / "staging"
+            staging.mkdir(mode=0o700, parents=True, exist_ok=True)
+            key = f"instances/{instance}/readings/{stamp}.json"
+            with tempfile.NamedTemporaryFile("wb", dir=staging, suffix=".reading") as output:
+                output.write(body)
+                output.flush()
+                self.host.store_reading(backup["region"], backup["bucket"], key, Path(output.name))
+        except ReadingError as exc:
+            reason = str(exc)
+        except (CraftyError, OSError):
+            reason = "the host could not store it"
+        except Exception:
+            reason = "unexpected failure"
+        else:
+            return
+        print(f"warning: no goal reading stored for this stop: {reason}", file=sys.stderr)
+
     def stored(self, backup: dict, prefix: str) -> tuple[dict, list]:
         listing = self.host.aws(backup["region"], "s3api", "list-objects-v2", "--bucket", backup["bucket"], "--prefix", prefix)
         present = {item.get("Key", ""): item.get("Size", 0) for item in listing.get("Contents", [])}
@@ -1003,6 +1063,11 @@ class Adapter:
         for key in keys:
             if key >= oldest_recent or key in weekly:
                 continue
+            if f"{key}.sha256" in present:
+                # A goal can end at a stop whose archive ages out, even when that stop's reading failed.
+                stamp = key.removeprefix(prefix).removesuffix(".tar.gz")
+                marker = f"{prefix.removesuffix('crafty/')}readings/confirmed/{stamp}"
+                self.host.store_reading(backup["region"], backup["bucket"], marker, None)
             self.host.aws(backup["region"], "s3api", "delete-object", "--bucket", backup["bucket"], "--key", key)
             self.host.aws(backup["region"], "s3api", "delete-object", "--bucket", backup["bucket"], "--key", f"{key}.sha256")
 
@@ -1512,6 +1577,10 @@ class _ServerFolder:
             raise CraftyError(f"{path} in the server folder is not reached through plain folders") from exc
         return current, name
 
+    def open_directory(self, path: str) -> int:
+        """Return an open descriptor for a directory under the server root. The caller closes it."""
+        return self._parent(path + "/")[0]
+
     def read_properties(self) -> bytes:
         try:
             fd = os.open("server.properties", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
@@ -1649,6 +1718,122 @@ class _ServerFolder:
             raise CraftyError(f"{path} could not be removed from the server folder") from exc
         finally:
             os.close(folder)
+
+
+class _Reading:
+    """The player statistics of a stopped world, read through its _ServerFolder and within READING_* bounds. Any
+    unreadable or faulty file ends the reading: counters are never filled in from what could not be read."""
+
+    def __init__(self, folder: "_ServerFolder", world: str, monotonic):
+        self.folder, self.world, self.monotonic = folder, world, monotonic
+        self.deadline, self.spent = monotonic() + READING_READ_SECONDS, 0
+
+    def players(self) -> dict:
+        """Each player's five counters under the digest of their server identity. The current layout
+        (players/stats) wins over the legacy one (stats) for the same UUID, so a player counts once."""
+        level = self.level_name()
+        try:
+            os.close(self.folder.open_directory(level))
+        except FileNotFoundError:
+            raise ReadingError("the world folder is missing") from None
+        except CraftyError:
+            raise ReadingError("the world folder is not a plain folder") from None
+        current = self.layout(f"{level}/players/stats", ())
+        found = {**self.layout(f"{level}/stats", current), **current}
+        if len(found) > READING_PLAYERS:
+            raise ReadingError("the world has too many players' statistics")
+        players = {reading_digest(self.world, uuid): self.counters(data) for uuid, data in found.items()}
+        self.check_time()
+        return players
+
+    def level_name(self) -> str:
+        name = "world"
+        for _, logical, _, _ in _property_lines(self.folder.read_properties()):
+            if logical:
+                key, value = _property_pair(logical)
+                if key == "level-name":
+                    name = value
+        if not name or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+            raise ReadingError("the level name is not a plain folder name")
+        return name
+
+    def layout(self, directory: str, skip) -> dict:
+        """UUID to bytes of each statistics file in directory except those of skip; nothing when it is not there."""
+        try:
+            fd = self.folder.open_directory(directory)
+        except FileNotFoundError:
+            return {}
+        except CraftyError:
+            raise ReadingError("a statistics folder is not a plain folder") from None
+        try:
+            names = {}
+            with os.scandir(fd) as entries:
+                for count, entry in enumerate(entries, 1):
+                    match = STATS_FILE.fullmatch(entry.name)
+                    if count > READING_ENTRIES:
+                        raise ReadingError("a statistics folder holds too many entries")
+                    if match is None:
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        raise ReadingError("a statistics file is not a regular file")
+                    if match[1].lower() in names:
+                        raise ReadingError("a player has two statistics files")
+                    names[match[1].lower()] = entry.name
+            return {uuid: self.read(fd, name) for uuid, name in sorted(names.items()) if uuid not in skip}
+        finally:
+            os.close(fd)
+
+    def check_time(self) -> None:
+        if self.monotonic() > self.deadline:
+            raise ReadingError("reading the statistics took too long")
+
+    def read(self, fd: int, name: str) -> bytes:
+        self.check_time()
+        try:
+            descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            with os.fdopen(descriptor, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ReadingError("a statistics file is not a regular file")
+                data = stream.read(READING_FILE_LIMIT + 1)
+        except OSError:
+            raise ReadingError("a statistics file could not be read") from None
+        self.spent += len(data)
+        if len(data) > READING_FILE_LIMIT or self.spent > READING_BYTES:
+            raise ReadingError("the statistics files are too large")
+        return data
+
+    @staticmethod
+    def counters(data: bytes) -> dict:
+        try:
+            document = json.loads(data)
+        except (ValueError, RecursionError):
+            raise ReadingError("a statistics file is not valid JSON") from None
+        stats = document.get("stats") if isinstance(document, dict) else None
+        if not isinstance(stats, dict) or any(not isinstance(stats.get(f"minecraft:{name}", {}), dict)
+                                              for name in ("mined", "killed", "custom", "crafted")):
+            raise ReadingError("a statistics file holds no statistics")
+        mined, killed, custom, crafted = (stats.get(f"minecraft:{name}", {}) for name in ("mined", "killed", "custom", "crafted"))
+
+        def count(value: object) -> int:
+            if type(value) is not int or not 0 <= value <= SAFE_INTEGER:
+                raise ReadingError("a statistic is not a count")
+            return value
+
+        counters = {
+            "diamond_ore": sum(count(mined.get(block, 0)) for block in DIAMOND_ORES),
+            "logs": sum(count(mined.get(block, 0)) for block in LOGS),
+            "mob_kills": count(custom.get("minecraft:mob_kills", 0)),
+            "crafted": sum(count(value) for value in crafted.values()),
+            "ender_dragon": count(killed.get("minecraft:ender_dragon", 0)),
+        }
+        if any(value > SAFE_INTEGER for value in counters.values()):
+            raise ReadingError("a statistic is not a count")
+        return counters
+
+
+def reading_digest(world: str, uuid: str) -> str:
+    """What a reading holds in place of a player's UUID. The Launcher computes it the same way from the allowlist."""
+    return hashlib.sha256(f"minecraft-reading:v1:{world}:{uuid}".encode()).hexdigest()
 
 
 def archive_week(key: str) -> tuple[int, int] | None:
@@ -2001,6 +2186,16 @@ def _property_lines(data: bytes):
         parts.clear()
 
 
+def _property_pair(logical: bytes) -> tuple[str | None, str | None]:
+    """Split at the first unescaped Java property separator."""
+    try:
+        line = logical.decode("utf-8")
+    except UnicodeDecodeError:
+        line = logical.decode("latin-1")
+    key, value = re.fullmatch(r"((?:\\.|[^\\=:\t\f ])*)[ \t\f]*[=:]?[ \t\f]*(.*)", line).groups()
+    return _unescape_property(key), _unescape_property(value)
+
+
 def merge_properties(current: bytes, values: dict) -> tuple[bytes, list[str]]:
     wanted = _property_values(values)
     entries, last = [], {}
@@ -2010,15 +2205,9 @@ def merge_properties(current: bytes, values: dict) -> tuple[bytes, list[str]]:
         newline = ending or newline
         if not logical:
             continue
-        try:
-            line = logical.decode("utf-8")
-        except UnicodeDecodeError:
-            line = logical.decode("latin-1")
-        # The first unescaped separator ends the key. Only the last occurrence takes effect.
-        key, value = re.fullmatch(r"((?:\\.|[^\\=:\t\f ])*)[ \t\f]*[=:]?[ \t\f]*(.*)", line).groups()
-        key = _unescape_property(key)
+        key, value = _property_pair(logical)
         if key in wanted:
-            last[key] = len(entries) - 1, ending, _unescape_property(value)
+            last[key] = len(entries) - 1, ending, value
 
     changed, missing = [], []
     for key, text in sorted(wanted.items()):

@@ -108,6 +108,12 @@ func (m *Manifest) world(id string) (World, bool) {
 	return World{}, false
 }
 
+// BackupS3 lists backup metadata and retrieves goal readings.
+type BackupS3 interface {
+	s3.ListObjectsV2APIClient
+	GetObject(ctx context.Context, input *s3.GetObjectInput, options ...func(*s3.Options)) (*s3.GetObjectOutput, error)
+}
+
 // ErrUnknownWorld means the request names a world the pinned server content does not have.
 var ErrUnknownWorld = errors.New("unknown world")
 
@@ -125,9 +131,8 @@ type Worlds struct {
 	ModsParameter      string
 	AllowlistParameter string
 	OperatorsParameter string
-	// S3 lists each world's archives in BackupBucket.
-	S3           s3.ListObjectsV2APIClient
-	BackupBucket string
+	S3                 BackupS3
+	BackupBucket       string
 	// LookupPlayer resolves a Java name or Bedrock gamertag to the account the server knows.
 	LookupPlayer func(ctx context.Context, edition, name string) (Player, error)
 }

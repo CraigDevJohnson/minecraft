@@ -483,6 +483,8 @@ class StandinState:
         self.faults: dict = {}
         self.requests: list[dict] = []
         self.pin_files: dict[str, bytes] = {}
+        # The goal readings the host adapter stored (instances/<world>/readings/<stamp>.json), by object key.
+        self.readings: dict[str, bytes] = {}
         self.procs: dict[str, dict] = {}
         self.ports: dict[str, int] = {}
         self.ca_crt: Path | None = None
@@ -535,6 +537,7 @@ class StandinState:
                 "s3": None,
             }
             self.pin_files = {}
+            self.readings = {}
 
     def record(self, service: str, op: str, target: str, status: int, details: dict | None = None) -> None:
         with self.lock:
@@ -1419,6 +1422,9 @@ def make_aws_handler(state: StandinState):
                             sha_key = arch["key"] + ".sha256"
                             if arch.get("sha256") and sha_key.startswith(prefix):
                                 all_objs.append({"key": sha_key, "size": 65, "last_modified": arch["last_modified"]})
+                    for name, payload in state.readings.items():
+                        if name.startswith(prefix):
+                            all_objs.append({"key": name, "size": len(payload), "last_modified": iso_z(utc_now())})
                     all_objs.sort(key=lambda o: o["key"])
                     start_idx = int(token) if token.isdigit() else 0
                     page = all_objs[start_idx : start_idx + max_keys]
@@ -1473,6 +1479,30 @@ def make_aws_handler(state: StandinState):
                     self.send_header("Content-Length", "0")
                     self.send_header("Connection", "close")
                     self.end_headers()
+                    return
+
+                if method == "GET" and key:
+                    key = urllib.parse.unquote(key)
+                    if not re.fullmatch(r"instances/[a-z0-9-]+/readings/[0-9]{8}T[0-9]{6}Z\.json", key):
+                        state.record("s3", "GetObject", key, 403, {"refused": True})
+                        send_xml(self, 403, "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>")
+                        return
+                    if state.faults.get("s3") == "reading-denied":
+                        state.record("s3", "GetObject", key, 403)
+                        send_xml(self, 403, "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>")
+                        return
+                    stored = state.readings.get(key)
+                    if stored is None:
+                        state.record("s3", "GetObject", key, 404)
+                        send_xml(self, 404, "<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>")
+                        return
+                    state.record("s3", "GetObject", key, 200, {"size": len(stored)})
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(stored)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(stored)
                     return
 
                 send_xml(self, 400, "<Error><Code>InvalidRequest</Code><Message>Unsupported S3 request</Message></Error>")
@@ -1618,6 +1648,7 @@ def make_control_handler(state: StandinState):
                         "geyser": dict(state.geyser),
                         "faults": dict(state.faults),
                         "ports": dict(state.ports),
+                        "readings": sorted(state.readings),
                     }
                 send_json(self, 200, data)
                 return
@@ -1669,6 +1700,12 @@ def make_control_handler(state: StandinState):
                                     "last_modified": ar.get("last_modified") or iso_z(utc_now()),
                                     "sha256": ar.get("sha256", "f" * 64),
                                 })
+                        if "reading" in body and isinstance(body["reading"], dict):
+                            rd = body["reading"]
+                            if rd.get("clear"):
+                                state.readings = {}
+                            else:
+                                state.readings[rd["key"]] = base64.b64decode(rd["body_b64"])
                         if "ping" in body and isinstance(body["ping"], dict):
                             state.update_ping_locked(body["ping"])
                         if "faults" in body and isinstance(body["faults"], dict):

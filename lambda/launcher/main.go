@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
@@ -246,7 +247,9 @@ func main() {
 		})
 		server.StartFailed = func() { writeMetric(os.Stdout, name, startFailureMetric, time.Now()) }
 		server.StopFailed = func() { writeMetric(os.Stdout, name, stopFailureMetric, time.Now()) }
-		server.Operator = signedOperator(RoleNames(os.Getenv("SITE_ROLE_ARNS")))
+		roles := os.Getenv("SITE_ROLE_ARNS")
+		server.Operator = signedOperator(RoleNames(roles))
+		server.Site = signedSite(roles)
 		proxy := httpadapter.NewV2(server.Handler())
 		lambda.Start(func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var t task
@@ -279,6 +282,27 @@ func main() {
 	if err := srv.ListenAndServe(); err != nil {
 		log.Error("serve", "err", err)
 		os.Exit(1)
+	}
+}
+
+// STS assumed-role ARNs contain the role name without its IAM path.
+func signedSite(roles string) func(*http.Request) bool {
+	sites := map[string]bool{}
+	for _, role := range strings.Split(roles, ",") {
+		account, path, ok := strings.Cut(strings.TrimSpace(role), ":role/")
+		name := path[strings.LastIndexByte(path, '/')+1:]
+		if ok && name != "" && strings.Contains(account, ":iam::") {
+			sites[strings.Replace(account, ":iam::", ":sts::", 1)+":assumed-role/"+name] = true
+		}
+	}
+	return func(r *http.Request) bool {
+		request, ok := core.GetAPIGatewayV2ContextFromContext(r.Context())
+		if !ok || request.Authorizer == nil || request.Authorizer.IAM == nil {
+			return false
+		}
+		caller := request.Authorizer.IAM.UserARN
+		slash := strings.LastIndexByte(caller, '/')
+		return slash > 0 && slash < len(caller)-1 && sites[caller[:slash]]
 	}
 }
 

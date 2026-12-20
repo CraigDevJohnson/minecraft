@@ -71,6 +71,36 @@ resource "aws_s3_bucket_lifecycle_configuration" "backups" {
       days_after_initiation = 1
     }
   }
+  # The family goals' readings (ADR 0012) are the only current objects that expire. Each world has its own
+  # rule for its own readings prefix, so no archive, Crafty state or other key can match. Versioning turns an
+  # expiry into a delete marker; the second rule clears the marker once the 14-day rule above has removed the
+  # reading's last version.
+  dynamic "rule" {
+    for_each = toset(local.world_ids)
+    content {
+      id     = "expire-${rule.value}-goal-readings"
+      status = "Enabled"
+      filter {
+        prefix = "instances/${rule.value}/readings/"
+      }
+      expiration {
+        days = 120
+      }
+    }
+  }
+  dynamic "rule" {
+    for_each = toset(local.world_ids)
+    content {
+      id     = "clear-${rule.value}-goal-reading-delete-markers"
+      status = "Enabled"
+      filter {
+        prefix = "instances/${rule.value}/readings/"
+      }
+      expiration {
+        expired_object_delete_marker = true
+      }
+    }
+  }
   lifecycle {
     prevent_destroy = true
   }

@@ -181,6 +181,16 @@ run "backups_remain_private_and_completed_points_do_not_age_out" {
   }
 
   assert {
+    condition = toset([for rule in aws_s3_bucket_lifecycle_configuration.backups.rule : jsonencode({ id = rule.id, prefix = rule.filter[0].prefix, days = try(rule.expiration[0].days, 0), markers = try(rule.expiration[0].expired_object_delete_marker, false) }) if length(rule.expiration) > 0]) == toset(flatten([
+      for world in ["survival", "creative", "adventure"] : [
+        jsonencode({ id = "expire-${world}-goal-readings", prefix = "instances/${world}/readings/", days = 120, markers = false }),
+        jsonencode({ id = "clear-${world}-goal-reading-delete-markers", prefix = "instances/${world}/readings/", days = 0, markers = true }),
+      ]
+    ]))
+    error_message = "Only each world's goal readings expire (120 days, then their delete markers); no archive, Crafty or other key has an expiry."
+  }
+
+  assert {
     condition     = jsondecode(aws_s3_bucket_policy.backups.policy).Statement[0].Effect == "Deny" && jsondecode(aws_s3_bucket_policy.backups.policy).Statement[0].Condition.Bool["aws:SecureTransport"] == "false"
     error_message = "Backup access must require TLS."
   }
@@ -550,13 +560,14 @@ run "launcher_starts_only_the_world_hosts_for_only_the_site" {
       jsonencode({ Sid = "StartGameOnlyOnWorldHostsWithShellDocument", Effect = "Allow", Action = ["ssm:SendCommand"], Resource = ["arn:aws:ec2:us-west-2:111122223333:instance/i-0fedcba9876543210", "arn:aws:ec2:us-west-2:111122223333:instance/i-0fedcba9876543210", "arn:aws:ec2:us-west-2:111122223333:instance/i-0fedcba9876543210", "arn:aws:ssm:us-west-2::document/AWS-RunShellScript"] }),
       jsonencode({ Sid = "FollowStart", Effect = "Allow", Action = ["ssm:GetCommandInvocation", "ssm:DescribeInstanceInformation"], Resource = "*" }),
       jsonencode({ Sid = "OwnStateOnly", Effect = "Allow", Action = ["ssm:GetParameter", "ssm:PutParameter"], Resource = ["arn:aws:ssm:us-west-2:111122223333:parameter/minecraft-test/launcher/worlds/survival/state", "arn:aws:ssm:us-west-2:111122223333:parameter/minecraft-test/launcher/worlds/creative/state", "arn:aws:ssm:us-west-2:111122223333:parameter/minecraft-test/launcher/worlds/adventure/state", "arn:aws:ssm:us-west-2:111122223333:parameter/minecraft-test/launcher/mods", "arn:aws:ssm:us-west-2:111122223333:parameter/minecraft-test/launcher/allowlist", "arn:aws:ssm:us-west-2:111122223333:parameter/minecraft-test/launcher/operators"] }),
-      jsonencode({ Sid = "ListWorldArchivesOnly", Effect = "Allow", Action = ["s3:ListBucket"], Resource = ["arn:aws:s3:::minecraft-test-example-backups"], Condition = { StringLike = { "s3:prefix" = ["instances/survival/crafty/*", "instances/creative/crafty/*", "instances/adventure/crafty/*"] } } }),
+      jsonencode({ Sid = "ListWorldArchivesAndCheckReadings", Effect = "Allow", Action = ["s3:ListBucket"], Resource = ["arn:aws:s3:::minecraft-test-example-backups"], Condition = { StringLike = { "s3:prefix" = ["instances/survival/crafty/*", "instances/creative/crafty/*", "instances/adventure/crafty/*", "instances/survival/readings/confirmed/", "instances/creative/readings/confirmed/", "instances/adventure/readings/confirmed/", "instances/survival/readings/????????T??????Z.json", "instances/creative/readings/????????T??????Z.json", "instances/adventure/readings/????????T??????Z.json"] } } }),
+      jsonencode({ Sid = "ReadGoalReadingsOnly", Effect = "Allow", Action = ["s3:GetObject"], Resource = ["arn:aws:s3:::minecraft-test-example-backups/instances/survival/readings/????????T??????Z.json", "arn:aws:s3:::minecraft-test-example-backups/instances/creative/readings/????????T??????Z.json", "arn:aws:s3:::minecraft-test-example-backups/instances/adventure/readings/????????T??????Z.json"] }),
       jsonencode({ Sid = "ReadOnlyCloudflareToken", Effect = "Allow", Action = ["ssm:GetParameter"], Resource = ["arn:aws:ssm:us-west-2:111122223333:parameter/minecraft-test/launcher/cloudflare-token"] }),
       jsonencode({ Sid = "DecryptTokenThroughSsmOnly", Effect = "Allow", Action = ["kms:Decrypt"], Resource = ["arn:aws:kms:us-west-2:111122223333:key/*"], Condition = { StringEquals = { "kms:ViaService" = "ssm.us-west-2.amazonaws.com" }, "ForAnyValue:StringEquals" = { "kms:ResourceAliases" = "alias/aws/ssm" } } }),
       jsonencode({ Sid = "FollowUpInItself", Effect = "Allow", Action = ["lambda:InvokeFunction"], Resource = ["arn:aws:lambda:us-west-2:111122223333:function:minecraft-test-dev-launcher"] }),
       jsonencode({ Sid = "OwnLogsOnly", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = ["arn:aws:logs:us-west-2:111122223333:log-group:/aws/lambda/minecraft-test-dev-launcher:*"] }),
     ])
-    error_message = "The launcher may start and stop only the world hosts and drive only their games, list only their archives, and reach only its own records, token and logs."
+    error_message = "The launcher may start and stop only the world hosts and drive only their games, list their archives, check and read only their goal readings, and reach only its own records, token and logs."
   }
 
   assert {

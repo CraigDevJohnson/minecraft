@@ -83,13 +83,17 @@ func ValidateAllowlistRequest(request AllowlistRequest) error {
 	if request.Operation != "add" && request.Operation != "remove" {
 		return fmt.Errorf("%w: operation must be add or remove", ErrBadAllowlistRequest)
 	}
-	switch request.Edition {
+	return validatePlayerName(request.Edition, request.Name)
+}
+
+func validatePlayerName(edition, name string) error {
+	switch edition {
 	case "java":
-		if !javaName.MatchString(request.Name) {
+		if !javaName.MatchString(name) {
 			return fmt.Errorf("%w: a Java name is 3 to 16 letters, digits or underscores", ErrBadAllowlistRequest)
 		}
 	case "bedrock":
-		if !validGamertag(request.Name) {
+		if !validGamertag(name) {
 			return fmt.Errorf("%w: a gamertag is letters, digits, spaces or underscores within 16 characters", ErrBadAllowlistRequest)
 		}
 	default:

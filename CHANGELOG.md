@@ -6,6 +6,7 @@ Notable changes to the family's Minecraft worlds and the tooling around them, ne
 
 ### Added
 
+- Add World totals and optional username leaderboards for [The Lobby's family goals](https://github.com/CraigDevJohnson/the-lobby/issues/282). After the [boundary update and Deploy](docs/operations/launcher.md#roll-out-family-goals), each stop records progress separately from its backup.
 - The weekly Security workflow scans both Lambdas with their pinned Go and fails on a known vulnerability their code can reach. Pull requests that change `lambda/` get the same scan (#139).
 - Operators can save a world's mod settings to a file, preview the differences, and reapply only the switches that still differ, even after an interruption (#130).
 - Server control and Task can list a world's archives and run a manual restore drill. The drill restores the newest ordinary backup of a stopped world, waits for it to become ready and times a normal stop (refs #134).

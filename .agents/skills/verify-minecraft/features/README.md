@@ -18,3 +18,7 @@ stand-in edge cases.
 - [idle-stop-and-pins.md](idle-stop-and-pins.md) — Driving `lambda/idlestop`
   empty-player timers over `127.0.0.1:25565`, active-player holds, idle
   drain + stop + DNS parking, and offline `scripts/check_pins.py` verification.
+- [family-goals.md](family-goals.md) — The goal readings each confirmed stop
+  stores (written by the real adapter code over synthetic statistics), and
+  `GET /server/totals` serving a world's totals and a goal's total and
+  leaderboard, with failed-upload, unreadable-statistics and denied-read cases.

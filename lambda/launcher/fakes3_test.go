@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"io"
+	"strings"
 	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -19,6 +22,27 @@ type fakeS3 struct {
 	missingToken bool
 	onList       func()
 	asked        []s3.ListObjectsV2Input
+	objects      map[string][]byte
+	getErr       error
+	got          []string
+}
+
+func (f *fakeS3) GetObject(ctx context.Context, input *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := aws.ToString(input.Key)
+	f.got = append(f.got, key)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+	body, ok := f.objects[key]
+	if !ok {
+		return nil, &s3types.NoSuchKey{}
+	}
+	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(body))}, nil
 }
 
 func (f *fakeS3) ListObjectsV2(_ context.Context, input *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
@@ -36,6 +60,14 @@ func (f *fakeS3) ListObjectsV2(_ context.Context, input *s3.ListObjectsV2Input, 
 		return nil, f.err
 	}
 	output := &s3.ListObjectsV2Output{IsTruncated: aws.Bool(f.missingToken)}
+	if key := aws.ToString(input.Prefix); strings.Contains(key, "/readings/") {
+		for object := range f.objects {
+			if strings.HasPrefix(object, key) {
+				output.Contents = append(output.Contents, s3types.Object{Key: aws.String(object)})
+			}
+		}
+		return output, nil
+	}
 	if page < len(f.pages) {
 		output.Contents = f.pages[page]
 	}

@@ -152,10 +152,18 @@ class ProtectedInfrastructurePolicyTests(unittest.TestCase):
 
     def test_no_age_expiration_of_current_backups_or_state(self):
         backup_lifecycle = resource_blocks(INFRA)["aws_s3_bucket_lifecycle_configuration.backups"]
+        # One whole-bucket rule never expires a current object; the only expiry is each world's own goal readings.
         self.assertEqual(len(re.findall(r"(?m)^  rule \{", backup_lifecycle)), 1)
-        self.assertNotIn('dynamic "rule"', backup_lifecycle)
-        self.assertRegex(backup_lifecycle, r"noncurrent_version_expiration\s*\{\s*noncurrent_days\s*=\s*14")
-        self.assertNotRegex(backup_lifecycle, r"(?<![a-z_])expiration\s*\{")
+        whole_bucket = re.search(r"(?m)^  rule \{.*?^  \}", backup_lifecycle, re.S).group(0)
+        self.assertRegex(whole_bucket, r"noncurrent_version_expiration\s*\{\s*noncurrent_days\s*=\s*14")
+        self.assertNotRegex(whole_bucket, r"(?<![a-z_])expiration\s*\{")
+        dynamic_rules = re.findall(r'(?m)^  dynamic "rule" \{.*?^  \}', backup_lifecycle, re.S)
+        self.assertEqual(len(dynamic_rules), 2)
+        for rule in dynamic_rules:
+            self.assertIn("for_each = toset(local.world_ids)", rule)
+            self.assertRegex(rule, r'prefix\s*=\s*"instances/\$\{rule\.value\}/readings/"')
+        self.assertRegex(dynamic_rules[0], r"expiration\s*\{\s*days\s*=\s*120\s*\}")
+        self.assertRegex(dynamic_rules[1], r"expiration\s*\{\s*expired_object_delete_marker\s*=\s*true\s*\}")
         self.assertFalse(
             any(name.startswith("aws_s3_bucket_lifecycle_configuration.") for name in resource_blocks(INFRA / "state-bootstrap"))
         )

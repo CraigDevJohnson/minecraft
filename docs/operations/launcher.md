@@ -20,6 +20,7 @@ The field is absent when someone is playing, the record belongs to another launc
 - `POST /server/restore` with `{"world": "creative", "archive": "20261016T031500Z.tar.gz"}` restores that archive and starts the game. It returns `202 starting` when accepted, `400 bad_request` for an invalid name, or `409 not_stopped` with the state when the world is in use. See [how a restore runs](#how-a-restore-runs) for the backup checks.
 - `GET /server/allowlist` lists the family's one allowlist, and `POST /server/allowlist` with `{operation, edition, name}` adds or removes one player on it ([below](#allowlist-changes)). Neither takes a world.
 - `GET /server/operators` lists each world's operators, and `POST /server/operators` with `{world, operation, edition, name}` makes one player of the allowlist an operator of one world, or no longer one ([below](#operators)).
+- `GET /server/totals` answers a world's counters at its last confirmed stop, or a goal's total and optional leaderboard ([below](#family-goals)).
 - `GET /mods` and `POST /mods` list and switch each world's mods ([below](#mods)).
 
 A site's role may call every route; only a forced stop is the operator's ([ADR 0011](../adr/0011-minecraft-admin-keeps-players-and-archives.md)). The site shows the mods, the allowlist, the archives and the operators only to a Member with its `minecraft-admin` grant.
@@ -128,6 +129,33 @@ The Launcher matches each archive with its `.tar.gz.sha256` file across all page
 Each entry also has `size` in bytes and `modified`, the time S3 stored that object in UTC. The listing omits checksum files. [Pruning](../adr/0004-crafty-multiverse-rebuild.md#weekly-recovery-points) normally leaves up to 18 ordinary recovery points per world. Incomplete uploads and failed cleanups can leave extras. No `world` means the first world. An unknown world returns `409` with `unknown_world`. A failed S3 listing returns `502` with `archives_unconfirmed`.
 
 The function lists the bucket with `s3:ListBucket` on those prefixes only, which its role and the launcher boundary allow ([deploy](#deploy)); it never reads an archive. The bucket comes from `BACKUP_BUCKET`, OpenTofu's `backup_bucket_name`.
+
+## Family goals
+
+`GET /server/totals` reads the statistics stored after a confirmed ordinary stop ([ADR 0012](../adr/0012-family-goals-read-world-totals.md)). Both responses use `Cache-Control: no-store`.
+
+- `?world=survival` returns the World, `taken_at` and the totals for `diamond_ore`, `logs`, `mob_kills`, `crafted` and `ender_dragon`. See the [aggregate example](../../tests/fixtures/family-goals/totals-after.json). It names nobody.
+- `?world=survival&counter=diamond_ore&start=2026-12-20T03:10:00Z&before=2027-01-02T07:00:00Z&leaderboard=1` returns contributions since the starting stop. All five parameters are required for this form. Use UTC to the second with a final `Z`. The cutoff is exclusive. The interval can span at most 120 days. The [leaderboard example](../../tests/fixtures/family-goals/contributions-after.json) shows tied ranks. With `leaderboard=0`, the [family total](../../tests/fixtures/family-goals/contributions-private-after.json) has no player rows.
+
+| Answer | Meaning |
+| --- | --- |
+| `400 bad_request` | A parameter is missing, repeated, unknown or out of range. |
+| `409 unknown_world` | The pinned content has no such World. |
+| `403 forbidden` | Only a signed site role can request usernames. The site must check the Member’s Minecraft access first. |
+| `404 no_totals` | No confirmed stop exists, the aggregate has no reading at the latest stop, or the goal's starting reading is absent. |
+| `502 totals_unconfirmed` | A read failed, a reading is invalid, or the stop needed to score a goal has no reading. The Launcher never substitutes an earlier stop. |
+
+The host writes `instances/<world>/readings/<archive stamp>.json` after recording the backup as complete. If it cannot read the statistics or save the reading, it logs a warning without player details and the stop still succeeds. The reading expires after 120 days.
+
+The Launcher has `s3:GetObject` only for `instances/<world>/readings/????????T??????Z.json`. It lists ordinary archives to find confirmed stops. [S3 can return 403 for a missing object](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html). After a denied read the Launcher checks the exact reading key with `ListObjectsV2`. Only a successful empty listing confirms absence. A present but unreadable object or a failed listing returns `502`.
+
+Pruning keeps an empty marker at `instances/<world>/readings/confirmed/<archive stamp>` before deleting a verified archive. This preserves the date of a finished goal's last stop even if that stop has no readable counters. The Launcher can list those timestamps. It reads no marker contents. Each marker expires after 120 days. If the marker write fails, the current backup stays complete and pruning retries at the next stop.
+
+### Roll out family goals
+
+1. An administrator publishes the [updated boundary](operator-role/launcher-boundary.json.example) with `ReadGoalReadings` following [cloud controls](cloud-controls.md#one-time-setup).
+2. Run the normal reviewed Deploy with all Worlds stopped. Review the reading access and the lifecycle rules for each World's readings prefix. The Launcher must still have no permission to read archive contents.
+3. After the next approved start and ordinary stop, compare the reading time with the stop archive and check one counter against the in-game statistics. Only use the signed site route. Dev and production control the same Worlds. Keep names and private data out of the evidence.
 
 ## Operators
 
@@ -241,4 +269,6 @@ Each status request makes, for each world, one EC2 describe, one or two SSM para
 
 ## Evidence limits
 
-`task check` runs the Go unit tests (state rules, start, stop, restore and retry, the follow-up runs' steps against fake AWS, Cloudflare and SSM answers, the worlds' configuration and its match with the pinned content, the mods switches, the allowlist's lookups, record and command, the archives listing, the operators' record, command and start file, token-safe errors and the HTTP answers) and the mocked plan assertions. None of this calls AWS. Before relying on it, a live check must show a start from the site reaching `ready` with DNS updated, a stop from the site or the workflow reaching `stopped` with the archive in S3 and the hostname parked, the page following an idle stop through `stopping` to `stopped`, and a restore from the workflow reaching `ready` with the archive's world. For the world hosts, none of that has been shown yet: the [proof run](worlds.md#the-proof-run-for-a-world) is that check, for each world.
+`task check` runs the Go unit tests (state rules, start, stop, restore and retry, the follow-up runs' steps against fake AWS, Cloudflare and SSM answers, the worlds' configuration and its match with the pinned content, the mods switches, the allowlist's lookups, record and command, the archives listing, the operators' record, command and start file, the family goals' totals and leaderboard over synthetic readings, token-safe errors and the HTTP answers) and the mocked plan assertions. None of this calls AWS. Before relying on it, a live check must show a start from the site reaching `ready` with DNS updated, a stop from the site or the workflow reaching `stopped` with the archive in S3 and the hostname parked, the page following an idle stop through `stopping` to `stopped`, and a restore from the workflow reaching `ready` with the archive's world. For the world hosts, none of that has been shown yet: the [proof run](worlds.md#the-proof-run-for-a-world) is that check, for each world.
+
+The [goal verification recipe](../../.agents/skills/verify-minecraft/features/family-goals.md) uses invented players. The [rollout check](#roll-out-family-goals) covers the real statistics layout and deployed permissions.

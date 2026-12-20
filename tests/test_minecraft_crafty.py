@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import os
+import shutil
 import socket
 import stat
 import subprocess
@@ -212,6 +213,19 @@ class FakeHost:
     def storage(self, root):
         return {"size_bytes": 100, "available_bytes": 60, "used_percent": 40}
 
+    reading_failure = None
+
+    def store_reading(self, region, bucket, key, body):
+        self.calls.append(("s3", "put-reading", key))
+        if self.reading_failure:
+            raise self.reading_failure
+        if body is None:
+            self.stored[key] = b""
+        elif key in self.stored:
+            raise crafty.CraftyError("AWS put-object failed")
+        else:
+            self.stored[key] = body.read_bytes()
+
     def aws(self, region, *arguments):
         self.calls.append(arguments)
         operation = arguments[1]
@@ -252,6 +266,7 @@ class AdapterTests(unittest.TestCase):
         server_dir = self.root / "crafty" / "servers" / SERVER_ID
         (server_dir / "survival").mkdir(parents=True)
         (server_dir / "survival" / "level.dat").write_bytes(b"world")
+        (server_dir / "server.properties").write_bytes(b"level-name=survival\n")
         self.marker = provisioned(self.root)
 
     def tearDown(self):
@@ -1087,7 +1102,7 @@ class AdapterTests(unittest.TestCase):
             host.stored[f"{prefix}202609{day:02d}T000000Z.tar.gz.sha256"] = b"x"
         host.stored[f"{prefix}notes.txt"] = b"keep"
         adapter.prune(config(self.root)["backup"], prefix)
-        kept = sorted(host.stored)
+        kept = sorted(key for key in host.stored if key.startswith(prefix))
         self.assertEqual(len(kept), 2 * crafty.KEEP_ARCHIVES + 1)
         self.assertNotIn(f"{prefix}20260901T000000Z.tar.gz.sha256", kept)
         self.assertIn(f"{prefix}notes.txt", kept)
@@ -1205,6 +1220,7 @@ class RetentionTests(unittest.TestCase):
         server_dir = self.root / "crafty" / "servers" / SERVER_ID
         (server_dir / "survival").mkdir(parents=True)
         (server_dir / "survival" / "level.dat").write_bytes(b"world")
+        (server_dir / "server.properties").write_bytes(b"level-name=survival\n")
         provisioned(self.root)
         self.api = FakeAPI(running=True)
         self.host = FakeHost(self.api)
@@ -1306,7 +1322,7 @@ class RetentionTests(unittest.TestCase):
                 self.store(f"{day:%Y%m%d}T{hour:02d}0000Z")
         self.drain_at("20261209T200000Z")
         self.assertEqual(len(self.recovery_points()), 18)
-        self.assertEqual(len(self.host.stored), 36)
+        self.assertEqual(len([key for key in self.host.stored if key.startswith(self.PREFIX)]), 36)
 
     def test_invalid_timestamps_never_displace_a_weekly_recovery_point(self):
         november_31 = self.store("20261131T120000Z")
@@ -1406,6 +1422,7 @@ class ContentTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.server = self.root / "crafty" / "servers" / SERVER_ID
         (self.server / "survival").mkdir(parents=True)
+        (self.server / "world").mkdir()  # Default level before server.properties exists.
         (self.server / "survival" / "level.dat").write_bytes(b"world")
         self.manifest = content_manifest()
         self.raknet = content_manifest("raknet")
@@ -3620,6 +3637,383 @@ class HostTests(unittest.TestCase):
                         with self.assertRaises(type(raised)) as caught:
                             crafty.Host().download("us-west-2", "bucket", "a/b.tar.gz", read)
                     self.assertIs(caught.exception, raised)
+
+
+FAMILY_GOALS = ROOT / "tests" / "fixtures" / "family-goals"
+
+
+def family_goals(name: str):
+    return json.loads((FAMILY_GOALS / name).read_text())
+
+
+def stats_document(**categories) -> bytes:
+    return json.dumps({"stats": categories, "DataVersion": 4000}).encode()
+
+
+class ReadingTests(unittest.TestCase):
+    """A confirmed stop stores one private reading of the world's player counters beside its archive (ADR 0012)."""
+
+    UUID_A = "a1e00000-0000-4000-8000-000000000001"
+    UUID_B = "b0b00000-0000-4000-8000-000000000003"
+    STAMP = "20261010T180000Z"
+    KEY = f"instances/survival/readings/{STAMP}.json"
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.server = self.root / "crafty" / "servers" / SERVER_ID
+        (self.server / "survival").mkdir(parents=True)
+        (self.server / "server.properties").write_bytes(b"level-name=survival\n")
+        provisioned(self.root, "survival")
+        self.api = FakeAPI(running=True, name="survival")
+        self.host = FakeHost(self.api)
+        self.adapter = crafty.Adapter(config(self.root, "survival"), self.api, self.host)
+
+    def put(self, layout: str, uuid: str, data: bytes | None = None, level: str = "survival") -> Path:
+        folder = self.server / level / layout
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{uuid}.json"
+        path.write_bytes(data if data is not None else stats_document())
+        return path
+
+    def stop(self) -> tuple[dict, str]:
+        self.api.is_running = True
+        with contextlib.redirect_stderr(io.StringIO()) as warnings:
+            result = self.adapter.stop("survival")
+        return result, warnings.getvalue()
+
+    def reading(self) -> dict:
+        return json.loads(self.host.stored[self.KEY])
+
+    def assertNoReading(self, warnings: str, reason: str) -> None:
+        self.assertEqual(warnings, f"warning: no goal reading stored for this stop: {reason}\n")
+        self.assertNotIn(self.KEY, self.host.stored)
+
+    def test_the_synthetic_family_reads_the_same_in_both_layouts_and_matches_the_fixture(self):
+        scenario = family_goals("stops.json")
+        for stop in scenario["stops"]:
+            with self.subTest(stamp=stop["stamp"]), tempfile.TemporaryDirectory() as scratch:
+                server = Path(scratch)
+                (server / "survival").mkdir()
+                (server / "server.properties").write_bytes(b"level-name=survival\n")
+                for file in stop["files"]:
+                    folder = server / "survival" / file["layout"]
+                    folder.mkdir(parents=True, exist_ok=True)
+                    uuid = scenario["identities"][file["identity"]]["uuid"]
+                    (folder / f"{uuid}.json").write_text(json.dumps({"stats": file["stats"], "DataVersion": 4000}))
+                with crafty._ServerFolder(server) as folder:
+                    players = crafty._Reading(folder, "survival", time.monotonic).players()
+                expected = family_goals(f"reading-{'before' if stop is scenario['stops'][0] else 'after'}.json")
+                self.assertEqual(players, expected["players"])
+
+    def test_a_stop_stores_the_reading_at_the_stamp_of_its_archive_and_nothing_else_in_it(self):
+        self.put("players/stats", self.UUID_A, stats_document(**{
+            "minecraft:mined": {"minecraft:diamond_ore": 2, "minecraft:deepslate_diamond_ore": 1, "minecraft:stone": 90},
+            "minecraft:custom": {"minecraft:mob_kills": 4, "minecraft:play_time": 77},
+            "minecraft:crafted": {"minecraft:stick": 3, "minecraft:torch": 4},
+            "minecraft:killed": {"minecraft:ender_dragon": 1, "minecraft:zombie": 5}}))
+        result, warnings = self.stop()
+        self.assertEqual((result["backup"], warnings), ("complete", ""))
+        digest = crafty.reading_digest("survival", self.UUID_A)
+        self.assertEqual(digest, hashlib.sha256(f"minecraft-reading:v1:survival:{self.UUID_A}".encode()).hexdigest())
+        body = self.host.stored[self.KEY]
+        self.assertEqual(json.loads(body), {"schema": 1, "world": "survival", "taken_at": "2026-10-10T18:00:00Z", "players": {
+            digest: {"diamond_ore": 3, "logs": 0, "mob_kills": 4, "crafted": 7, "ender_dragon": 1}}})
+        self.assertEqual(body, json.dumps(json.loads(body), sort_keys=True, separators=(",", ":")).encode() + b"\n")
+        for private in (self.UUID_A, "AlexTest", "play_time", "zombie", str(self.root)):
+            self.assertNotIn(private.encode(), body)
+        state = json.loads((self.root / "crafty" / "state" / "survival.json").read_text())
+        self.assertEqual((state["backup"], state["key"]), ("complete", f"instances/survival/crafty/{self.STAMP}.tar.gz"))
+        self.assertFalse(any((self.root / "crafty" / "staging").iterdir()))
+
+    def test_the_counters_are_the_five_families_and_a_missing_one_is_zero(self):
+        logs = {f"minecraft:{block}": 1 for block in (
+            "oak_log", "spruce_log", "birch_log", "jungle_log", "acacia_log", "dark_oak_log", "mangrove_log", "cherry_log",
+            "pale_oak_log", "stripped_oak_log", "stripped_spruce_log", "stripped_birch_log", "stripped_jungle_log",
+            "stripped_acacia_log", "stripped_dark_oak_log", "stripped_mangrove_log", "stripped_cherry_log", "stripped_pale_oak_log")}
+        not_logs = {f"minecraft:{block}": 100 for block in (
+            "oak_wood", "stripped_oak_wood", "oak_planks", "crimson_stem", "warped_stem", "bamboo_block", "ancient_debris", "gold_ore")}
+        self.put("players/stats", self.UUID_A, stats_document(**{"minecraft:mined": {**logs, **not_logs}}))
+        self.put("players/stats", self.UUID_B, stats_document())
+        self.assertEqual(self.stop()[1], "")
+        players = self.reading()["players"]
+        self.assertEqual(players[crafty.reading_digest("survival", self.UUID_A)],
+                         {"diamond_ore": 0, "logs": 18, "mob_kills": 0, "crafted": 0, "ender_dragon": 0})
+        self.assertEqual(players[crafty.reading_digest("survival", self.UUID_B)],
+                         {"diamond_ore": 0, "logs": 0, "mob_kills": 0, "crafted": 0, "ender_dragon": 0})
+        self.assertEqual(len(players), 2)
+
+    def test_the_current_layout_wins_over_the_legacy_one_and_a_player_counts_once(self):
+        self.put("players/stats", self.UUID_A, stats_document(**{"minecraft:mined": {"minecraft:diamond_ore": 8}}))
+        self.put("stats", self.UUID_A, stats_document(**{"minecraft:mined": {"minecraft:diamond_ore": 3}}))
+        self.put("stats", self.UUID_B, stats_document(**{"minecraft:mined": {"minecraft:diamond_ore": 6}}))
+        self.assertEqual(self.stop()[1], "")
+        players = self.reading()["players"]
+        self.assertEqual({digest: counters["diamond_ore"] for digest, counters in players.items()},
+                         {crafty.reading_digest("survival", self.UUID_A): 8, crafty.reading_digest("survival", self.UUID_B): 6})
+
+    def test_a_faulty_superseded_legacy_file_is_not_read_but_one_nobody_replaced_is_unavailable(self):
+        self.put("players/stats", self.UUID_A, stats_document(**{"minecraft:mined": {"minecraft:diamond_ore": 8}}))
+        self.put("stats", self.UUID_A, b"not json at all")
+        self.assertEqual(self.stop()[1], "")
+        self.assertEqual(len(self.reading()["players"]), 1)
+
+    def test_a_world_with_no_statistics_folder_reads_as_nobody_having_played(self):
+        self.assertEqual(self.stop()[1], "")
+        self.assertEqual(self.reading()["players"], {})
+
+    def test_faulty_input_is_unavailable_and_never_becomes_a_zero_or_a_partial_reading(self):
+        big = crafty.SAFE_INTEGER + 1
+        faults = {
+            "invalid JSON": b"{not json",
+            "no statistics": json.dumps({"DataVersion": 4000}).encode(),
+            "not an object": b"[1, 2]",
+            "a category that is not an object": stats_document(**{"minecraft:mined": [1]}),
+            "a count that is text": stats_document(**{"minecraft:mined": {"minecraft:diamond_ore": "5"}}),
+            "a fractional count": stats_document(**{"minecraft:mined": {"minecraft:diamond_ore": 1.5}}),
+            "a negative count": stats_document(**{"minecraft:custom": {"minecraft:mob_kills": -1}}),
+            "a boolean count": stats_document(**{"minecraft:killed": {"minecraft:ender_dragon": True}}),
+            "a count past what the site can hold": stats_document(**{"minecraft:crafted": {"minecraft:stick": big}}),
+            "a total past what the site can hold": stats_document(**{"minecraft:mined": {"minecraft:diamond_ore": big - 1, "minecraft:deepslate_diamond_ore": 2}}),
+            "a not-a-number": b'{"stats": {"minecraft:custom": {"minecraft:mob_kills": NaN}}}',
+            "nesting that exhausts the parser": b"[" * 100000 + b"]" * 100000,
+        }
+        for name, data in faults.items():
+            with self.subTest(name), contextlib.redirect_stderr(io.StringIO()):
+                self.put("players/stats", self.UUID_B, stats_document(**{"minecraft:mined": {"minecraft:diamond_ore": 9}}))
+                self.put("players/stats", self.UUID_A, data)
+                self.host.stored.clear()
+                result, warnings = self.stop()
+                self.assertEqual(result, {"instance": "survival", "application": "stopped", "backup": "complete"})
+                self.assertTrue(warnings.startswith("warning: no goal reading stored for this stop: a "), warnings)
+                self.assertEqual(warnings.count("\n"), 1)
+                self.assertNotIn(self.KEY, self.host.stored)
+                self.assertIn(f"instances/survival/crafty/{self.STAMP}.tar.gz.sha256", self.host.stored)
+                (self.root / "crafty" / "state" / "survival.json").unlink()
+
+    def test_what_is_not_a_regular_file_in_a_statistics_folder_is_unavailable(self):
+        outside = self.root / "outside.json"
+        outside.write_bytes(stats_document(**{"minecraft:mined": {"minecraft:diamond_ore": 99}}))
+        cases = {
+            "a link to a file": lambda folder: (folder / f"{self.UUID_A}.json").symlink_to(outside),
+            "a folder in its place": lambda folder: (folder / f"{self.UUID_A}.json").mkdir(),
+            "two files for one player": lambda folder: (folder / f"{self.UUID_A.upper()}.json").write_bytes(stats_document()),
+        }
+        for name, plant in cases.items():
+            with self.subTest(name):
+                shutil.rmtree(self.server / "survival" / "players", ignore_errors=True)
+                folder = self.server / "survival" / "players" / "stats"
+                folder.mkdir(parents=True)
+                (folder / f"{self.UUID_A}.json").unlink(missing_ok=True)
+                if name == "two files for one player":
+                    (folder / f"{self.UUID_A}.json").write_bytes(stats_document())
+                plant(folder)
+                if len(list(folder.iterdir())) < 1 + (name == "two files for one player"):
+                    continue  # a case-insensitive disk keeps one file for both names
+                self.host.stored.clear()
+                (self.root / "crafty" / "state" / "survival.json").unlink(missing_ok=True)
+                _, warnings = self.stop()
+                self.assertTrue(warnings.startswith("warning: no goal reading stored for this stop: a "), warnings)
+                self.assertNotIn(self.KEY, self.host.stored)
+
+    def test_a_statistics_folder_or_world_folder_swapped_for_a_link_is_unavailable(self):
+        elsewhere = self.root / "elsewhere"
+        (elsewhere / "stats").mkdir(parents=True)
+        (elsewhere / "stats" / f"{self.UUID_A}.json").write_bytes(stats_document(**{"minecraft:mined": {"minecraft:diamond_ore": 99}}))
+        (self.server / "survival" / "players").symlink_to(elsewhere)
+        _, warnings = self.stop()
+        self.assertNoReading(warnings, "a statistics folder is not a plain folder")
+        (self.server / "survival" / "players").unlink()
+        shutil.rmtree(self.server / "survival")
+        (self.server / "survival").symlink_to(elsewhere)
+        self.host.stored.clear()
+        (self.root / "crafty" / "state" / "survival.json").unlink()
+        _, warnings = self.stop()
+        self.assertNoReading(warnings, "the world folder is not a plain folder")
+
+    def test_the_world_folder_is_the_levels_actual_name_never_a_guess(self):
+        (self.server / "server.properties").write_bytes(b"motd=Hi\nlevel-name=Family.World_2\nlevel-name=family-world\n")
+        self.put("players/stats", self.UUID_A, stats_document(**{"minecraft:mined": {"minecraft:diamond_ore": 8}}), level="family-world")
+        self.put("players/stats", self.UUID_B, stats_document(**{"minecraft:mined": {"minecraft:diamond_ore": 1}}), level="survival")
+        (self.server / "family-world").mkdir(exist_ok=True)
+        self.assertEqual(self.stop()[1], "")
+        self.assertEqual(list(self.reading()["players"]), [crafty.reading_digest("survival", self.UUID_A)])
+
+    def test_a_level_name_that_is_not_a_plain_folder_name_or_a_missing_level_is_unavailable(self):
+        for properties, reason in ((b"level-name=../outside\n", "the level name is not a plain folder name"),
+                                   (b"level-name=\n", "the level name is not a plain folder name"),
+                                   (b"level-name=with space\n", "the level name is not a plain folder name"),
+                                   (b"level-name=gone\n", "the world folder is missing"),
+                                   (b"motd=no level name, so the game's default\n", "the world folder is missing"),
+                                   (b"", "the world folder is missing")):
+            with self.subTest(properties=properties):
+                (self.server / "server.properties").write_bytes(properties)
+                self.host.stored.clear()
+                (self.root / "crafty" / "state" / "survival.json").unlink(missing_ok=True)
+                self.assertNoReading(self.stop()[1], reason)
+
+    def test_the_default_level_is_world_when_the_properties_name_none(self):
+        (self.server / "server.properties").write_bytes(b"motd=Hi\n")
+        self.put("players/stats", self.UUID_A, stats_document(**{"minecraft:mined": {"minecraft:diamond_ore": 2}}), level="world")
+        self.assertEqual(self.stop()[1], "")
+        self.assertEqual(len(self.reading()["players"]), 1)
+
+    def test_the_reading_is_bounded_in_files_size_players_and_time(self):
+        self.put("players/stats", self.UUID_A)
+        cases = [
+            ("READING_BODY_LIMIT", 10, "the goal reading is too large"),
+            ("READING_FILE_LIMIT", 10, "the statistics files are too large"),
+            ("READING_BYTES", 10, "the statistics files are too large"),
+            ("READING_PLAYERS", 0, "the world has too many players' statistics"),
+            ("READING_ENTRIES", 0, "a statistics folder holds too many entries"),
+        ]
+        for name, value, reason in cases:
+            with self.subTest(name), unittest.mock.patch.object(crafty, name, value):
+                self.host.stored.clear()
+                (self.root / "crafty" / "state" / "survival.json").unlink(missing_ok=True)
+                self.assertNoReading(self.stop()[1], reason)
+
+    def test_a_reading_that_takes_too_long_gives_up(self):
+        for index in range(3):
+            self.put("players/stats", f"a1e00000-0000-4000-8000-00000000010{index}")
+        ticks = iter(range(0, 1000, 15))
+        self.host.monotonic = lambda: next(ticks)
+        self.assertNoReading(self.stop()[1], "reading the statistics took too long")
+
+    def test_the_largest_world_reads_in_a_few_seconds(self):
+        document = stats_document(**{"minecraft:mined": {f"minecraft:block_{n}": n for n in range(400)},
+                                     "minecraft:crafted": {f"minecraft:item_{n}": n for n in range(400)},
+                                     "minecraft:custom": {"minecraft:mob_kills": 3}})
+        for index in range(crafty.READING_PLAYERS):
+            self.put("players/stats", f"a1e00000-0000-4000-8000-{index:012d}", document)
+        started = time.perf_counter()
+        result, warnings = self.stop()
+        elapsed = time.perf_counter() - started
+        self.assertEqual((result["backup"], warnings), ("complete", ""))
+        self.assertEqual(len(self.reading()["players"]), crafty.READING_PLAYERS)
+        self.assertLess(len(self.host.stored[self.KEY]), 200 * 1024)
+        self.assertLess(elapsed, 5)
+
+    def test_a_failed_upload_leaves_the_stop_complete_and_names_no_one(self):
+        self.put("players/stats", self.UUID_A)
+        for failure in (crafty.CraftyError("AWS put-object failed for AlexTest"), OSError("/secret/AlexTest"), RuntimeError("AlexTest")):
+            with self.subTest(failure=type(failure).__name__):
+                self.host.stored.clear()
+                (self.root / "crafty" / "state" / "survival.json").unlink(missing_ok=True)
+                self.host.reading_failure = failure
+                result, warnings = self.stop()
+                self.assertEqual(result, {"instance": "survival", "application": "stopped", "backup": "complete"})
+                self.assertRegex(warnings, r"^warning: no goal reading stored for this stop: (the host could not store it|unexpected failure)\n$")
+                self.assertNotIn("AlexTest", warnings)
+                self.assertNotIn(self.UUID_A, warnings)
+                self.assertEqual(self.adapter.status("survival")["backup"], "complete")
+                self.assertIn(f"instances/survival/crafty/{self.STAMP}.tar.gz.sha256", self.host.stored)
+
+    def test_a_repeated_drain_stores_no_second_reading_and_counts_nothing_twice(self):
+        self.put("players/stats", self.UUID_A, stats_document(**{"minecraft:mined": {"minecraft:diamond_ore": 8}}))
+        self.api.is_running = True
+        self.adapter.host_drain()
+        first = self.host.stored[self.KEY]
+        self.host.calls.clear()
+        # EC2 shutdown repeats the drain of a stopped, unchanged world.
+        self.adapter.host_drain()
+        self.assertEqual(self.host.stored[self.KEY], first)
+        self.assertEqual([call for call in self.host.calls if call[:2] == ("s3", "put-reading")], [])
+        self.assertEqual([key for key in self.host.stored if "/readings/" in key], [self.KEY])
+
+    def test_the_next_stop_stores_its_own_reading_and_leaves_the_earlier_one_alone(self):
+        self.put("players/stats", self.UUID_A, stats_document(**{"minecraft:mined": {"minecraft:diamond_ore": 8}}))
+        self.stop()
+        first = self.host.stored[self.KEY]
+        self.put("players/stats", self.UUID_A, stats_document(**{"minecraft:mined": {"minecraft:diamond_ore": 9}}))
+        self.host.now = lambda: datetime.datetime(2026, 10, 11, 9, 30, 0, tzinfo=datetime.timezone.utc)
+        self.stop()
+        self.assertEqual(self.host.stored[self.KEY], first)
+        later = json.loads(self.host.stored["instances/survival/readings/20261011T093000Z.json"])
+        self.assertEqual((later["taken_at"], [counters["diamond_ore"] for counters in later["players"].values()]),
+                         ("2026-10-11T09:30:00Z", [9]))
+
+    def test_a_reading_is_never_replaced(self):
+        self.host.stored[self.KEY] = b"earlier"
+        self.put("players/stats", self.UUID_A)
+        _, warnings = self.stop()
+        self.assertEqual(self.host.stored[self.KEY], b"earlier")
+        self.assertRegex(warnings, "the host could not store it")
+
+    def test_the_ordinary_archive_selection_recovery_and_retention_ignore_the_readings(self):
+        self.put("players/stats", self.UUID_A)
+        self.stop()
+        prefix = "instances/survival/crafty/"
+        present, keys = self.adapter.stored(config(self.root, "survival")["backup"], prefix)
+        self.assertEqual(keys, [f"{prefix}{self.STAMP}.tar.gz"])
+        self.assertTrue(all(key.startswith(prefix) for key in present))
+        self.assertNotIn("readings", " ".join(present))
+
+    def test_pruning_keeps_confirmation_even_for_a_stop_whose_reading_failed(self):
+        self.put("players/stats", self.UUID_A)
+        stamps = [f"20261221T{hour:02d}0000Z" for hour in range(crafty.KEEP_ARCHIVES + 3)]
+        for index, stamp in enumerate(stamps):
+            self.host.now = lambda: utc(stamp)
+            self.host.reading_failure = crafty.CraftyError("unavailable") if index == 1 else None
+            _, warning = self.stop()
+            self.assertEqual(bool(warning), index == 1)
+        prefix = "instances/survival/"
+        for stamp in stamps[:3]:
+            self.assertNotIn(prefix + "crafty/" + stamp + ".tar.gz", self.host.stored)
+            self.assertEqual(self.host.stored.get(prefix + "readings/confirmed/" + stamp), b"")
+        self.assertIn(prefix + "readings/" + stamps[0] + ".json", self.host.stored)
+        self.assertNotIn(prefix + "readings/" + stamps[1] + ".json", self.host.stored)
+
+    def test_a_failed_confirmation_defers_pruning_without_invalidating_the_new_backup(self):
+        prefix = "instances/survival/crafty/"
+        for hour in range(crafty.KEEP_ARCHIVES):
+            key = f"{prefix}20261221T{hour:02d}0000Z.tar.gz"
+            self.host.stored[key] = b"archive"
+            self.host.stored[key + ".sha256"] = b"checksum"
+        self.host.now = lambda: utc("20261221T180000Z")
+        put = self.host.store_reading
+
+        def fail_marker(region, bucket, key, body):
+            if body is None:
+                raise crafty.CraftyError("could not record stop")
+            put(region, bucket, key, body)
+
+        self.host.store_reading = fail_marker
+        answer, warnings = self.stop()
+        self.assertEqual(answer["backup"], "complete")
+        self.assertIn("could not prune", warnings)
+        self.assertIn(prefix + "20261221T000000Z.tar.gz.sha256", self.host.stored)
+        self.assertIn(prefix + "20261221T180000Z.tar.gz.sha256", self.host.stored)
+        self.host.store_reading = put
+        self.adapter.prune(self.adapter.config["backup"], prefix)
+        self.assertNotIn(prefix + "20261221T000000Z.tar.gz", self.host.stored)
+        self.assertIn("instances/survival/readings/confirmed/20261221T000000Z", self.host.stored)
+
+    def test_a_stop_without_a_provisioned_host_reads_nothing(self):
+        (self.root / "crafty" / "state" / "survival-provisioned").unlink()
+        self.assertEqual(self.adapter.stop("survival")["backup"], "not-required")
+        self.assertEqual([key for key in self.host.stored if "/readings/" in key], [])
+
+
+class StoreReadingTests(unittest.TestCase):
+    def test_the_reading_is_created_once_with_a_short_limit_of_its_own(self):
+        with unittest.mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"", b"")) as run:
+            crafty.Host().store_reading("us-west-2", "bucket", "instances/survival/readings/20261010T180000Z.json", Path("/tmp/reading"))
+        command, options = run.call_args.args[0], run.call_args.kwargs
+        self.assertEqual(options["timeout"], crafty.READING_UPLOAD_SECONDS)
+        self.assertEqual(command[command.index("s3api"):], [
+            "s3api", "put-object", "--bucket", "bucket", "--key", "instances/survival/readings/20261010T180000Z.json",
+            "--body", "/tmp/reading", "--content-type", "application/json", "--if-none-match", "*"])
+        self.assertIn("--cli-read-timeout", command)
+
+    def test_a_refusal_or_a_timeout_is_a_failure_with_fixed_words(self):
+        with unittest.mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, b"", b"secret")):
+            with self.assertRaisesRegex(crafty.CraftyError, "^AWS put-object failed$"):
+                crafty.Host().store_reading("us-west-2", "bucket", "key", Path("/tmp/reading"))
+        with unittest.mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("aws", 15)):
+            with self.assertRaisesRegex(crafty.CraftyError, "^AWS put-object could not finish$"):
+                crafty.Host().store_reading("us-west-2", "bucket", "key", Path("/tmp/reading"))
 
 
 class ConfigTests(unittest.TestCase):

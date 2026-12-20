@@ -1,7 +1,8 @@
 locals {
   # One function per Lobby environment the launcher serves (var.launcher.sites), all starting the same world hosts.
-  launcher_sites = var.launcher == null ? {} : var.launcher.sites
-  launcher_count = var.launcher == null ? 0 : 1
+  launcher_sites    = var.launcher == null ? {} : var.launcher.sites
+  launcher_count    = var.launcher == null ? 0 : 1
+  goal_reading_keys = [for id in local.world_ids : "instances/${id}/readings/????????T??????Z.json"]
   # The operator's control role (the Server control workflow and the Task targets) may call every site's
   # function; without one, only the sites may.
   launcher_control_sites = try(var.launcher.control_role_arn, null) == null ? {} : local.launcher_sites
@@ -134,14 +135,23 @@ resource "aws_iam_role_policy" "launcher" {
         Resource = concat([for id in local.world_ids : "${local.parameter_arn_base}${aws_ssm_parameter.world_launcher_state[id].name}"], ["${local.parameter_arn_base}${aws_ssm_parameter.launcher_mods[0].name}", "${local.parameter_arn_base}${aws_ssm_parameter.launcher_allowlist[0].name}", "${local.parameter_arn_base}${aws_ssm_parameter.launcher_operators[0].name}"])
       },
       {
-        # Minecraft Admin lists each world's archives to offer a restore; the host adapter writes and reads them.
-        Sid      = "ListWorldArchivesOnly"
+        Sid      = "ListWorldArchivesAndCheckReadings"
         Effect   = "Allow"
         Action   = ["s3:ListBucket"]
         Resource = [local.backup_bucket_arn]
         Condition = {
-          StringLike = { "s3:prefix" = [for id in local.world_ids : "instances/${id}/crafty/*"] }
+          StringLike = { "s3:prefix" = concat(
+            [for id in local.world_ids : "instances/${id}/crafty/*"],
+            [for id in local.world_ids : "instances/${id}/readings/confirmed/"],
+            local.goal_reading_keys,
+          ) }
         }
+      },
+      {
+        Sid      = "ReadGoalReadingsOnly"
+        Effect   = "Allow"
+        Action   = ["s3:GetObject"]
+        Resource = [for key in local.goal_reading_keys : "${local.backup_bucket_arn}/${key}"]
       },
       {
         Sid      = "ReadOnlyCloudflareToken"

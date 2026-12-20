@@ -173,6 +173,37 @@ func TestTheOperatorCheckReadsTheCallerTheFunctionURLVerified(t *testing.T) {
 	}
 }
 
+func TestOnlyTheSignedSiteCanReadLeaderboardRows(t *testing.T) {
+	g := newGoalRig(t)
+	log, _ := quiet()
+	site := signedSite("arn:aws:iam::111122223333:role/lobby/site-dev-server")
+	proxy := httpadapter.NewV2((&Server{Launcher: g.worlds, Log: log, Site: site}).Handler())
+	for caller, status := range map[string]int{
+		"arn:aws:sts::111122223333:assumed-role/site-dev-server/lobby":        200,
+		"arn:aws:sts::111122223333:assumed-role/minecraft-server-control/run": 403,
+		"arn:aws:sts::333322221111:assumed-role/site-dev-server/lobby":        403,
+		"": 403,
+	} {
+		req := events.APIGatewayV2HTTPRequest{
+			RawPath:        "/server/totals",
+			RawQueryString: "world=survival&counter=diamond_ore&start=2026-12-20T03%3A10%3A00Z&before=2027-01-02T07%3A00%3A00Z&leaderboard=1",
+			RequestContext: events.APIGatewayV2HTTPRequestContext{
+				HTTP: events.APIGatewayV2HTTPRequestContextHTTPDescription{Method: "GET", Path: "/server/totals"},
+				Authorizer: &events.APIGatewayV2HTTPRequestContextAuthorizerDescription{
+					IAM: &events.APIGatewayV2HTTPRequestContextAuthorizerIAMDescription{UserARN: caller},
+				},
+			},
+		}
+		answer, err := proxy.ProxyWithContext(context.Background(), req)
+		if err != nil || answer.StatusCode != status || strings.Contains(answer.Body, "AlexTest") != (status == 200) {
+			t.Errorf("expected status %d with matching visibility, got %d, err %v", status, answer.StatusCode, err)
+		}
+	}
+	if g.reads != 1 {
+		t.Errorf("allowlist was read %d times", g.reads)
+	}
+}
+
 func TestTheHostAdapterComesFromThePackageOnLambdaOrTheCheckout(t *testing.T) {
 	sum := func(t *testing.T, adapter *HostAdapter, name string) string {
 		t.Helper()
