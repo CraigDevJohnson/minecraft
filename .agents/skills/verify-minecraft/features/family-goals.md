@@ -4,7 +4,7 @@
 
 ## Sub-features
 
-- `?world=<id>` returns `{world, taken_at, totals}` for the five counters. `404 no_totals` when no confirmed stop, or the newest stop, has no reading.
+- `?world=<id>` returns `{world, taken_at, totals}` for the five shared counters and, when available in Creative, `blocks_placed`. `404 no_totals` when no confirmed stop, or the newest stop, has no reading.
 - `?world&counter&start&before&leaderboard=1|0` returns `{..., total, players?}`; contributions are the gain since `start` per player, names only from the allowlist, ranks `1, 1, 3`. `leaderboard=0` has no `players`.
 - `400 bad_request`, `409 unknown_world`, `502 totals_unconfirmed` (faulty or missing sample reading, failed listing); a failed upload is never counted as zero or covered by an older stop.
 - The Launcher asks S3 only for reading keys. The stand-in answers any other `GetObject` with a recorded, refused `403`.
@@ -57,6 +57,37 @@ $C request GET "/server/totals?$G&leaderboard=0" --expect-status 200 --expect-js
 $C reading --stop 2 --stamp 20261225T050000Z --fail upload --no-archive --step pruned-failure
 $C request GET "/server/totals?$G&leaderboard=0" --expect-status 502 --expect-json code=totals_unconfirmed --step no-older-score
 ```
+
+### Creative hand placements
+
+`--ledger 1|2` runs the real `Adapter.keep_placements` (then `record_reading`) over a Creative level whose `ledger.sqlite` is laid out by Ledger 1.3.25's own DDL (`tests/ledger_fixture.py`, invented players). Stop 1 holds 40 old actions and starts the checkpoint. Stop 2 purges every row and adds more, so only a counter of action ids shows the gain. The folder persists between the two calls, as the world's does between stops.
+
+```sh
+G='world=creative&counter=blocks_placed&start=2026-12-20T03%3A10%3A00Z&before=2027-01-02T07%3A00%3A00Z'
+
+# 1. No Creative reading yet. Survival refuses the activity.
+$C request GET "/server/totals?world=creative" --expect-status 404 --expect-json code=no_totals --step creative-none
+$C invoke GET "/server/totals?world=survival&counter=blocks_placed&start=2026-12-20T03%3A10%3A00Z&before=2027-01-02T07%3A00%3A00Z&leaderboard=0" --caller site --expect-status 400 --expect-json code=bad_request --step survival-refused
+
+# 2. A baseline (also seeds the allowlist). History is not counted, and the zero is a real one
+$C reading --world creative --stop 1 --ledger 1 --seed-allowlist --step creative-stop-1
+$C request GET "/server/totals?world=creative" --expect-status 200 --expect-json totals.blocks_placed=0 --expect-json totals.crafted=31 --step creative-totals-1
+$C invoke GET "/server/totals?$G&leaderboard=1" --caller site --expect-status 200 --expect-json total=0 --step zero
+
+# 3. After a purge, 5 + 5 + 2 placements by listed players and 3 by one nobody listed
+$C reading --world creative --stop 2 --ledger 2 --step creative-stop-2
+$C invoke GET "/server/totals?$G&leaderboard=1" --caller site --expect-status 200 --expect-json total=15 --expect-json players.0.name=AlexTest --expect-json players.0.score=5 --expect-json players.1.rank=1 --expect-json players.2.rank=3 --step blocks-placed
+$C request GET "/server/totals?$G&leaderboard=0" --expect-status 200 --expect-json total=15 --step private
+$C request GET "/server/totals?world=creative" --expect-status 200 --expect-json totals.blocks_placed=15 --step creative-totals-2
+
+# 4. A later stop that cannot read Ledger keeps the five counters and gives no placements
+$C reading --world creative --stop 2 --ledger 2 --ledger-fault jar --stamp 20261222T050000Z --step no-ledger    # one fixed warning
+$C request GET "/server/totals?world=creative" --expect-status 200 --expect-json totals.crafted=42 --step five-counters
+$C invoke GET "/server/totals?$G&leaderboard=1" --caller site --expect-status 502 --expect-json code=totals_unconfirmed --step blocks-unconfirmed
+$C reading --world creative --stop 2 --ledger 2 --ledger-fault journal --stamp 20261223T050000Z --step journal      # a rollback journal is never trusted
+```
+
+`totals.blocks_placed` is absent (not `0`) in step 4, and the goal for any of the five counters over the same stops still answers.
 
 Remove a player from the allowlist with `POST /__control/state` `{"ssm_param": {"name": "/minecraft/verify/allowlist", "value": "<json>"}}` and the same goal answer keeps its `total` and drops that player's row. `state show` lists the stored `readings` keys.
 

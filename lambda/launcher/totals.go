@@ -23,6 +23,9 @@ import (
 
 const (
 	readingSchema     = 1
+	placementSchema   = 2
+	placementWorld    = "creative"
+	placementCounter  = "blocks_placed"
 	readingBodyLimit  = 200 << 10
 	maxReadingPlayers = 512
 	maxGoalSpan       = 120 * 24 * time.Hour
@@ -43,6 +46,7 @@ var (
 
 var (
 	readingDigestKey  = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	generationKey     = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	canonicalUUID     = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 	ordinaryArchive   = regexp.MustCompile(`^([0-9]{8}T[0-9]{6}Z)\.tar\.gz$`)
 	counterNames      = []string{"diamond_ore", "logs", "mob_kills", "crafted", "ender_dragon"}
@@ -74,16 +78,24 @@ func (c *CounterSet) field(name string) *int64 {
 	return nil
 }
 
+// TotalCounts always includes the five shared counters. Creative omits blocks_placed
+// if the stop lacks a placement checkpoint, and sends zero for an empty checkpoint.
+type TotalCounts struct {
+	CounterSet
+	BlocksPlaced *int64 `json:"blocks_placed,omitempty"`
+}
+
 // Totals is the answer to GET /server/totals?world=<id>: the world's counters at its newest confirmed stop. It
 // names no player.
 type Totals struct {
-	World   string     `json:"world"`
-	TakenAt string     `json:"taken_at"`
-	Totals  CounterSet `json:"totals"`
+	World   string      `json:"world"`
+	TakenAt string      `json:"taken_at"`
+	Totals  TotalCounts `json:"totals"`
 }
 
-// ContributionQuery is a goal's read: one counter of one world, from the stop the goal began at (Start) up to the
-// newest confirmed stop before Before, an exclusive cutoff. Leaderboard asks for the players' rows too.
+// ContributionQuery is a goal's read: one counter of one world (blocks_placed only of Creative), from the stop the
+// goal began at (Start) up to the newest confirmed stop before Before, an exclusive cutoff. Leaderboard asks for
+// the players' rows too.
 type ContributionQuery struct {
 	World       string
 	Counter     string
@@ -112,8 +124,15 @@ type PlayerScore struct {
 }
 
 type reading struct {
-	takenAt time.Time
-	players map[string]CounterSet
+	takenAt    time.Time
+	players    map[string]CounterSet
+	placements *placements
+}
+
+type placements struct {
+	generation string
+	counts     map[string]int64
+	total      int64
 }
 
 var errReadingAbsent = errors.New("no such reading")
@@ -163,10 +182,11 @@ func (w *Worlds) readingAt(ctx context.Context, world string, stamp time.Time) (
 
 func decodeReading(body []byte, world string, stamp time.Time) (reading, error) {
 	var raw struct {
-		Schema  int                          `json:"schema"`
-		World   string                       `json:"world"`
-		TakenAt string                       `json:"taken_at"`
-		Players map[string]map[string]*int64 `json:"players"`
+		Schema     int                          `json:"schema"`
+		World      string                       `json:"world"`
+		TakenAt    string                       `json:"taken_at"`
+		Players    map[string]map[string]*int64 `json:"players"`
+		Placements json.RawMessage              `json:"placements"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
@@ -177,7 +197,9 @@ func decodeReading(body []byte, world string, stamp time.Time) (reading, error) 
 		return reading{}, errors.New("the reading is not the object the host stores")
 	}
 	takenAt, err := time.Parse(totalsTime, raw.TakenAt)
-	if raw.Schema != readingSchema || raw.World != world || raw.Players == nil || len(raw.Players) > maxReadingPlayers ||
+	known := raw.Schema == readingSchema && raw.Placements == nil ||
+		raw.Schema == placementSchema && world == placementWorld && raw.Placements != nil
+	if !known || raw.World != world || raw.Players == nil || len(raw.Players) > maxReadingPlayers ||
 		err != nil || takenAt.Format(totalsTime) != raw.TakenAt || !takenAt.Equal(stamp) {
 		return reading{}, errors.New("the reading does not describe this world and stop")
 	}
@@ -196,7 +218,34 @@ func decodeReading(body []byte, world string, stamp time.Time) (reading, error) 
 		}
 		players[digest] = set
 	}
-	return reading{takenAt: takenAt, players: players}, nil
+	found := reading{takenAt: takenAt, players: players}
+	if raw.Schema == placementSchema {
+		found.placements = decodePlacements(raw.Placements)
+	}
+	return found, nil
+}
+
+func decodePlacements(body json.RawMessage) *placements {
+	var raw struct {
+		Generation string            `json:"generation"`
+		Counts     map[string]*int64 `json:"counts"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&raw) != nil || !generationKey.MatchString(raw.Generation) || raw.Counts == nil || len(raw.Counts) > maxReadingPlayers {
+		return nil
+	}
+	found := &placements{generation: raw.Generation, counts: make(map[string]int64, len(raw.Counts))}
+	for digest, count := range raw.Counts {
+		if !readingDigestKey.MatchString(digest) || count == nil || *count < 0 || *count > safeInteger {
+			return nil
+		}
+		if found.total += *count; found.total > safeInteger {
+			return nil
+		}
+		found.counts[digest] = *count
+	}
+	return found
 }
 
 // An ordinary archive and its checksum establish the stop even when its optional reading failed.
@@ -283,13 +332,16 @@ func (w *Worlds) Totals(ctx context.Context, world string) (Totals, error) {
 	case err != nil:
 		return Totals{}, unconfirmed(err)
 	}
-	var sum CounterSet
+	var sum TotalCounts
 	for _, name := range counterNames {
 		total, err := sumOf(newest.players, func(set CounterSet) int64 { return *set.field(name) })
 		if err != nil {
 			return Totals{}, unconfirmed(err)
 		}
 		*sum.field(name) = total
+	}
+	if newest.placements != nil {
+		sum.BlocksPlaced = &newest.placements.total
 	}
 	return Totals{World: world, TakenAt: newest.takenAt.UTC().Format(totalsTime), Totals: sum}, nil
 }
@@ -340,11 +392,27 @@ func (w *Worlds) Contributions(ctx context.Context, query ContributionQuery) (Co
 			return Contributions{}, unconfirmed(fmt.Errorf("the sample: %w", err))
 		}
 	}
+	now, then := map[string]int64{}, map[string]int64{}
+	if query.Counter == placementCounter {
+		if start.placements == nil {
+			return Contributions{}, fmt.Errorf("%w: the baseline has no placements", ErrNoTotals)
+		}
+		if latest.placements == nil || latest.placements.generation != start.placements.generation {
+			return Contributions{}, unconfirmed(errors.New("the sample has no placements of the baseline's generation"))
+		}
+		now, then = latest.placements.counts, start.placements.counts
+	} else {
+		for digest, set := range latest.players {
+			now[digest] = *set.field(query.Counter)
+		}
+		for digest, set := range start.players {
+			then[digest] = *set.field(query.Counter)
+		}
+	}
 	scores := map[string]int64{}
 	var total int64
-	for digest, set := range latest.players {
-		before := start.players[digest]
-		if score := *set.field(query.Counter) - *before.field(query.Counter); score > 0 {
+	for digest, count := range now {
+		if score := count - then[digest]; score > 0 {
 			scores[digest] = score
 			if total += score; total > safeInteger {
 				return Contributions{}, unconfirmed(errors.New("a total is past what the site can hold"))
@@ -424,7 +492,8 @@ func parseTotalsQuery(raw string) (totalsRequest, bool) {
 	if len(values) == 1 {
 		return totalsRequest{world: world}, true
 	}
-	if len(values) != len(totalsQueryFields) || !slices.Contains(counterNames, values.Get("counter")) {
+	counter := values.Get("counter")
+	if len(values) != len(totalsQueryFields) || !(slices.Contains(counterNames, counter) || counter == placementCounter && world == placementWorld) {
 		return totalsRequest{}, false
 	}
 	start, startErr := time.Parse(totalsTime, values.Get("start"))
@@ -435,6 +504,6 @@ func parseTotalsQuery(raw string) (totalsRequest, bool) {
 		return totalsRequest{}, false
 	}
 	return totalsRequest{world: world, goal: &ContributionQuery{
-		World: world, Counter: values.Get("counter"), Start: start, Before: before, Leaderboard: leaderboard == "1",
+		World: world, Counter: counter, Start: start, Before: before, Leaderboard: leaderboard == "1",
 	}}, true
 }

@@ -572,6 +572,45 @@ def cmd_state(args: argparse.Namespace) -> int:
     return 0 if st == 200 else 1
 
 
+def simulate_ledger(crafty, adapter, repo: Path, folder: Path, manifest: Path, world: str, server: dict, args: argparse.Namespace):
+    tests = str(repo / "tests")
+    if tests not in sys.path:
+        sys.path.insert(0, tests)
+    import ledger_fixture
+
+    level = folder / "world"
+    jar = b"verify-minecraft stand-in for the pinned Ledger jar"
+    (level / "level.dat").write_bytes(b"synthetic level")
+    (folder / "mods").mkdir(exist_ok=True)
+    (folder / "mods" / "ledger.jar").write_bytes(jar)
+    if args.ledger_fault == "jar":
+        (folder / "mods" / "ledger.jar").unlink()
+    pinned = json.loads((repo / "runtime" / "crafty" / "server.json").read_text(encoding="utf-8"))
+    pinned["mods"]["ledger"]["sha256"] = hashlib.sha256(jar).hexdigest()
+    manifest.write_text(json.dumps(pinned), encoding="utf-8")
+    database = level / "ledger.sqlite"
+    if args.ledger == 1:
+        for name in ("ledger.sqlite", "family-placements.json"):
+            (level / name).unlink(missing_ok=True)
+        ledger = ledger_fixture.Ledger(database)
+        ledger.history()
+    else:
+        ledger = ledger_fixture.Ledger.reopen(database)
+        ledger.purge()
+        ledger.later()
+    ledger.close()
+    if args.ledger_fault == "journal":
+        (level / "ledger.sqlite-journal").write_bytes(b"pending")
+    else:
+        (level / "ledger.sqlite-journal").unlink(missing_ok=True)
+    original = crafty.MANIFEST
+    crafty.MANIFEST = manifest
+    try:
+        return adapter.keep_placements(world, server)
+    finally:
+        crafty.MANIFEST = original
+
+
 def cmd_reading(args: argparse.Namespace) -> int:
     """Store one confirmed stop's goal reading in the stand-in S3, written by the repository's own adapter code
     (Adapter.record_reading) from a synthetic statistics folder built from tests/fixtures/family-goals."""
@@ -614,10 +653,13 @@ def cmd_reading(args: argparse.Namespace) -> int:
             if status != 200:
                 raise crafty.CraftyError("AWS put-object failed")
 
-    scratch = Path(tempfile.mkdtemp(prefix="reading-", dir=meta["scratch_dir"]))
+    scratch = Path(meta["scratch_dir"]) / "placements" if args.ledger else Path(tempfile.mkdtemp(prefix="reading-", dir=meta["scratch_dir"]))
+    placements_manifest = Path(meta["scratch_dir"]) / "placements-server.json"
     try:
         folder = scratch / "crafty" / "servers" / "verify-server"
-        (folder / "world").mkdir(parents=True)
+        for stale in ("stats", "players"):
+            shutil.rmtree(folder / "world" / stale, ignore_errors=True)
+        (folder / "world").mkdir(parents=True, exist_ok=True)
         (folder / "server.properties").write_text("level-name=world\n", encoding="utf-8")
         for index, file in enumerate(stop["files"]):
             where = folder / "world" / file["layout"]
@@ -632,11 +674,16 @@ def cmd_reading(args: argparse.Namespace) -> int:
         }
         adapter = crafty.Adapter(config, None, StandinHost())
         key = f"instances/{world}/crafty/{stamp}.tar.gz"
+        server = {"path": crafty.CONTAINER_SERVERS + "verify-server"}
+        placements = None
         warnings = io.StringIO()
         with contextlib.redirect_stderr(warnings):
-            adapter.record_reading(world, {"path": crafty.CONTAINER_SERVERS + "verify-server"}, key)
+            if args.ledger:
+                placements = simulate_ledger(crafty, adapter, repo, folder, placements_manifest, world, server, args)
+            adapter.record_reading(world, server, key, placements)
     finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+        if not args.ledger:
+            shutil.rmtree(scratch, ignore_errors=True)
 
     if args.no_archive:
         marker = f"instances/{world}/readings/confirmed/{stamp}"
@@ -645,7 +692,7 @@ def cmd_reading(args: argparse.Namespace) -> int:
         http_json("POST", f"{ctrl_url}/__control/state", {"archive": {"world": world, "key": key, "sha256": hashlib.sha256(key.encode()).hexdigest()}})
     names = [identity["name"] for identity in scenario["identities"].values()]
     leaked = [name for name in names if name in warnings.getvalue()]
-    expected_warning = args.fail != "none"
+    expected_warning = args.fail != "none" or args.ledger_fault != "none"
     ok = bool(warnings.getvalue()) == expected_warning and not leaked
     append_jsonl(rdir / "steps.jsonl", {"ts": time.time(), "step": args.step or f"reading {world} {stamp}", "ok": ok, "fail": args.fail})
     print(json.dumps({"ok": ok, "world": world, "stamp": stamp, "archive_added": not args.no_archive,
@@ -1418,6 +1465,8 @@ def build_parser() -> argparse.ArgumentParser:
     prd.add_argument("--stamp", help="Archive stamp to use in place of the fixture's, e.g. 20261222T000000Z")
     prd.add_argument("--fail", choices=["none", "upload", "stats"], default="none", help="upload: the host cannot store the reading; stats: a statistics file is unreadable")
     prd.add_argument("--no-archive", action="store_true", help="Model a confirmed stop after archive pruning with only its timestamp marker and any reading")
+    prd.add_argument("--ledger", type=int, choices=[1, 2], help="Creative's hand placements too: stop 1 starts a Ledger database, stop 2 purges it and adds more")
+    prd.add_argument("--ledger-fault", choices=["none", "jar", "journal"], default="none", help="With --ledger: no pinned Ledger jar, or a rollback journal left behind")
     prd.add_argument("--seed-allowlist", action="store_true", help="Seed the family allowlist from the fixture first")
     prd.add_argument("--without", help="With --seed-allowlist, leave this invented name off the allowlist")
     prd.add_argument("--step")

@@ -46,7 +46,7 @@ Healing Campfire, No Hostiles Around Campfire, Replanting Crops, Starter Kit and
 
 Lithium, spark and Chunky have a jar for each loader, so each is in the catalog twice, like Flan.
 
-`server.json` travels inside every command the Launcher sends a host, and a Go test keeps that under 64 KiB ([launcher](launcher.md)). A mod adds about 200 bytes.
+`server.json` travels inside every command the Launcher sends a host, and Go tests keep the install script and a representative ten-player Creative start under 64 KiB ([launcher](launcher.md)). A mod adds about 200 bytes.
 
 World and mod ids match `^[a-z][a-z0-9-]{0,31}$`, because they travel unquoted in the commands the Launcher sends. A world may not set `server-port`, `online-mode`, `white-list`, `enforce-whitelist`, `enable-rcon` or `enable-query`. The adapter refuses a manifest that breaks these rules, and the Launcher refuses to start up unless the manifest's world ids are exactly the worlds OpenTofu gave it.
 
@@ -66,6 +66,14 @@ Ledger can undo only changes it logged since it first ran on that world. It purg
 The record of who placed or broke each block is player data. Keep it on the host and in the world's archives. Each archive includes the world folder's `ledger.sqlite`, so older archives can still hold entries that Ledger has purged. Switching Ledger off removes both jars at the next start and keeps the database and `config/ledger.toml`.
 
 No Ledger rollback has been run on a live world yet.
+
+## Count hand placements in Creative
+
+Leave **Ledger** on for Creative. After the updated Launcher has run one normal Creative stop, choose **Blocks placed** in Minecraft Admin. Confirm only when ready to replace the current goal. That first reading sets the starting point. Players earn one point for each block they place by hand after the starting stop. Progress updates when Creative stops again. Commands, automated changes, water, lava and fire earn nothing. Breaking a block later leaves the point in place.
+
+The adapter stores the highest processed action ID and counts in `family-placements.json` next to the managed level’s `ledger.sqlite`. A backup or restore keeps them together. Ledger’s automatic purge removes old rows and preserves the action sequence. Starting with no checkpoint or with a sequence below the saved ID starts a new generation. Earlier goals cannot compare placement counts across that change. See [ADR 0013](../adr/0013-creative-hand-placements-from-ledger.md).
+
+If a placement goal reports `502`, look for `warning: no placement checkpoint kept for this stop` in the drain output. Check that the pinned Ledger jar is enabled and the level database and its write-ahead log together fit in 512 MiB. A missing or invalid reading leaves the five ordinary counters and archive process intact. Preserve any damaged checkpoint for recovery. Removing it would force a new generation and require a new placement goal.
 
 ## Mod profiles
 
