@@ -137,13 +137,18 @@ The function lists the bucket with `s3:ListBucket` on those prefixes only, which
 - `?world=survival` returns the World, `taken_at` and the totals for `diamond_ore`, `logs`, `mob_kills`, `crafted` and `ender_dragon`. See the [aggregate example](../../tests/fixtures/family-goals/totals-after.json). It names nobody.
 - `?world=survival&counter=diamond_ore&start=2026-12-20T03:10:00Z&before=2027-01-02T07:00:00Z&leaderboard=1` returns contributions since the starting stop. All five parameters are required for this form. Use UTC to the second with a final `Z`. The cutoff is exclusive. The interval can span at most 120 days. The [leaderboard example](../../tests/fixtures/family-goals/contributions-after.json) shows tied ranks. With `leaderboard=0`, the [family total](../../tests/fixtures/family-goals/contributions-private-after.json) has no player rows.
 
+- `?world=creative` adds `totals.blocks_placed` when the newest stop recorded hand placements. It is a nonnegative integer within the site's safe range. A present `0` is a real zero. When the key is absent, the stop has no valid placement reading, as for every stop made before this feature. The five counters never depend on it. See the [Creative example](../../tests/fixtures/family-goals/creative-totals-after.json).
+- `?world=creative&counter=blocks_placed&start=…&before=…&leaderboard=1|0` ranks [hand placements](worlds.md#count-hand-placements-in-creative) the same way as the other counters, with the [Creative example](../../tests/fixtures/family-goals/creative-contributions-blocks.json). Any other World answers `400`.
+
 | Answer | Meaning |
 | --- | --- |
-| `400 bad_request` | A parameter is missing, repeated, unknown or out of range. |
+| `400 bad_request` | A parameter is missing, repeated, unknown or out of range, or `blocks_placed` was asked of a World other than `creative`. |
 | `409 unknown_world` | The pinned content has no such World. |
 | `403 forbidden` | Only a signed site role can request usernames. The site must check the Member’s Minecraft access first. |
-| `404 no_totals` | No confirmed stop exists, the aggregate has no reading at the latest stop, or the goal's starting reading is absent. |
-| `502 totals_unconfirmed` | A read failed, a reading is invalid, or the stop needed to score a goal has no reading. The Launcher never substitutes an earlier stop. |
+| `404 no_totals` | No confirmed stop exists, the aggregate has no reading at the latest stop, or the goal's starting reading is absent. For `blocks_placed`, the starting reading has no valid placements. |
+| `502 totals_unconfirmed` | A read failed, a reading is invalid, or the stop needed to score a goal has no reading. The Launcher never substitutes an earlier stop. For `blocks_placed`, the sample has no valid placements, or they belong to another generation than the baseline's. |
+
+A Creative reading that kept a placement checkpoint is schema 2 and holds `placements: {generation, counts}`, counts by the same player digest. Every other reading is schema 1 as before. The Launcher reads both. It answers a schema 2 reading for no other World, and a fault in `placements` never makes the five counters unreadable. The key is inside the reading object the role already reads, so nothing changes in the boundary or the lifecycle rules. **Rollback:** the previous Launcher reads only schema 1 and refuses `blocks_placed`. A Creative reading that carries placements is unreadable to it, so Creative's goals answer `502` until the next stop, which the adapter that Launcher carries writes as schema 1. Stop Creative once after a rollback.
 
 The host writes `instances/<world>/readings/<archive stamp>.json` after recording the backup as complete. If it cannot read the statistics or save the reading, it logs a warning without player details and the stop still succeeds. The reading expires after 120 days.
 

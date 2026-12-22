@@ -67,6 +67,14 @@ The record of who placed or broke each block is player data. Keep it on the host
 
 No Ledger rollback has been run on a live world yet.
 
+## Count hand placements in Creative
+
+Creative's family goal can count **Blocks placed**: blocks a player put down by hand, from the stop of the goal's start to its end ([ADR 0013](../adr/0013-creative-hand-placements-from-ledger.md)). It needs Ledger on for `creative`, as its defaults have it. It counts what Ledger logs as `block-place` from a player, not air, water, lava or fire. `fill`, WorldEdit and other commands, buckets, fire and redstone earn nothing, and a block counts once even if it is broken or rolled back later.
+
+Each ordinary stop of `creative` first reads the stopped level's `ledger.sqlite` (and a committed `-wal` beside it) from a private, size-limited copy, then updates `family-placements.json` in the level folder. That file holds a random generation, the last Ledger action id counted and a count per player digest, with no name or UUID. It travels with the archive, so a restore brings back a checkpoint that matches its database. Ledger's 30-day purge deletes old rows without changing a score: only rows after the saved id are counted, and a repeated drain counts nothing twice.
+
+A level with no checkpoint, or whose database has fewer actions than its checkpoint, starts a new generation, and no history counts. A goal on **Blocks placed** therefore needs a Creative stop after this version is installed as its baseline, and a later stop to show progress. The Launcher never compares two generations. A stop that cannot read Ledger, because its jar is off, its database is unreadable, a rollback journal is left or the copy is too large, still archives, keeps its five counters and prints `warning: no placement checkpoint kept for this stop: <reason>` with a fixed reason and no name. Check that line in the drain's output if a Creative goal reports `502`. Remove a `family-placements.json` that the warning calls invalid to start a new generation. The adapter never replaces a link or another kind of file at that name.
+
 ## Mod profiles
 
 A [mod profile](cloud-controls.md#save-and-reapply-a-worlds-mod-settings) saves the switches that the Launcher would use at one world's next start, including settings that match the defaults. It contains no jars, world data, or mod configuration files.

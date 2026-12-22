@@ -6,6 +6,7 @@ Notable changes to the family's Minecraft worlds and the tooling around them, ne
 
 ### Added
 
+- After the next Launcher deploy and a Creative stop, a Creative goal can count blocks players place by hand. The host counts Ledger's placement records from a private copy, so purging old history never changes a score ([ADR 0013](docs/adr/0013-creative-hand-placements-from-ledger.md)).
 - Add World totals and optional username leaderboards for [The Lobby's family goals](https://github.com/CraigDevJohnson/the-lobby/issues/282). After the [boundary update and Deploy](docs/operations/launcher.md#roll-out-family-goals), each stop records progress separately from its backup.
 - The weekly Security workflow scans both Lambdas with their pinned Go and fails on a known vulnerability their code can reach. Pull requests that change `lambda/` get the same scan (#139).
 - Operators can save a world's mod settings to a file, preview the differences, and reapply only the switches that still differ, even after an interruption (#130).

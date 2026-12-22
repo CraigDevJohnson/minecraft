@@ -21,4 +21,4 @@ stand-in edge cases.
 - [family-goals.md](family-goals.md) — The goal readings each confirmed stop
   stores (written by the real adapter code over synthetic statistics), and
   `GET /server/totals` serving a world's totals and a goal's total and
-  leaderboard, with failed-upload, unreadable-statistics and denied-read cases.
+  leaderboard, with failed-upload, unreadable-statistics and denied-read cases. Creative's hand placements too, counted by the real adapter from a database laid out with Ledger's own DDL.
