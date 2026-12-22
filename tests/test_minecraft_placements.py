@@ -1,7 +1,3 @@
-"""Creative's hand placements: the stop counts them from Ledger's database into a checkpoint and a reading (ADR 0013).
-
-The database is built from the DDL that Ledger 1.3.25 runs (tests/fixtures/ledger) and holds invented players only.
-"""
 from __future__ import annotations
 
 import contextlib
@@ -21,7 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import minecraft_crafty as crafty  # noqa: E402
-from ledger_fixture import OPEN, PLAYERS, Ledger  # noqa: E402
+from ledger_fixture import PLAYERS, Ledger  # noqa: E402
 from test_minecraft_crafty import SERVER_ID, FakeAPI, FakeHost, config, provisioned, stats_document, utc  # noqa: E402
 
 FAMILY_GOALS = ROOT / "tests" / "fixtures" / "family-goals"
@@ -43,7 +39,6 @@ def digest(number: int) -> str:
 
 class PlacementCase(unittest.TestCase):
     def setUp(self):
-        self.addCleanup(lambda: [db.close() for db in OPEN])
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
@@ -65,7 +60,12 @@ class PlacementCase(unittest.TestCase):
         self.api = FakeAPI(running=True, name="creative")
         self.host = FakeHost(self.api)
         self.adapter = crafty.Adapter(config(self.root, "creative"), self.api, self.host)
-        self.database = Ledger(self.level / "ledger.sqlite")
+        self.database = self.ledger(self.level / "ledger.sqlite")
+
+    def ledger(self, path: Path, *, wal: bool = False) -> Ledger:
+        ledger = Ledger(path, wal=wal)
+        self.addCleanup(ledger.close)
+        return ledger
 
     @property
     def checkpoint_path(self) -> Path:
@@ -169,7 +169,6 @@ class BaselineAndPurgeTests(PlacementCase):
         self.assertEqual(set(reading), {"schema", "world", "taken_at", "players", "placements"})
 
     def test_the_two_stops_are_the_readings_the_launcher_reads_in_its_tests(self):
-        """tests/fixtures/family-goals holds these readings; lambda/launcher/totals_placements_test.go answers from them."""
         (self.level / "stats").mkdir()
         statistics = self.level / "stats" / f"{player(1)}.json"
         statistics.write_bytes(stats_document(**{"minecraft:crafted": {"minecraft:torch": 10}}))
@@ -268,7 +267,7 @@ class StopTests(PlacementCase):
         (survival / "mods").mkdir()
         (survival / "mods" / "ledger.jar").write_bytes(JAR)
         (survival / "server.properties").write_bytes(b"level-name=survival\n")
-        Ledger(survival / "survival" / "ledger.sqlite").put(3, 1)
+        self.ledger(survival / "survival" / "ledger.sqlite").put(3, 1)
         with unittest.mock.patch.object(crafty.Adapter, "server_dir", return_value=survival):
             self.assertIsNone(self.adapter.keep_placements("survival", {}))
         self.assertEqual(sorted(path.name for path in (survival / "survival").iterdir()), ["ledger.sqlite"])
@@ -343,7 +342,7 @@ class RefusalTests(PlacementCase):
                 self.assertFalse(self.checkpoint_path.exists())
                 self.database.close()
                 (self.level / "ledger.sqlite").unlink()
-                self.database = Ledger(self.level / "ledger.sqlite")
+                self.database = self.ledger(self.level / "ledger.sqlite")
                 self.database.history()
         (self.level / "ledger.sqlite").write_bytes(b"not a database " * 1000)
         self.host.stored.clear()
@@ -394,7 +393,10 @@ class RefusalTests(PlacementCase):
 
     def test_a_malformed_checkpoint_is_refused_and_left_as_it_is(self):
         good = {"schema": 1, "generation": "a" * 32, "last_id": 5, "counts": {digest(1): 2}}
-        faults = {"not json": b"{", "list": b"[]", "extra key": json.dumps({**good, "x": 1}).encode(),
+        faults = {"not json": b"{", "null": b"null", "list": b"[]", "extra key": json.dumps({**good, "x": 1}).encode(),
+                  "bool schema": json.dumps({**good, "schema": True}).encode(),
+                  "float schema": json.dumps({**good, "schema": 1.0}).encode(),
+                  "numeric generation": json.dumps({**good, "generation": 10**31}).encode(),
                   "schema": json.dumps({**good, "schema": 2}).encode(), "generation": json.dumps({**good, "generation": "A" * 32}).encode(),
                   "negative id": json.dumps({**good, "last_id": -1}).encode(), "big id": json.dumps({**good, "last_id": 2**31}).encode(),
                   "bool id": json.dumps({**good, "last_id": True}).encode(),
@@ -433,7 +435,7 @@ class GenerationTests(PlacementCase):
         old = self.checkpoint()
         self.database.close()
         (self.level / "ledger.sqlite").unlink()
-        self.database = Ledger(self.level / "ledger.sqlite")
+        self.database = self.ledger(self.level / "ledger.sqlite")
         self.database.put(4, 2)
         self.stop(THIRD)
         new = self.checkpoint()
@@ -450,7 +452,8 @@ class GenerationTests(PlacementCase):
         self.database.close()
         (self.level / "ledger.sqlite").write_bytes(database)
         self.checkpoint_path.write_bytes(archived)
-        Ledger.reopen(self.level / "ledger.sqlite").put(2, 3)
+        with contextlib.closing(Ledger.reopen(self.level / "ledger.sqlite")) as restored:
+            restored.put(2, 3)
         self.stop(THIRD)
         self.assertEqual(self.checkpoint()["counts"], {digest(3): 2})
         self.assertEqual(self.checkpoint()["generation"], json.loads(archived)["generation"])
@@ -465,11 +468,9 @@ class WalTests(PlacementCase):
         (self.level / "ledger.sqlite").unlink()
 
     def crashed(self, populate) -> Ledger:
-        """A WAL database with the rows `populate` commits left in its log, as a killed game leaves it: the copy
-        has no -shm and nothing was checkpointed."""
         home = self.root / "live"
         home.mkdir(exist_ok=True)
-        live = Ledger(home / "ledger.sqlite", wal=True)
+        live = self.ledger(home / "ledger.sqlite", wal=True)
         populate(live)
         for name in ("ledger.sqlite", "ledger.sqlite-wal"):
             (self.level / name).write_bytes((home / name).read_bytes())
@@ -479,7 +480,7 @@ class WalTests(PlacementCase):
     def test_a_cleanly_closed_wal_database_reads_with_no_log(self):
         home = self.root / "live"
         home.mkdir()
-        live = Ledger(home / "ledger.sqlite", wal=True)
+        live = self.ledger(home / "ledger.sqlite", wal=True)
         live.history()
         live.close()
         self.assertFalse((home / "ledger.sqlite-wal").exists())

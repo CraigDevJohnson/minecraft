@@ -572,9 +572,7 @@ def cmd_state(args: argparse.Namespace) -> int:
     return 0 if st == 200 else 1
 
 
-def keep_placements(crafty, adapter, repo: Path, folder: Path, manifest: Path, world: str, server: dict, args: argparse.Namespace):
-    """Lay out Creative's level as Ledger leaves it (the real DDL, invented players), then run the repository's own
-    Adapter.keep_placements over it. Stop 1 starts the world's database; stop 2 purges it and adds more placements."""
+def simulate_ledger(crafty, adapter, repo: Path, folder: Path, manifest: Path, world: str, server: dict, args: argparse.Namespace):
     tests = str(repo / "tests")
     if tests not in sys.path:
         sys.path.insert(0, tests)
@@ -655,7 +653,6 @@ def cmd_reading(args: argparse.Namespace) -> int:
             if status != 200:
                 raise crafty.CraftyError("AWS put-object failed")
 
-    # A Creative stop with a Ledger database keeps its folder, so the placement checkpoint carries to the next stop.
     scratch = Path(meta["scratch_dir"]) / "placements" if args.ledger else Path(tempfile.mkdtemp(prefix="reading-", dir=meta["scratch_dir"]))
     placements_manifest = Path(meta["scratch_dir"]) / "placements-server.json"
     try:
@@ -682,7 +679,7 @@ def cmd_reading(args: argparse.Namespace) -> int:
         warnings = io.StringIO()
         with contextlib.redirect_stderr(warnings):
             if args.ledger:
-                placements = keep_placements(crafty, adapter, repo, folder, placements_manifest, world, server, args)
+                placements = simulate_ledger(crafty, adapter, repo, folder, placements_manifest, world, server, args)
             adapter.record_reading(world, server, key, placements)
     finally:
         if not args.ledger:

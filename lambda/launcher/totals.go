@@ -78,8 +78,8 @@ func (c *CounterSet) field(name string) *int64 {
 	return nil
 }
 
-// TotalCounts is a world's five counters and, for Creative at a stop that recorded hand placements, how many
-// there were since the checkpoint began. Absent means no valid reading; a present 0 is a real zero.
+// TotalCounts always includes the five shared counters. Creative omits blocks_placed
+// if the stop lacks a placement checkpoint, and sends zero for an empty checkpoint.
 type TotalCounts struct {
 	CounterSet
 	BlocksPlaced *int64 `json:"blocks_placed,omitempty"`
@@ -124,14 +124,11 @@ type PlayerScore struct {
 }
 
 type reading struct {
-	takenAt time.Time
-	players map[string]CounterSet
-	// placements is nil unless the stop carried a valid checkpoint of Creative's hand placements.
+	takenAt    time.Time
+	players    map[string]CounterSet
 	placements *placements
 }
 
-// placements are Creative's cumulative hand placements by player digest within one generation. Counts of
-// different generations are never compared.
 type placements struct {
 	generation string
 	counts     map[string]int64
@@ -185,12 +182,11 @@ func (w *Worlds) readingAt(ctx context.Context, world string, stamp time.Time) (
 
 func decodeReading(body []byte, world string, stamp time.Time) (reading, error) {
 	var raw struct {
-		Schema  int                          `json:"schema"`
-		World   string                       `json:"world"`
-		TakenAt string                       `json:"taken_at"`
-		Players map[string]map[string]*int64 `json:"players"`
-		// Placements is held apart: a fault in the extra never makes the five counters unreadable.
-		Placements json.RawMessage `json:"placements"`
+		Schema     int                          `json:"schema"`
+		World      string                       `json:"world"`
+		TakenAt    string                       `json:"taken_at"`
+		Players    map[string]map[string]*int64 `json:"players"`
+		Placements json.RawMessage              `json:"placements"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
@@ -229,7 +225,6 @@ func decodeReading(body []byte, world string, stamp time.Time) (reading, error) 
 	return found, nil
 }
 
-// decodePlacements answers nil for anything but a whole checkpoint, an empty one included.
 func decodePlacements(body json.RawMessage) *placements {
 	var raw struct {
 		Generation string            `json:"generation"`
@@ -399,7 +394,6 @@ func (w *Worlds) Contributions(ctx context.Context, query ContributionQuery) (Co
 	}
 	now, then := map[string]int64{}, map[string]int64{}
 	if query.Counter == placementCounter {
-		// Hand placements need a checkpoint at both ends, of one generation, or there is nothing to compare.
 		if start.placements == nil {
 			return Contributions{}, fmt.Errorf("%w: the baseline has no placements", ErrNoTotals)
 		}

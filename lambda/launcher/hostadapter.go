@@ -103,7 +103,9 @@ func (a *HostAdapter) script(directory, owner string) string {
 		// write it, unless its sticky bit keeps them from renaming what they do not own.
 		`above() { dir="$1"; while :; do case "$(stat -c '%u' -- "$dir")" in 0|` + owner + `) ;; *) return 1 ;; esac; case "$(stat -c %A -- "$dir")" in d????????[tT]) ;; d????w????|d???????w?) return 1 ;; d*) ;; *) return 1 ;; esac; [ "$dir" = / ] && return 0; dir="$(dirname -- "$dir")"; done; }`,
 		`guarded directory "$adapter" && above "$(dirname -- "$adapter")" || { echo 'the Crafty adapter folder may be changed by someone other than root' >&2; exit 1; }`,
-		`if ! (cd "$adapter" && guarded 'regular file' ` + names + ` && ` + sums + ` | sha256sum --check --status --strict) 2>/dev/null; then`,
+		`check_pins() { ` + sums + ` | sha256sum --check --status --strict; }`,
+		`check_installed() { guarded 'regular file' ` + names + ` && check_pins; }`,
+		`if ! (cd "$adapter" && check_installed) 2>/dev/null; then`,
 		"(",
 		`staging="$(mktemp -d "$adapter/../.adapter.XXXXXX")"`,
 		`trap 'rm -rf "$staging"' EXIT`,
@@ -113,14 +115,13 @@ func (a *HostAdapter) script(directory, owner string) string {
 	}
 	lines = append(lines,
 		`cd "$staging"`,
-		sums+" | sha256sum --check --status --strict",
+		"check_pins",
 		"chmod 0644 "+names,
+		// Keep the manifest and modules ahead of the adapter and refuse a directory in place of a file.
+		`for file in `+names+`; do mv -fT "$file" "$adapter/$file"; done`,
+		`cd "$adapter"`,
+		"check_installed",
 	)
-	for _, name := range a.names {
-		// -T replaces whatever holds the name, even a directory, rather than moving the file into it.
-		lines = append(lines, `mv -fT `+name+` "$adapter/`+name+`"`)
-	}
-	lines = append(lines, `cd "$adapter"`, `guarded 'regular file' `+names, sums+" | sha256sum --check --status --strict")
 	return strings.Join(append(lines, ")", "fi"), "\n")
 }
 

@@ -41,6 +41,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -94,8 +95,7 @@ PLACEMENT_DATABASE_LIMIT = 512 * 1024 * 1024
 PLACEMENT_SECONDS = 20
 PLACEMENT_ID_LIMIT = 2**31 - 1
 PLACEMENT_TABLES = {"ActionIdentifiers", "ObjectIdentifiers", "actions", "players", "sources", "sqlite_sequence", "worlds"}
-# Not construction.
-PLACEMENT_EXCLUDED = ("minecraft:air", "minecraft:cave_air", "minecraft:void_air", "minecraft:water", "minecraft:lava",
+NON_BUILDING_BLOCKS = ("minecraft:air", "minecraft:cave_air", "minecraft:void_air", "minecraft:water", "minecraft:lava",
                       "minecraft:fire", "minecraft:soul_fire")
 STATS_FILE = re.compile(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.json", re.IGNORECASE)
 DIAMOND_ORES = ("minecraft:diamond_ore", "minecraft:deepslate_diamond_ore")
@@ -832,7 +832,6 @@ class Adapter:
             return result
         try:
             source = self.server_dir(server)
-            # Before the fingerprint, so the archive holds the checkpoint.
             placements = self.keep_placements(instance, server)
             before = fingerprint(source) if source.is_dir() and not source.is_symlink() else None
             # Crafty's own UI can start the server while the archive uploads. That archive may be
@@ -1033,7 +1032,6 @@ class Adapter:
         return {"key": key, "sha256": digest}
 
     def keep_placements(self, instance: str, server: dict) -> dict | None:
-        """Creative's cumulative hand placements from the level's checkpoint, or None with one fixed warning (ADR 0013)."""
         if instance != PLACEMENT_WORLD:
             return None
         try:
@@ -1633,7 +1631,7 @@ class _ServerFolder:
             raise CraftyError("server.properties is too large")
         return data
 
-    def digest(self, path: str) -> str | None:
+    def digest(self, path: str, *, check_time=None) -> str | None:
         """The SHA-256 of the regular file at path, or None for anything else."""
         try:
             folder, name = self._parent(path)
@@ -1650,12 +1648,12 @@ class _ServerFolder:
                 return None
             digest = hashlib.sha256()
             while chunk := stream.read(1024 * 1024):
+                if check_time:
+                    check_time()
                 digest.update(chunk)
         return digest.hexdigest()
 
     def read(self, path: str, limit: int) -> bytes | None:
-        """The bytes of the regular file at path, or None when nothing is there. A link, any other kind of file, or one
-        over limit is refused, and is never followed or read past limit."""
         try:
             folder, name = self._parent(path)
             try:
@@ -1888,9 +1886,6 @@ class _Reading:
 
 
 class _Placements(_Reading):
-    """Creative's hand placements from a bounded private copy of the level's untrusted Ledger database, counted
-    into the level's checkpoint: a generation, the last action id counted and each player's count (ADR 0013)."""
-
     def __init__(self, folder: "_ServerFolder", world: str, monotonic, staging: Path, jar: str, sha256: str):
         super().__init__(folder, world, monotonic)
         self.deadline = monotonic() + PLACEMENT_SECONDS
@@ -1898,14 +1893,16 @@ class _Placements(_Reading):
 
     def update(self) -> dict:
         level = self.level_name()
-        if self.folder.digest(self.jar) != self.sha256 or self.folder.digest(f"{level}/level.dat") is None:
+        if (self.folder.digest(self.jar, check_time=self.check_time) != self.sha256
+                or self.folder.digest(f"{level}/level.dat", check_time=self.check_time) is None):
             raise ReadingError("the pinned Ledger or the level is missing")
         path = f"{level}/{PLACEMENT_FILE}"
         known = self.checkpoint(path)
         with tempfile.TemporaryDirectory(dir=self.staging, prefix="ledger-") as scratch:
-            newest, added = self.scan(self.copy(level, Path(scratch) / "ledger.sqlite"), known and known["last_id"])
-        if known is None or added is None:
-            # No checkpoint, or a database behind it: a new generation, with history not counted.
+            database = self.copy(level, Path(scratch) / "ledger.sqlite")
+            newest, added = self.scan(database, known and known["last_id"])
+        self.check_time()
+        if known is None or newest < known["last_id"]:
             state = {"schema": 1, "generation": secrets.token_hex(16), "last_id": newest, "counts": {}}
         else:
             counts = dict(known["counts"])
@@ -1922,29 +1919,31 @@ class _Placements(_Reading):
     def checkpoint(self, path: str) -> dict | None:
         try:
             data = self.folder.read(path, PLACEMENT_FILE_LIMIT)
-            state = json.loads(data) if data is not None else None
+            if data is None:
+                return None
+            state = json.loads(data)
         except (CraftyError, ValueError, RecursionError):
-            state = False
-        if state is not None and not (
-                isinstance(state, dict) and state.keys() == {"schema", "generation", "last_id", "counts"} and state["schema"] == 1
-                and re.fullmatch(r"[0-9a-f]{32}", str(state["generation"])) and _whole(state["last_id"], PLACEMENT_ID_LIMIT)
+            state = None
+        if not (
+                isinstance(state, dict) and state.keys() == {"schema", "generation", "last_id", "counts"}
+                and type(state["schema"]) is int and state["schema"] == 1 and _whole(state["last_id"], PLACEMENT_ID_LIMIT)
+                and isinstance(state["generation"], str) and re.fullmatch(r"[0-9a-f]{32}", state["generation"])
                 and isinstance(state["counts"], dict) and len(state["counts"]) <= READING_PLAYERS
                 and all(SHA256.fullmatch(digest) and _whole(count) for digest, count in state["counts"].items())):
             raise ReadingError("the placement checkpoint is not a valid file")
         return state
 
     def copy(self, level: str, target: Path) -> Path:
-        """Copy ledger.sqlite and a committed -wal into the private folder of target, so SQLite rebuilds -shm there.
-        A rollback journal, or a log beside a database not in WAL mode, cannot be trusted."""
+        """SQLite replays committed WAL frames and rebuilds -shm in the private directory."""
         directory = self.folder.open_directory(level)
         try:
             try:
                 journal = os.stat("ledger.sqlite-journal", dir_fd=directory, follow_symlinks=False).st_size
             except FileNotFoundError:
                 journal = 0
-            size, wal = self.duplicate(directory, "ledger.sqlite", target), self.duplicate(directory, "ledger.sqlite-wal", Path(f"{target}-wal"))
-            if size is None:
+            if self.duplicate(directory, "ledger.sqlite", target) is None:
                 raise ReadingError("the level has no Ledger database")
+            wal = self.duplicate(directory, "ledger.sqlite-wal", Path(f"{target}-wal"))
             with open(target, "rb") as database:
                 if journal or wal and database.read(20)[18:20] != b"\x02\x02":
                     raise ReadingError("the Ledger files cannot be trusted")
@@ -1955,7 +1954,6 @@ class _Placements(_Reading):
         return target
 
     def duplicate(self, directory: int, name: str, target: Path) -> int | None:
-        """Copy the regular file name of directory to target within the bounds; its size, or None when absent."""
         try:
             descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         except FileNotFoundError:
@@ -1973,8 +1971,7 @@ class _Placements(_Reading):
                 private.write(chunk)
         return size
 
-    def scan(self, copy: Path, after: int | None) -> tuple[int, dict | None]:
-        """The newest action id and each player's placements after id `after`: none for None, None when past it."""
+    def scan(self, copy: Path, after: int | None) -> tuple[int, dict[str, int]]:
         try:
             import sqlite3
         except ImportError:
@@ -1985,33 +1982,32 @@ class _Placements(_Reading):
                 db.execute("PRAGMA trusted_schema = OFF")
                 db.execute("PRAGMA query_only = ON")
                 db.set_progress_handler(lambda: self.monotonic() > self.deadline, 10000)
-                tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+                tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type = 'table' LIMIT ?",
+                                                       (len(PLACEMENT_TABLES) + 1,))}
                 other = db.execute("SELECT count(*) FROM sqlite_master WHERE type NOT IN ('table', 'index') "
                                    "OR sql LIKE 'CREATE VIRTUAL%'").fetchone()[0]
-                sequence = db.execute("SELECT seq FROM sqlite_sequence WHERE name = 'actions'").fetchall()
+                sequence = db.execute("SELECT seq FROM sqlite_sequence WHERE name = 'actions' LIMIT 2").fetchall()
                 top = db.execute("SELECT max(id) FROM actions").fetchone()[0] or 0
                 newest = sequence[0][0] if sequence else 0
-                if (tables != PLACEMENT_TABLES or other or len(sequence) > 1 or not _whole(top, newest) or not _whole(newest, PLACEMENT_ID_LIMIT)):
+                if (tables != PLACEMENT_TABLES or other or len(sequence) > 1
+                        or not _whole(newest, PLACEMENT_ID_LIMIT) or not _whole(top, newest)):
                     raise ReadingError("the Ledger database is not the one the pinned Ledger writes")
-                if after is None or newest == after:
+                if after is None or newest <= after:
                     return newest, {}
-                if newest < after:
-                    return newest, None
                 rows = db.execute(
                     "SELECT p.player_id, count(*) FROM actions a JOIN players p ON p.id = a.player_id "
                     "JOIN sources s ON s.id = a.source JOIN ActionIdentifiers k ON k.id = a.action_id "
                     "JOIN ObjectIdentifiers o ON o.id = a.object_id "
                     "WHERE a.id > ? AND a.id <= ? AND s.name = 'player' AND k.action_identifier = 'block-place' "
-                    f"AND o.identifier NOT IN ({','.join('?' * len(PLACEMENT_EXCLUDED))}) GROUP BY p.player_id LIMIT ?",
-                    (after, newest, *PLACEMENT_EXCLUDED, READING_PLAYERS + 1)).fetchall()
+                    f"AND o.identifier NOT IN ({','.join('?' * len(NON_BUILDING_BLOCKS))}) GROUP BY p.player_id LIMIT ?",
+                    (after, newest, *NON_BUILDING_BLOCKS, READING_PLAYERS + 1)).fetchall()
         except sqlite3.Error:
             raise ReadingError("the Ledger database could not be read") from None
         added = {}
         for blob, count in rows:
             if type(blob) is not bytes or len(blob) != 16 or not count or not _whole(count):
                 raise ReadingError("the Ledger database could not be read")
-            h = blob.hex()
-            added[reading_digest(self.world, f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}")] = count
+            added[reading_digest(self.world, str(uuid.UUID(bytes=blob)))] = count
         if len(added) > READING_PLAYERS:
             raise ReadingError("Ledger has too many players' placements")
         return newest, added

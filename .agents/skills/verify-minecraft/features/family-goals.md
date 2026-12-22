@@ -4,7 +4,7 @@
 
 ## Sub-features
 
-- `?world=<id>` returns `{world, taken_at, totals}` for the five counters. `404 no_totals` when no confirmed stop, or the newest stop, has no reading.
+- `?world=<id>` returns `{world, taken_at, totals}` for the five shared counters and, when available in Creative, `blocks_placed`. `404 no_totals` when no confirmed stop, or the newest stop, has no reading.
 - `?world&counter&start&before&leaderboard=1|0` returns `{..., total, players?}`; contributions are the gain since `start` per player, names only from the allowlist, ranks `1, 1, 3`. `leaderboard=0` has no `players`.
 - `400 bad_request`, `409 unknown_world`, `502 totals_unconfirmed` (faulty or missing sample reading, failed listing); a failed upload is never counted as zero or covered by an older stop.
 - The Launcher asks S3 only for reading keys. The stand-in answers any other `GetObject` with a recorded, refused `403`.
@@ -65,7 +65,7 @@ $C request GET "/server/totals?$G&leaderboard=0" --expect-status 502 --expect-js
 ```sh
 G='world=creative&counter=blocks_placed&start=2026-12-20T03%3A10%3A00Z&before=2027-01-02T07%3A00%3A00Z'
 
-# 1. Before the stop no placements exist, and the old backend answers neither the counter nor the key
+# 1. No Creative reading yet. Survival refuses the activity.
 $C request GET "/server/totals?world=creative" --expect-status 404 --expect-json code=no_totals --step creative-none
 $C invoke GET "/server/totals?world=survival&counter=blocks_placed&start=2026-12-20T03%3A10%3A00Z&before=2027-01-02T07%3A00%3A00Z&leaderboard=0" --caller site --expect-status 400 --expect-json code=bad_request --step survival-refused
 

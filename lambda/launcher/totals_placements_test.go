@@ -8,9 +8,6 @@ import (
 	"testing"
 )
 
-// Creative's hand placements ride in the same reading as the five counters (ADR 0013). tests/fixtures/family-goals
-// holds the two stops tests/test_minecraft_placements.py makes, byte for byte.
-
 const (
 	placedFirst  = "20261222T030000Z"
 	placedSecond = "20261222T040000Z"
@@ -39,8 +36,7 @@ func blocks(t *testing.T, before string, leaderboard bool) ContributionQuery {
 	return query
 }
 
-// placed makes a reading of Creative at a stop with one player's five counters and the given placements.
-func placed(stamp string, schema int, placements string) string {
+func creativeStop(stamp string, schema int, placements string) string {
 	taken := stamp[:4] + "-" + stamp[4:6] + "-" + stamp[6:8] + "T" + stamp[9:11] + ":" + stamp[11:13] + ":" + stamp[13:15] + "Z"
 	extra := ""
 	if placements != "" {
@@ -149,14 +145,14 @@ func TestBlocksPlacedNeedAReadingWithPlacementsAtBothEnds(t *testing.T) {
 		first, second string
 		want          error
 	}{
-		"no baseline placements": {placed(placedFirst, 1, ""), placed(placedSecond, 2, counts(generationA, map[string]int64{alexUUID: 1})), ErrNoTotals},
-		"a faulty baseline": {placed(placedFirst, 2, `{"generation":"x","counts":{}}`),
-			placed(placedSecond, 2, counts(generationA, map[string]int64{alexUUID: 1})), ErrNoTotals},
-		"no later placements": {placed(placedFirst, 2, counts(generationA, nil)), placed(placedSecond, 1, ""), ErrTotalsUnconfirmed},
-		"a faulty later sample": {placed(placedFirst, 2, counts(generationA, nil)),
-			placed(placedSecond, 2, `{"generation":"`+generationA+`","counts":null}`), ErrTotalsUnconfirmed},
-		"another generation": {placed(placedFirst, 2, counts(generationA, nil)),
-			placed(placedSecond, 2, counts(generationB, map[string]int64{alexUUID: 9})), ErrTotalsUnconfirmed},
+		"no baseline placements": {creativeStop(placedFirst, 1, ""), creativeStop(placedSecond, 2, counts(generationA, map[string]int64{alexUUID: 1})), ErrNoTotals},
+		"a faulty baseline": {creativeStop(placedFirst, 2, `{"generation":"x","counts":{}}`),
+			creativeStop(placedSecond, 2, counts(generationA, map[string]int64{alexUUID: 1})), ErrNoTotals},
+		"no later placements": {creativeStop(placedFirst, 2, counts(generationA, nil)), creativeStop(placedSecond, 1, ""), ErrTotalsUnconfirmed},
+		"a faulty later sample": {creativeStop(placedFirst, 2, counts(generationA, nil)),
+			creativeStop(placedSecond, 2, `{"generation":"`+generationA+`","counts":null}`), ErrTotalsUnconfirmed},
+		"another generation": {creativeStop(placedFirst, 2, counts(generationA, nil)),
+			creativeStop(placedSecond, 2, counts(generationB, map[string]int64{alexUUID: 9})), ErrTotalsUnconfirmed},
 	}
 	for name, test := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -166,7 +162,7 @@ func TestBlocksPlacedNeedAReadingWithPlacementsAtBothEnds(t *testing.T) {
 			if _, err := g.worlds.Contributions(context.Background(), blocks(t, placedCutoff, true)); !errors.Is(err, test.want) {
 				t.Fatalf("%v, want %v", err, test.want)
 			}
-			// The five counters never depend on the extra.
+
 			query := goal(t, "crafted", placedCutoff, false)
 			query.World, query.Start = "creative", stampTime(t, placedFirst)
 			if _, err := g.worlds.Contributions(context.Background(), query); err != nil {
@@ -181,7 +177,7 @@ func TestBlocksPlacedNeedAReadingWithPlacementsAtBothEnds(t *testing.T) {
 
 func TestAnEarlierReadingNeverStandsInForALaterOneWithoutPlacements(t *testing.T) {
 	g := newCreativeRig(t)
-	g.reading(t, "creative", placedSecond, placed(placedSecond, 1, ""))
+	g.reading(t, "creative", placedSecond, creativeStop(placedSecond, 1, ""))
 	if _, err := g.worlds.Contributions(context.Background(), blocks(t, placedCutoff, true)); !errors.Is(err, ErrTotalsUnconfirmed) {
 		t.Fatalf("%v", err)
 	}
@@ -197,8 +193,8 @@ func TestAGoalOnTheBaselineStopItselfIsZeroWithNoRows(t *testing.T) {
 
 func TestADecreaseWithinAGenerationScoresNothingAndANewPlayerStartsAtZero(t *testing.T) {
 	g := newCreativeRig(t)
-	g.reading(t, "creative", placedFirst, placed(placedFirst, 2, counts(generationA, map[string]int64{alexUUID: 9, builderUUID: 4})))
-	g.reading(t, "creative", placedSecond, placed(placedSecond, 2, counts(generationA, map[string]int64{alexUUID: 3, builderUUID: 6, bedrockUUID: 2})))
+	g.reading(t, "creative", placedFirst, creativeStop(placedFirst, 2, counts(generationA, map[string]int64{alexUUID: 9, builderUUID: 4})))
+	g.reading(t, "creative", placedSecond, creativeStop(placedSecond, 2, counts(generationA, map[string]int64{alexUUID: 3, builderUUID: 6, bedrockUUID: 2})))
 	answer, err := g.worlds.Contributions(context.Background(), blocks(t, placedCutoff, true))
 	if err != nil || answer.Total != 4 {
 		t.Fatalf("%+v %v", answer, err)
@@ -214,8 +210,8 @@ func TestADecreaseWithinAGenerationScoresNothingAndANewPlayerStartsAtZero(t *tes
 
 func TestTiesShareARankByNameForBlocksPlacedToo(t *testing.T) {
 	g := newCreativeRig(t)
-	g.reading(t, "creative", placedFirst, placed(placedFirst, 2, counts(generationA, nil)))
-	g.reading(t, "creative", placedSecond, placed(placedSecond, 2, counts(generationA, map[string]int64{builderUUID: 3, alexUUID: 3, bedrockUUID: 3, nobodyUUID: 8})))
+	g.reading(t, "creative", placedFirst, creativeStop(placedFirst, 2, counts(generationA, nil)))
+	g.reading(t, "creative", placedSecond, creativeStop(placedSecond, 2, counts(generationA, map[string]int64{builderUUID: 3, alexUUID: 3, bedrockUUID: 3, nobodyUUID: 8})))
 	answer, err := g.worlds.Contributions(context.Background(), blocks(t, placedCutoff, true))
 	if err != nil || answer.Total != 17 {
 		t.Fatalf("%+v %v", answer, err)
@@ -255,7 +251,7 @@ func TestBadPlacementsOfAReadingNeverTakeDownItsFiveCounters(t *testing.T) {
 	for name, placements := range cases {
 		t.Run(name, func(t *testing.T) {
 			g := newCreativeRig(t)
-			g.reading(t, "creative", placedSecond, placed(placedSecond, 2, placements))
+			g.reading(t, "creative", placedSecond, creativeStop(placedSecond, 2, placements))
 			totals, err := g.worlds.Totals(context.Background(), "creative")
 			if err != nil || totals.Totals.Crafted != 10 || totals.Totals.BlocksPlaced != nil || strings.Contains(asJSON(t, totals), "blocks_placed") {
 				t.Fatalf("%s %v", asJSON(t, totals), err)
@@ -266,11 +262,11 @@ func TestBadPlacementsOfAReadingNeverTakeDownItsFiveCounters(t *testing.T) {
 
 func TestASchemaOneReadingStillRejectsAnythingItNeverHeld(t *testing.T) {
 	g := newCreativeRig(t)
-	g.reading(t, "creative", placedSecond, placed(placedSecond, 1, counts(generationA, nil)))
+	g.reading(t, "creative", placedSecond, creativeStop(placedSecond, 1, counts(generationA, nil)))
 	if _, err := g.worlds.Totals(context.Background(), "creative"); !errors.Is(err, ErrTotalsUnconfirmed) {
 		t.Fatalf("%v", err)
 	}
-	g.reading(t, "creative", placedSecond, placed(placedSecond, 3, counts(generationA, nil)))
+	g.reading(t, "creative", placedSecond, creativeStop(placedSecond, 3, counts(generationA, nil)))
 	if _, err := g.worlds.Totals(context.Background(), "creative"); !errors.Is(err, ErrTotalsUnconfirmed) {
 		t.Fatalf("%v", err)
 	}
@@ -290,7 +286,7 @@ func TestOnlyCreativeReadingsCarryPlacements(t *testing.T) {
 		t.Fatalf("blocks placed on survival answered: %v", err)
 	}
 	g = newCreativeRig(t)
-	g.reading(t, "creative", placedSecond, strings.Replace(placed(placedSecond, 2, counts(generationA, nil)), `,"placements":`+counts(generationA, nil), "", 1))
+	g.reading(t, "creative", placedSecond, strings.Replace(creativeStop(placedSecond, 2, counts(generationA, nil)), `,"placements":`+counts(generationA, nil), "", 1))
 	if _, err := g.worlds.Totals(context.Background(), "creative"); !errors.Is(err, ErrTotalsUnconfirmed) {
 		t.Fatalf("a schema 2 reading with no placements key: %v", err)
 	}
@@ -345,12 +341,12 @@ func TestTheRouteAnswersBlocksPlacedWithTheSameCodes(t *testing.T) {
 	if code, body := get("world=creative"); code != 200 || body["totals"].(map[string]any)["blocks_placed"] != float64(15) {
 		t.Fatalf("%d %v", code, body)
 	}
-	g.reading(t, "creative", placedFirst, placed(placedFirst, 1, ""))
+	g.reading(t, "creative", placedFirst, creativeStop(placedFirst, 1, ""))
 	if code, body := get(query); code != 404 || body["code"] != "no_totals" {
 		t.Fatalf("%d %v", code, body)
 	}
-	g.reading(t, "creative", placedFirst, placed(placedFirst, 2, counts(generationA, nil)))
-	g.reading(t, "creative", placedSecond, placed(placedSecond, 2, counts(generationB, nil)))
+	g.reading(t, "creative", placedFirst, creativeStop(placedFirst, 2, counts(generationA, nil)))
+	g.reading(t, "creative", placedSecond, creativeStop(placedSecond, 2, counts(generationB, nil)))
 	if code, body := get(query); code != 502 || body["code"] != "totals_unconfirmed" {
 		t.Fatalf("%d %v", code, body)
 	}

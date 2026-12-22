@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -95,6 +96,41 @@ func TestTheRepositoryAdapterLoadsAndFitsOneCommand(t *testing.T) {
 	// it had then (issue #98). A start that Run Command refuses for its size means the bound is too high.
 	if len(script) > 64<<10 {
 		t.Fatalf("the adapter script is %d bytes", len(script))
+	}
+}
+
+// Creative has ten player slots. The install shares one parameter with the roster and the operator file.
+func TestCreativeStartFitsOneCommandWithTenPlayers(t *testing.T) {
+	adapter, err := LoadHostAdapter(checkout{os.DirFS(filepath.Join("..", ".."))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := newWorlds(t)
+	players := []Listed{listedSteve}
+	for i := range 9 {
+		suffix := strconv.Itoa(i)
+		players = append(players, Listed{Edition: "java", Player: Player{
+			UUID: "a1e00000-0000-4000-8000-00000000002" + suffix, Name: "BuilderTest" + suffix,
+		}})
+	}
+	w.allowlistHolds(t, players...)
+	operators, err := json.Marshal(map[string][]Listed{"creative": players[:1]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.shared.params[operatorsName] = string(operators)
+	allow, err := w.worlds.whitelist(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops, err := w.worlds.opsFile(context.Background(), "creative")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.creative.launcher.Adapter = adapter
+	command := w.creative.launcher.onHost(startScript("creative", []string{"flan", "ledger", "worldedit"}, allow, ops))
+	if len(command) > 64<<10 {
+		t.Fatalf("the Creative start command is %d bytes", len(command))
 	}
 }
 
