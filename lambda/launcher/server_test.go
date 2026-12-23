@@ -98,6 +98,10 @@ func (f *fakeLauncher) Restore(_ context.Context, world, archive string) (Status
 	return f.act(world, f.started)
 }
 
+func (f *fakeLauncher) RestoreReport(context.Context, string, bool) (RestoreReport, error) {
+	return RestoreReport{}, f.err
+}
+
 func (f *fakeLauncher) Mods(context.Context) (ModsList, error) { return f.mods, f.err }
 
 func (f *fakeLauncher) AllowlistPlayers(context.Context) ([]PlayerName, error) {
@@ -333,7 +337,7 @@ func TestStartAnswers(t *testing.T) {
 func TestOnlyTheContractRoutes(t *testing.T) {
 	log, _ := quiet()
 	server := &Server{Launcher: &fakeLauncher{}, Log: log}
-	for _, route := range [][2]string{{"POST", "/server"}, {"GET", "/server/start"}, {"GET", "/server/stop"}, {"PUT", "/server/allowlist"}, {"GET", "/server/restore"}, {"POST", "/server/archives"}, {"DELETE", "/server/operators"}, {"GET", "/"}, {"DELETE", "/server"}, {"PUT", "/mods"}, {"DELETE", "/mods"}, {"GET", "/mods/creative"}, {"POST", "/mods/creative"}} {
+	for _, route := range [][2]string{{"POST", "/server"}, {"GET", "/server/start"}, {"GET", "/server/stop"}, {"PUT", "/server/allowlist"}, {"PUT", "/server/restore"}, {"POST", "/server/archives"}, {"DELETE", "/server/operators"}, {"GET", "/"}, {"DELETE", "/server"}, {"PUT", "/mods"}, {"DELETE", "/mods"}, {"GET", "/mods/creative"}, {"POST", "/mods/creative"}} {
 		recorder := httptest.NewRecorder()
 		server.Handler().ServeHTTP(recorder, httptest.NewRequest(route[0], route[1], io.NopCloser(strings.NewReader(""))))
 		if recorder.Code != http.StatusNotFound && recorder.Code != http.StatusMethodNotAllowed {
@@ -473,6 +477,7 @@ func TestRestoreAnswers(t *testing.T) {
 		{"accepted without its follow-up", &fakeLauncher{status: Status{State: Starting}, started: true, err: errors.New("throttled")}, request, 202, "starting", 1, 1},
 		{"ready", &fakeLauncher{status: Status{State: Ready}}, request, 409, "not_stopped", 1, 0},
 		{"a restore under way", &fakeLauncher{status: Status{State: Starting}}, request, 409, "not_stopped", 1, 0},
+		{"another request arrived first", &fakeLauncher{err: errSuperseded}, request, 502, "restore_unconfirmed", 1, 0},
 		{"missing archive", &fakeLauncher{err: ErrArchiveNotFound}, request, 404, "archive_not_found", 1, 0},
 		{"incomplete archive", &fakeLauncher{err: ErrArchiveIncomplete}, request, 409, "archive_incomplete", 1, 0},
 		{"failed listing", &fakeLauncher{err: ErrArchivesUnconfirmed}, request, 502, "archives_unconfirmed", 1, 1},

@@ -35,7 +35,7 @@ func TestRestoreAStoppedHostRecordsTheRestoreBeforeEC2(t *testing.T) {
 	if r.ec2.starts != 1 || r.followUps != 1 {
 		t.Fatalf("starts=%d followUps=%d", r.ec2.starts, r.followUps)
 	}
-	want := Session{RequestedAt: now, Phase: Restoring, RestoreKey: archiveKey}
+	want := Session{RequestedAt: now, Phase: Restoring, RestoreKey: archiveKey, LastRestore: acceptedRestore(archiveFile, now)}
 	if recorded != want || r.session(t) != want {
 		t.Fatalf("recorded before EC2 %+v, after %+v", recorded, r.session(t))
 	}
@@ -98,7 +98,7 @@ func TestRestoreOnARunningHostWhoseStartOrRestoreFailed(t *testing.T) {
 		if err != nil || !started || status.State != Starting || r.ec2.starts != 0 || r.followUps != 1 {
 			t.Fatalf("%s: state=%s started=%v starts=%d followUps=%d err=%v", tc.name, status.State, started, r.ec2.starts, r.followUps, err)
 		}
-		if session := r.session(t); session != (Session{RequestedAt: now, LaunchTime: now.Add(-tc.launched), Phase: Restoring, RestoreKey: archiveKey}) {
+		if session := r.session(t); session != (Session{RequestedAt: now, LaunchTime: now.Add(-tc.launched), Phase: Restoring, RestoreKey: archiveKey, LastRestore: acceptedRestore(archiveFile, now)}) {
 			t.Fatalf("%s: session %+v", tc.name, session)
 		}
 	}
@@ -272,11 +272,13 @@ func TestFinishRestorePutsTheArchiveInPlaceThenStartsTheGame(t *testing.T) {
 	}
 	// The restore's command is recorded while it runs, so a fresh run can follow it.
 	launch := now.Add(30 * time.Second)
-	if want := (Session{RequestedAt: now.Add(-time.Minute), LaunchTime: launch, Phase: Restoring, DNS: "current", RestoreKey: archiveKey, RestoreCommandID: commandID, RestoreSentAt: now}); during != want {
+	receipt := acceptedRestore(archiveFile, now.Add(-time.Minute))
+	if want := (Session{RequestedAt: now.Add(-time.Minute), LaunchTime: launch, Phase: Restoring, DNS: "current", RestoreKey: archiveKey, RestoreCommandID: commandID, RestoreAttemptedAt: now, LastRestore: receipt}); during != want {
 		t.Fatalf("while the restore ran: %+v", during)
 	}
 	// Then a fresh start, with a start's whole time, replaces the restore and its follow-up starts the game.
-	if session := r.session(t); session != (Session{RequestedAt: now, LaunchTime: launch, Phase: Starting, DNS: "current"}) || r.followUps != 1 {
+	receipt.Outcome = RestoreConfirmed
+	if session := r.session(t); session != (Session{RequestedAt: now, LaunchTime: launch, Phase: Starting, DNS: "current", LastRestore: receipt}) || r.followUps != 1 {
 		t.Fatalf("session %+v followUps=%d", session, r.followUps)
 	}
 	if status, err := r.launcher.Status(context.Background()); err != nil || status.State != Starting {
@@ -366,7 +368,9 @@ func TestFinishRestoreOnTheRunningHost(t *testing.T) {
 	if len(r.ssm.commands) != 1 || r.followUps != 1 {
 		t.Fatalf("commands=%q followUps=%d", r.ssm.commands, r.followUps)
 	}
-	if session := r.session(t); session != (Session{RequestedAt: now, LaunchTime: now.Add(-5 * time.Minute), Phase: Starting, DNS: "current"}) {
+	receipt := acceptedRestore(archiveFile, now.Add(-time.Minute))
+	receipt.Outcome = RestoreConfirmed
+	if session := r.session(t); session != (Session{RequestedAt: now, LaunchTime: now.Add(-5 * time.Minute), Phase: Starting, DNS: "current", LastRestore: receipt}) {
 		t.Fatalf("session %+v", session)
 	}
 }
@@ -401,7 +405,7 @@ func TestFinishRestoreHandsOffWhenItsRunEndsFirst(t *testing.T) {
 		t.Fatalf("err=%v followUps=%d commands=%d", err, r.followUps, len(r.ssm.commands))
 	}
 	session := r.session(t)
-	if session.Phase != Restoring || session.RestoreCommandID != commandID || !session.RestoreSentAt.Equal(now) || !session.LaunchTime.Equal(now.Add(30*time.Second)) {
+	if session.Phase != Restoring || session.RestoreCommandID != commandID || !session.RestoreAttemptedAt.Equal(now) || !session.LaunchTime.Equal(now.Add(30*time.Second)) {
 		t.Fatalf("session %+v", session)
 	}
 	// The next run follows the same restore instead of sending another.
@@ -475,7 +479,7 @@ func TestFinishRestoreFailsWithTheAdaptersReason(t *testing.T) {
 
 func TestFinishRestoreFailsWhenItsCommandNeverAppears(t *testing.T) {
 	sent := func(at time.Time) Session {
-		return Session{RequestedAt: now.Add(-5 * time.Minute), LaunchTime: now.Add(30 * time.Second), Phase: Restoring, DNS: "current", RestoreKey: archiveKey, RestoreCommandID: commandID, RestoreSentAt: at}
+		return Session{RequestedAt: now.Add(-5 * time.Minute), LaunchTime: now.Add(30 * time.Second), Phase: Restoring, DNS: "current", RestoreKey: archiveKey, RestoreCommandID: commandID, RestoreAttemptedAt: at, LastRestore: acceptedRestore(archiveFile, now.Add(-5*time.Minute))}
 	}
 	r := restoreRig(t)
 	r.ec2.states = []ec2types.InstanceStateName{ec2types.InstanceStateNameRunning}

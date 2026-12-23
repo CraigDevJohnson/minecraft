@@ -1,6 +1,6 @@
 # Launcher backend
 
-The Lobby's Minecraft Launcher page (`/minecraft` in [the-lobby](https://github.com/CraigDevJohnson/the-lobby)) shows each world's state and lets a Member start or stop a world. Each world runs on a host of its own ([ADR 0009](../adr/0009-one-host-per-world.md), [worlds](worlds.md)), and the function runs one copy of the same state machine per world, each with its own host, hostname and record, so two worlds starting or stopping at once share nothing. The page calls this repository's launcher function, a Go Lambda in [`lambda/launcher`](../../lambda/launcher). The site checks the Member's `minecraft` grant first (`minecraft-admin` for the mods, the allowlist, the archives and the operators, which Minecraft Admin at `/minecraft/admin` shows) and signs each request with its own role. The function's Function URL accepts that role and, when `launcher.control_role_arn` is set, the operator's server control role, which the [Server control workflow and the `task server:*` targets](cloud-controls.md) use (the-lobby ADR 0006, this repository's [ADR 0006](../adr/0006-cloud-controls.md)). The contract is the-lobby's [`docs/minecraft-backend.md`](https://github.com/CraigDevJohnson/the-lobby/blob/main/docs/minecraft-backend.md). The function is off until `launcher` is set in the private deployment inputs, and with `launcher = null` the plan creates none of its resources.
+The Lobby's Minecraft Launcher page (`/minecraft` in [the-lobby](https://github.com/CraigDevJohnson/the-lobby)) shows each world's state and lets a Member start or stop a world. Each world runs on a host of its own ([ADR 0009](../adr/0009-one-host-per-world.md), [worlds](worlds.md)), and the function runs one copy of the same state machine per world, each with its own host, hostname and record, so two worlds starting or stopping at once share nothing. The page calls this repository's launcher function, a Go Lambda in [`lambda/launcher`](../../lambda/launcher). The site checks the Member's `minecraft` grant first (`minecraft-admin` for the mods, the allowlist, the archives, restore receipts and the operators, which Minecraft Admin at `/minecraft/admin` shows) and signs each request with its own role. The function's Function URL accepts that role and, when `launcher.control_role_arn` is set, the operator's server control role, which the [Server control workflow and the `task server:*` targets](cloud-controls.md) use (the-lobby ADR 0006, this repository's [ADR 0006](../adr/0006-cloud-controls.md)). The contract is the-lobby's [`docs/minecraft-backend.md`](https://github.com/CraigDevJohnson/the-lobby/blob/main/docs/minecraft-backend.md). The function is off until `launcher` is set in the private deployment inputs, and with `launcher = null` the plan creates none of its resources.
 
 The site has one environment per hostname (dev, then production), and each site may call only backends named after its environment. `launcher.sites` therefore names the Lobby environments to serve, each with its site's role, and the plan makes one function per environment, `<prefix>-<environment>-launcher`, that only that site's role may call. The functions are twins: they run the same package, start the same world hosts, and share each world's record, the mods switches, the allowlist, the operators and one token parameter, so a start from one site shows as `starting` on the other. There are no dev worlds: a start or a mod switch from the dev site is real. Each function has its own logs, alarm and alert topic.
 
@@ -17,6 +17,7 @@ The field is absent when someone is playing, the record belongs to another launc
 - `POST /server/start` starts a `stopped` or `failed` world and answers that world's status, `202` when it started something and `200` when nothing changed.
 - `POST /server/stop` stops a `ready` world the same way: `202` with `stopping` when the stop began, `200` unchanged when the host is already off or a stop is under way, and `409` with a reason when it is refused: `starting` while a start is under way, `players_online` with the count, or `players_unknown` when the game does not answer, or when a failed restore's record stands (below). A body with `"force": true` stops over the last two, and only an operator may send it: from a site's role it answers `403` with `forbidden`.
 - `GET /server/archives?world=creative` lists that world's ordinary and kept archives ([below](#archives)).
+- `GET /server/restore?world=creative` returns the [latest restore receipt](#check-a-world-before-a-restore). Add `&check=1` for eligibility.
 - `POST /server/restore` with `{"world": "creative", "archive": "20261016T031500Z.tar.gz"}` restores that archive and starts the game. It returns `202 starting` when accepted, `400 bad_request` for an invalid name, or `409 not_stopped` with the state when the world is in use. See [how a restore runs](#how-a-restore-runs) for the backup checks.
 - `GET /server/allowlist` lists the family's one allowlist, and `POST /server/allowlist` with `{operation, edition, name}` adds or removes one player on it ([below](#allowlist-changes)). Neither takes a world.
 - `GET /server/operators` lists each world's operators, and `POST /server/operators` with `{world, operation, edition, name}` makes one player of the allowlist an operator of one world, or no longer one ([below](#operators)).
@@ -70,6 +71,39 @@ Before `StopInstances`, the Launcher records that it still needs to park the hos
 
 The idle stop stands aside while a Launcher stop is under way. One [rare overlap](#rare-overlaps) remains between the two drains.
 
+## Check a world before a restore
+
+`GET /server/restore?world=survival` reads the most recent request the Launcher accepted for that world. The response contains `world` and `receipt`. A null receipt means the Launcher has no record of an accepted restore. The read uses the world’s existing Launcher parameter. It does not contact the host.
+
+Add `&check=1` to ask whether the world currently allows a restore. The same rule applies when you [request a restore](#how-a-restore-runs). The check adds just `eligible`. It leaves the host and the record alone, checks no archive, and reserves nothing. A concurrent start can still cause a refusal.
+
+```json
+{
+  "world": "survival",
+  "eligible": false,
+  "receipt": {
+    "archive": "20261129T120000Z.tar.gz",
+    "accepted_at": "2026-12-23T10:00:00Z",
+    "outcome": "restored"
+  }
+}
+```
+
+The archive name gives the backup time in UTC. The request has its own UTC `accepted_at` timestamp with up to nine fractional digits, even when you restore the same backup twice.
+
+| Outcome | What the Launcher knows |
+| --- | --- |
+| `accepted` | The Launcher recorded the request and awaits confirmation. |
+| `restored` | The adapter confirmed that exact archive in place. Check the Launcher separately for game readiness. |
+| `failed` | The restore failed. Check the world before you try again. |
+| `unconfirmed` | The deadline passed or a later operation replaced the request without a confirmed result. Check the world. |
+
+A refusal leaves the receipt alone. A later start or stop carries the receipt forward. A newly accepted restore replaces it. The receipt shares the record’s [limits on concurrent writes](#rare-overlaps). It contains no player data or connection details. If failure details would exceed the 4 KiB parameter limit, the Launcher shortens the diagnostic and keeps the receipt.
+
+The read requires one world ID. A malformed query returns `400 bad_request`. An unknown ID returns `409 unknown_world`. If the Launcher cannot confirm the receipt or the requested check, it returns `502 restore_unconfirmed`.
+
+Update both Launchers before deploying the site that uses this read. Dev and production write the same per-world records. A writer that predates receipts can drop one when it saves the record. Older records can identify an active restore. An old failure without a confirmed outcome reads as `unconfirmed`. A record that no longer names a restore cannot establish that it completed.
+
 ## How a restore runs
 
 A restore puts one archive back in place of a world, then starts its game ([crafty](crafty.md#recover-from-an-archive), [ADR 0006](../adr/0006-cloud-controls.md)). A site's role or an operator may ask for it, only for a stopped server, or for a running host whose last start or restore of this function failed, so the world it replaces is never one in play. The request accepts a timestamped archive name with an optional `keep/` prefix. The function builds the key under `instances/<world>/crafty/` for the selected world.
@@ -84,18 +118,20 @@ Before recording the request, the Launcher checks S3 again for that exact key an
 
 After the S3 lookup, the Launcher checks the host and the current request again in case someone started the world in the meantime. An object can still disappear or fail verification before the restore completes.
 
-1. The request records the restore in the state parameter, phase `restoring` with the archive's key, calls `StartInstances` on a stopped host, and starts a second run. The caller gets `202` with `starting`; the page shows a restore as `starting` throughout, because it knows only the states above.
+1. The request records the restore in the state parameter, phase `restoring` with the archive's key, calls `StartInstances` on a stopped host, and starts a second run. The caller gets `202` with `starting`; the player page shows `starting`. The admin receipt says `accepted`.
 2. The second run waits for EC2 `running`, points the hostname at the host, and waits for SSM, as a start does.
 3. It sends `minecraft-instance … restore <world> --key <key>` after the lines that install [the host adapter](#the-host-adapter), records the command id, and follows it. The adapter waits for Crafty, refuses while the host drains or the game runs, streams the archive from S3, checks its SHA-256 and only then swaps it in.
-4. Once the adapter confirms that archive in place, the run records a fresh start on the same run of the host and hands it to a new run, which starts the game as any start does and records `ready` or `failed`.
+4. Once the adapter confirms that archive in place, the run records `restored` alongside a fresh start on the same run of the host and hands it to a new run, which starts the game as any start does and records `ready` or `failed`.
 
 The restore has one deadline, 45 minutes from the request. The adapter's own command may run 30 of them. A run that reaches its own end first hands the rest to a fresh run, which follows the same command by its id. An adapter refusal, a failed or vanished command, or the deadline records `failed` with the adapter's reason, and the run fails, so the alarm emails you. A restore request that fails to list S3 or encounters another service error counts as `StartFailures`. A missing or incomplete archive detected before acceptance does not. While a restore of a world is under way, its Start answers `starting`, its Stop answers `409` with `starting`, an allowlist or operator change leaves that world alone (its next start carries the records), and the [idle stop](idle-stop.md) stands aside. The other worlds are not affected.
 
 ## Rare overlaps
 
+If the Launcher sees a newer request before it saves, it leaves that request in charge. A matching Start or Stop still in progress on the same run returns `200` with `starting` or `stopping`. For any other change of owner, including a second restore, the superseded request returns `502` because the Launcher cannot confirm the action. Neither case starts another follow-up or counts toward `StartFailures` or `StopFailures`.
+
 **Resolved in #141.** A Member can press Start as soon as EC2 reports the world stopped. If the new Start takes over the record before the previous Stop finishes, the old follow-up stands down without overwriting the Start or raising a false alarm. A failed [DNS update or repair](#how-a-stop-runs) still raises the alarm.
 
-The launcher and the idle stop share their records through SSM parameters, which have no conditional write, so each change of owner is a read and then a write. Each world has its own records, so the windows below are per world. Four remain open, each needing a press to land within seconds of another request for the same world. Craig chose to leave them documented rather than move the records to a store with conditional writes (#64).
+The launcher and the idle stop share their records through SSM parameters, which have no conditional write, so each change of owner is a read and then a write. Each world has its own records, so the windows below are per world. A start, stop or restore checks the owner again before saving. A change of request during the check leaves the new owner in place. Four narrow windows remain open, each needing a press to land within seconds of another request for the same world. Craig chose to leave them documented rather than move the records to a store with conditional writes (#64).
 
 - **An idle stop and a Launcher stop draining together.** A Member presses Stop on an empty server in the second or two between the idle stop's read of the launcher's record and its save of its own drain. The host adapter runs one drain and fails the other at once. The server still stops and parks, and a spurious alarm emails you.
 - **A stop's last write over a new start.** A Member presses Start in the tens of milliseconds between a stop's last read and its last write. The stop's record replaces the start's, the start's follow-up finds no start of its own, and the alarm fires. The host then runs without the game and with the hostname parked. Once the status reads `maintenance`, 10 minutes after the host started (before that a stop is refused with `starting`), stop it with the Server control workflow's `stop` with `nobody_playing` ticked, then start it again.

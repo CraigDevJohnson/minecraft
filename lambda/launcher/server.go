@@ -17,7 +17,7 @@ import (
 const MemberHeader = "X-Lobby-Member"
 
 // Server is the web side the site and the operator's workflow call: GET /server, POST /server/start,
-// POST /server/stop, GET and POST /server/allowlist, GET /server/archives, POST /server/restore, GET and
+// POST /server/stop, GET and POST /server/allowlist, GET /server/archives, GET and POST /server/restore, GET and
 // POST /server/operators, GET /server/totals, GET /mods and POST /mods.
 type Server struct {
 	Launcher interface {
@@ -32,6 +32,7 @@ type Server struct {
 		Totals(ctx context.Context, world string) (Totals, error)
 		Contributions(ctx context.Context, query ContributionQuery) (Contributions, error)
 		Restore(ctx context.Context, world, archive string) (Status, bool, error)
+		RestoreReport(ctx context.Context, world string, check bool) (RestoreReport, error)
 		Operators(context.Context) (OperatorsList, error)
 		ChangeOperator(context.Context, OperatorRequest) (OperatorResult, error)
 		Mods(context.Context) (ModsList, error)
@@ -105,6 +106,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /server/allowlist", s.allowlist)
 	mux.HandleFunc("GET /server/archives", s.archives)
 	mux.HandleFunc("GET /server/totals", s.totals)
+	mux.HandleFunc("GET /server/restore", s.restoreReport)
 	mux.HandleFunc("POST /server/restore", s.restore)
 	mux.HandleFunc("GET /server/operators", s.operators)
 	mux.HandleFunc("POST /server/operators", s.changeOperator)
@@ -188,16 +190,14 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 	if started {
 		s.Log.Info("start", "member", member, "world", world)
 		if err != nil {
-			s.Log.Error("start follow-up", "member", member, "world", world, "err", err)
-			s.countFailure()
+			s.logRequestError("start follow-up", err, s.StartFailed, "member", member, "world", world)
 		}
 		writeJSON(w, http.StatusAccepted, s.remember(world, status))
 		return
 	}
 	if err != nil {
 		// The site shows anything but 200, 202 and 404 as a status it can't confirm.
-		s.Log.Error("start", "member", member, "world", world, "err", err)
-		s.countFailure()
+		s.logRequestError("start", err, s.StartFailed, "member", member, "world", world)
 		writeJSON(w, http.StatusBadGateway, map[string]string{"code": "start_unconfirmed"})
 		return
 	}
@@ -234,8 +234,7 @@ func (s *Server) stop(w http.ResponseWriter, r *http.Request) {
 	case stopped:
 		s.Log.Info("stop", "member", member, "world", world, "force", request.Force)
 		if err != nil {
-			s.Log.Error("stop follow-up", "member", member, "world", world, "err", err)
-			s.countStopFailure()
+			s.logRequestError("stop follow-up", err, s.StopFailed, "member", member, "world", world)
 		}
 		writeJSON(w, http.StatusAccepted, s.remember(world, status))
 	case errors.Is(err, ErrStarting):
@@ -249,8 +248,7 @@ func (s *Server) stop(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]string{"code": "players_unknown"})
 	case err != nil:
 		// The site shows anything but 200, 202, 404 and 409 as a status it can't confirm.
-		s.Log.Error("stop", "member", member, "world", world, "err", err)
-		s.countStopFailure()
+		s.logRequestError("stop", err, s.StopFailed, "member", member, "world", world)
 		writeJSON(w, http.StatusBadGateway, map[string]string{"code": "stop_unconfirmed"})
 	default:
 		s.Log.Info("stop unchanged", "member", member, "world", world, "state", status.State)
@@ -346,6 +344,26 @@ func (s *Server) totals(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// restoreReport answers a world's last accepted restore: GET /server/restore?world=<id>. With &check=1 it also says
+// whether that world may be restored now. A site shows it only to a Member with its minecraft-admin grant.
+func (s *Server) restoreReport(w http.ResponseWriter, r *http.Request) {
+	world, check, ok := parseRestoreQuery(r.URL.RawQuery)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "bad_request"})
+		return
+	}
+	report, err := s.Launcher.RestoreReport(r.Context(), world, check)
+	switch {
+	case errors.Is(err, ErrUnknownWorld):
+		writeJSON(w, http.StatusConflict, map[string]string{"code": "unknown_world"})
+	case err != nil:
+		s.Log.Error("restore report", "world", world, "check", check, "err", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"code": "restore_unconfirmed"})
+	default:
+		writeJSON(w, http.StatusOK, report)
+	}
+}
+
 // restore puts back the archive a site or an operator names in place of a stopped world, then starts its game.
 // The body is {"archive": "20261016T031500Z.tar.gz"}, the archive's name in S3, which is not private and is
 // logged, and may carry {"world": "creative"} beside it.
@@ -380,13 +398,11 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 	case started:
 		s.Log.Info("restore", "member", member, "world", world, "archive", request.Archive)
 		if err != nil {
-			s.Log.Error("restore follow-up", "member", member, "world", world, "archive", request.Archive, "err", err)
-			s.countFailure()
+			s.logRequestError("restore follow-up", err, s.StartFailed, "member", member, "world", world, "archive", request.Archive)
 		}
 		writeJSON(w, http.StatusAccepted, s.remember(world, status))
 	case err != nil:
-		s.Log.Error("restore", "member", member, "world", world, "archive", request.Archive, "err", err)
-		s.countFailure()
+		s.logRequestError("restore", err, s.StartFailed, "member", member, "world", world, "archive", request.Archive)
 		code := "restore_unconfirmed"
 		if errors.Is(err, ErrArchivesUnconfirmed) {
 			code = "archives_unconfirmed"
@@ -480,15 +496,14 @@ func (s *Server) switchMod(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) countFailure() {
-	if s.StartFailed != nil {
-		s.StartFailed()
+func (s *Server) logRequestError(action string, err error, count func(), fields ...any) {
+	if err == errSuperseded {
+		s.Log.Info(action+" superseded", fields...)
+		return
 	}
-}
-
-func (s *Server) countStopFailure() {
-	if s.StopFailed != nil {
-		s.StopFailed()
+	s.Log.Error(action, append(fields, "err", err)...)
+	if count != nil {
+		count()
 	}
 }
 
