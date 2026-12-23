@@ -53,6 +53,8 @@ const (
 	// stoppedGrace is how long a follow-up waits for EC2 to show the host leaving stopped. EC2's description
 	// lags a start by seconds; a host still stopped after this was not started.
 	stoppedGrace = 2 * time.Minute
+	// Standard SSM parameters accept 4096 bytes, including any JSON escapes.
+	recordLimit = 4096
 )
 
 // pollEvery is how often a follow-up run checks EC2, SSM and the remote command. Tests shorten it.
@@ -113,9 +115,12 @@ type Session struct {
 	KeptArchive string `json:"kept_archive,omitempty"`
 	// RestoreKey is the S3 key of the archive a restore puts in place of the world.
 	RestoreKey string `json:"restore_key,omitempty"`
-	// A restore's command on the host, once sent, so a fresh run can follow it where the last one ended.
+	// A restore's command on the host, once sent, so a fresh run can follow it where the last one ended. The time
+	// is set before the command is sent, so a send that was never answered leaves it without an id.
 	RestoreCommandID string    `json:"restore_command_id,omitempty"`
 	RestoreSentAt    time.Time `json:"restore_sent_at,omitzero"`
+	// LastRestore outlives the request that made it: every later start or stop carries it on.
+	LastRestore RestoreReceipt `json:"last_restore,omitzero"`
 }
 
 // Status is one world as players see it: the answer to POST /server/start, POST /server/stop and
@@ -228,11 +233,11 @@ func (l *Launcher) Start(ctx context.Context) (Status, bool, error) {
 			return l.answer(Starting, session), false, nil
 		}
 		// Record the start before EC2 sees it, so every status read from here on knows a start is under way.
-		session = Session{RequestedAt: now, Phase: Starting}
-		if err := l.saveSession(ctx, session); err != nil {
+		next := Session{RequestedAt: session.nextRequestAt(now), Phase: Starting}
+		if err := l.saveRequest(ctx, session.RequestedAt, next); err != nil {
 			return l.answer(Unknown, Session{}), false, err
 		}
-		return l.answer(Starting, session), true, errors.Join(l.startHost(ctx), l.followUp(ctx))
+		return l.answer(Starting, next), true, errors.Join(l.startHost(ctx), l.followUp(ctx))
 	case ec2types.InstanceStateNameRunning, ec2types.InstanceStateNamePending:
 		game, err := l.classify(ctx, h, session)
 		if err != nil {
@@ -244,11 +249,11 @@ func (l *Launcher) Start(ctx context.Context) (Status, bool, error) {
 			return status, false, nil
 		}
 		// The host runs, or is still pending, but this function's start failed: try again on the same run.
-		session = Session{RequestedAt: now, LaunchTime: h.launchTime, Phase: Starting}
-		if err := l.saveSession(ctx, session); err != nil {
+		next := Session{RequestedAt: session.nextRequestAt(now), LaunchTime: h.launchTime, Phase: Starting}
+		if err := l.saveRequest(ctx, session.RequestedAt, next); err != nil {
 			return l.answer(Unknown, Session{}), false, err
 		}
-		return l.answer(Starting, session), true, l.followUp(ctx)
+		return l.answer(Starting, next), true, l.followUp(ctx)
 	default:
 		// Stopping and anything else: someone else's transition is under way.
 		state, err := l.decide(ctx, h, session)
@@ -584,6 +589,29 @@ func (l *Launcher) reportDiskUsage(ctx context.Context, used *int) error {
 	return nil
 }
 
+func (s Session) nextRequestAt(now time.Time) time.Time {
+	if !now.After(s.RequestedAt) {
+		return s.RequestedAt.Add(time.Nanosecond)
+	}
+	return now
+}
+
+// The game can take several seconds to answer. A new request during that
+// wait owns the record, even if it names the same backup.
+func (l *Launcher) saveRequest(ctx context.Context, owner time.Time, session Session) error {
+	saved, err := l.loadSession(ctx)
+	if err != nil {
+		return err
+	}
+	if !saved.RequestedAt.Equal(owner) {
+		return errSuperseded
+	}
+	if session.Phase != Restoring {
+		session.LastRestore = saved.LastRestore
+	}
+	return l.saveSession(ctx, session)
+}
+
 // saveOwned saves a follow-up's progress only while its request still owns the record, so a sibling
 // follow-up of an older request never overwrites a retry a Member began since.
 func (l *Launcher) saveOwned(ctx context.Context, session Session) error {
@@ -621,7 +649,7 @@ var (
 )
 
 func finished(session Session) bool {
-	return session.Phase == Ready || session.Phase == Stopped
+	return session.Phase == Ready || session.Phase == Stopped || (session.Phase == Failed && session.RestoreKey != "")
 }
 
 // fail records a start or restore as failed. A deadline that ended it must not also lose its record.
@@ -641,11 +669,8 @@ func (l *Launcher) record(ctx context.Context, session Session, cause error, pha
 	if err != nil {
 		return err
 	}
-	if finished(saved) || !session.RequestedAt.IsZero() && !saved.RequestedAt.Equal(session.RequestedAt) {
+	if finished(saved) || session.RequestedAt.IsZero() || !saved.RequestedAt.Equal(session.RequestedAt) {
 		return nil // a repeated follow-up already finished this request, or a later request owns the record now
-	}
-	if session.RequestedAt.IsZero() {
-		session = saved
 	}
 	session.Phase = phase
 	session.Detail = cause.Error()
@@ -868,17 +893,28 @@ func (l *Launcher) loadSession(ctx context.Context) (Session, error) {
 	if err != nil {
 		return Session{}, fmt.Errorf("read launcher state: %w", err)
 	}
-	var session Session
-	if output.Parameter == nil || json.Unmarshal([]byte(aws.ToString(output.Parameter.Value)), &session) != nil {
+	var session *Session
+	if output.Parameter == nil || json.Unmarshal([]byte(aws.ToString(output.Parameter.Value)), &session) != nil || session == nil {
 		return Session{}, errors.New("read launcher state: parameter does not hold a state object")
 	}
-	return session, nil
+	if session.LastRestore == (RestoreReceipt{}) {
+		session.LastRestore = l.legacyReceipt(*session)
+	}
+	return *session, nil
 }
 
 func (l *Launcher) saveSession(ctx context.Context, session Session) error {
 	encoded, err := json.Marshal(session)
+	for len(encoded) > recordLimit && session.Detail != "" {
+		// Shorten only the diagnostic. A single byte can take six in JSON.
+		session.Detail = strings.ToValidUTF8(session.Detail[:len(session.Detail)/2], "")
+		encoded, err = json.Marshal(session)
+	}
 	if err != nil {
 		return fmt.Errorf("encode launcher state: %w", err)
+	}
+	if len(encoded) > recordLimit {
+		return errors.New("the launcher record exceeds the parameter limit")
 	}
 	_, err = l.SSM.PutParameter(ctx, &ssm.PutParameterInput{
 		Name:      aws.String(l.Config.StateParameter),

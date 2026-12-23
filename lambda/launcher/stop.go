@@ -104,15 +104,15 @@ func (l *Launcher) Stop(ctx context.Context, force bool) (Status, bool, error) {
 	}
 	// Record the stop before anything else, so every status read from here on shows it, and tie it to this
 	// run of the host: a later run never inherits it.
-	session = Session{RequestedAt: l.Now().UTC(), LaunchTime: h.launchTime, Phase: Stopping, Force: force}
-	if err := l.saveSession(ctx, session); err != nil {
+	next := Session{RequestedAt: session.nextRequestAt(l.Now().UTC()), LaunchTime: h.launchTime, Phase: Stopping, Force: force}
+	if err := l.saveRequest(ctx, session.RequestedAt, next); err != nil {
 		return l.answer(Unknown, Session{}), false, err
 	}
 	if err := l.FollowUpStop(ctx); err != nil {
 		// The stop stands; without its follow-up it is reported failed after stopDeadline and can be retried.
-		return l.answer(Stopping, session), true, fmt.Errorf("hand off the rest of the stop: %w", err)
+		return l.answer(Stopping, next), true, fmt.Errorf("hand off the rest of the stop: %w", err)
 	}
-	return l.answer(Stopping, session), true, nil
+	return l.answer(Stopping, next), true, nil
 }
 
 // unparked reports whether a stop of ours may have left the hostname pointing at the host's old address once

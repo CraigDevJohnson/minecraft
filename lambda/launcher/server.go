@@ -17,7 +17,7 @@ import (
 const MemberHeader = "X-Lobby-Member"
 
 // Server is the web side the site and the operator's workflow call: GET /server, POST /server/start,
-// POST /server/stop, GET and POST /server/allowlist, GET /server/archives, POST /server/restore, GET and
+// POST /server/stop, GET and POST /server/allowlist, GET /server/archives, GET and POST /server/restore, GET and
 // POST /server/operators, GET /server/totals, GET /mods and POST /mods.
 type Server struct {
 	Launcher interface {
@@ -32,6 +32,7 @@ type Server struct {
 		Totals(ctx context.Context, world string) (Totals, error)
 		Contributions(ctx context.Context, query ContributionQuery) (Contributions, error)
 		Restore(ctx context.Context, world, archive string) (Status, bool, error)
+		RestoreReport(ctx context.Context, world string, check bool) (RestoreReport, error)
 		Operators(context.Context) (OperatorsList, error)
 		ChangeOperator(context.Context, OperatorRequest) (OperatorResult, error)
 		Mods(context.Context) (ModsList, error)
@@ -105,6 +106,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /server/allowlist", s.allowlist)
 	mux.HandleFunc("GET /server/archives", s.archives)
 	mux.HandleFunc("GET /server/totals", s.totals)
+	mux.HandleFunc("GET /server/restore", s.restoreReport)
 	mux.HandleFunc("POST /server/restore", s.restore)
 	mux.HandleFunc("GET /server/operators", s.operators)
 	mux.HandleFunc("POST /server/operators", s.changeOperator)
@@ -343,6 +345,26 @@ func (s *Server) totals(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"code": "totals_unconfirmed"})
 	default:
 		writeJSON(w, http.StatusOK, answer)
+	}
+}
+
+// restoreReport answers a world's last accepted restore: GET /server/restore?world=<id>. With &check=1 it also says
+// whether that world may be restored now. A site shows it only to a Member with its minecraft-admin grant.
+func (s *Server) restoreReport(w http.ResponseWriter, r *http.Request) {
+	world, check, ok := parseRestoreQuery(r.URL.RawQuery)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "bad_request"})
+		return
+	}
+	report, err := s.Launcher.RestoreReport(r.Context(), world, check)
+	switch {
+	case errors.Is(err, ErrUnknownWorld):
+		writeJSON(w, http.StatusConflict, map[string]string{"code": "unknown_world"})
+	case err != nil:
+		s.Log.Error("restore report", "world", world, "check", check, "err", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"code": "restore_unconfirmed"})
+	default:
+		writeJSON(w, http.StatusOK, report)
 	}
 }
 

@@ -98,6 +98,10 @@ func (f *fakeLauncher) Restore(_ context.Context, world, archive string) (Status
 	return f.act(world, f.started)
 }
 
+func (f *fakeLauncher) RestoreReport(context.Context, string, bool) (RestoreReport, error) {
+	return RestoreReport{}, f.err
+}
+
 func (f *fakeLauncher) Mods(context.Context) (ModsList, error) { return f.mods, f.err }
 
 func (f *fakeLauncher) AllowlistPlayers(context.Context) ([]PlayerName, error) {
@@ -333,7 +337,7 @@ func TestStartAnswers(t *testing.T) {
 func TestOnlyTheContractRoutes(t *testing.T) {
 	log, _ := quiet()
 	server := &Server{Launcher: &fakeLauncher{}, Log: log}
-	for _, route := range [][2]string{{"POST", "/server"}, {"GET", "/server/start"}, {"GET", "/server/stop"}, {"PUT", "/server/allowlist"}, {"GET", "/server/restore"}, {"POST", "/server/archives"}, {"DELETE", "/server/operators"}, {"GET", "/"}, {"DELETE", "/server"}, {"PUT", "/mods"}, {"DELETE", "/mods"}, {"GET", "/mods/creative"}, {"POST", "/mods/creative"}} {
+	for _, route := range [][2]string{{"POST", "/server"}, {"GET", "/server/start"}, {"GET", "/server/stop"}, {"PUT", "/server/allowlist"}, {"PUT", "/server/restore"}, {"POST", "/server/archives"}, {"DELETE", "/server/operators"}, {"GET", "/"}, {"DELETE", "/server"}, {"PUT", "/mods"}, {"DELETE", "/mods"}, {"GET", "/mods/creative"}, {"POST", "/mods/creative"}} {
 		recorder := httptest.NewRecorder()
 		server.Handler().ServeHTTP(recorder, httptest.NewRequest(route[0], route[1], io.NopCloser(strings.NewReader(""))))
 		if recorder.Code != http.StatusNotFound && recorder.Code != http.StatusMethodNotAllowed {

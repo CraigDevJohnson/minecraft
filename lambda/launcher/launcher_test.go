@@ -114,6 +114,7 @@ type fakeSSM struct {
 	params     map[string]string
 	getErr     error
 	putErr     error
+	sendErr    error
 	puts       int
 	online     []bool // successive SSM ping answers; the last repeats
 	commands   []string
@@ -153,6 +154,9 @@ func (f *fakeSSM) PutParameter(_ context.Context, input *ssm.PutParameterInput, 
 	if !slices.Contains(f.writable, aws.ToString(input.Name)) {
 		panic("wrote a parameter that is not its own")
 	}
+	if len(aws.ToString(input.Value)) > 4096 {
+		return nil, &smithy.GenericAPIError{Code: "ValidationException", Message: "Standard tier parameters support a maximum parameter value of 4096 characters."}
+	}
 	f.params[aws.ToString(input.Name)] = aws.ToString(input.Value)
 	return &ssm.PutParameterOutput{}, nil
 }
@@ -165,6 +169,9 @@ func (f *fakeSSM) SendCommand(_ context.Context, input *ssm.SendCommandInput, _ 
 	}
 	f.commands = append(f.commands, input.Parameters["commands"]...)
 	f.limits = append(f.limits, input.Parameters["executionTimeout"]...)
+	if f.sendErr != nil {
+		return nil, f.sendErr
+	}
 	return &ssm.SendCommandOutput{Command: &ssmtypes.Command{CommandId: aws.String(commandID)}}, nil
 }
 
