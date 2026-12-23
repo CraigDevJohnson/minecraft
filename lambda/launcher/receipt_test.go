@@ -16,7 +16,6 @@ import (
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 )
 
-// restorable is the two worlds with archiveFile and its kept copy ready to restore in both.
 func restorable(t *testing.T) *worldsRig {
 	w := newWorlds(t)
 	page := []s3types.Object{}
@@ -30,7 +29,6 @@ func restorable(t *testing.T) *worldsRig {
 	return w
 }
 
-// effects is everything a request can have changed or asked of a world beyond reading its host, record and game.
 func (w *worldsRig) effects() string {
 	var all strings.Builder
 	for _, r := range []*rig{w.survival, w.creative} {
@@ -40,7 +38,6 @@ func (w *worldsRig) effects() string {
 	return all.String()
 }
 
-// report asks GET /server/restore and fails the test if that changed anything.
 func (w *worldsRig) report(t *testing.T, query string) (int, string) {
 	t.Helper()
 	log, _ := quiet()
@@ -63,7 +60,6 @@ func (w *worldsRig) post(t *testing.T, path, body string) (int, map[string]any) 
 	return serveBody(t, &Server{Launcher: w.worlds, Log: log}, "POST", path, body)
 }
 
-// wantReceipt checks the whole answer to a request for survival's receipt.
 func (w *worldsRig) wantReceipt(t *testing.T, when, archive string, accepted time.Time, outcome string) {
 	t.Helper()
 	want := `{"world":"survival","receipt":{"archive":"` + archive + `","accepted_at":"` + accepted.Format(time.RFC3339Nano) + `","outcome":"` + outcome + `"}}`
@@ -83,7 +79,6 @@ func TestRestoreReportAnswersOnlyWhatWasAsked(t *testing.T) {
 			t.Fatalf("%s: %d %s", query, code, body)
 		}
 	}
-	// A receipt needs only the record: neither the host nor the game is asked.
 	w.survival.ec2.err = errors.New("EC2 is down")
 	if code, body := w.report(t, "?world=survival"); code != 200 || body != `{"world":"survival","receipt":null}` || len(w.survival.pinged) != 0 {
 		t.Fatalf("%d %s, pinged %v", code, body, w.survival.pinged)
@@ -141,7 +136,6 @@ func TestRestoreReceiptFollowsARestoreThroughLaterRequests(t *testing.T) {
 	r.ssm.onInvocation = nil
 	w.wantReceipt(t, "the archive is in place", "keep/"+archiveFile, first, "restored")
 
-	// The game that follows fails to start. That says nothing against the archive.
 	r.ssm.invocation = []ssm.GetCommandInvocationOutput{{Status: ssmtypes.CommandInvocationStatusFailed}}
 	finish("failed start", r.launcher.FinishStart, false)
 	w.wantReceipt(t, "its start failed", "keep/"+archiveFile, first, "restored")
@@ -168,7 +162,6 @@ func TestRestoreReceiptFollowsARestoreThroughLaterRequests(t *testing.T) {
 	finish("stop", r.launcher.FinishStop, true)
 	w.wantReceipt(t, "stopped", "keep/"+archiveFile, first, "restored")
 
-	// The same archive again is another restore.
 	clock = clock.Add(time.Hour)
 	if code, body := w.post(t, "/server/restore", `{"world":"survival","archive":"keep/`+archiveFile+`"}`); code != 202 {
 		t.Fatalf("%d %v", code, body)
@@ -206,7 +199,6 @@ func TestRestoreReceiptOutcomes(t *testing.T) {
 			r.ec2.states = []ec2types.InstanceStateName{ec2types.InstanceStateNameStopped}
 			r.launcher.Now = func() time.Time { return now.Add(stoppedGrace) }
 		}, "failed"},
-		// From here on the archive may have gone in place, but nothing says so.
 		{"SSM ended the command", func(r *rig) { r.ssm.invocation = ended(ssmtypes.CommandInvocationStatusTimedOut, -1, "") }, "unconfirmed"},
 		{"the adapter confirmed another archive", func(r *rig) {
 			r.ssm.invocation = []ssm.GetCommandInvocationOutput{success(strings.Replace(restoredOutput, archiveFile, "20261015T031500Z.tar.gz", 1))}
@@ -240,7 +232,6 @@ func TestRestoreReceiptOutcomes(t *testing.T) {
 				t.Fatalf("err=%v session=%+v", err, r.session(t))
 			}
 			w.wantReceipt(t, tc.name, archiveFile, now, tc.want)
-			// The outcome stands once another start owns the record.
 			r.launcher.Now = func() time.Time { return now.Add(time.Hour) }
 			r.ec2.states = []ec2types.InstanceStateName{ec2types.InstanceStateNameStopped}
 			if code, body := w.post(t, "/server/start", ""); code != 202 {
@@ -267,7 +258,7 @@ func TestARestoreConfirmedBeforeItsStartIsRecordedReadsRestored(t *testing.T) {
 	if err := r.launcher.FinishStart(t.Context()); err == nil || r.session(t).Phase != Failed {
 		t.Fatalf("err=%v session=%+v", err, r.session(t))
 	}
-	if receipt, err := r.launcher.receipt(r.session(t)); err != nil || receipt.Outcome != RestoreConfirmed {
+	if receipt, err := r.launcher.validatedReceipt(r.session(t)); err != nil || receipt.Outcome != RestoreConfirmed {
 		t.Fatalf("receipt=%+v err=%v", receipt, err)
 	}
 }
@@ -290,7 +281,6 @@ func TestRestoreReceiptOfEachRecord(t *testing.T) {
 		{"a start took over an accepted restore", `{` + at + `,"phase":"starting","last_restore":` + receipt("accepted") + `}`, receipt("unconfirmed")},
 		{"a stop after a restore", `{` + at + `,"phase":"stopped","last_restore":` + receipt("restored") + `}`, receipt("restored")},
 		{"another time zone", `{` + at + `,"phase":"ready","last_restore":` + strings.Replace(receipt("restored"), "15:50:00.987654321Z", "08:50:00.987654321-07:00", 1) + `}`, receipt("restored")},
-		// Evidence nobody can read is never an empty receipt, nor an eligible world.
 		{"not an object", `[]`, ""},
 		{"missing record", `null`, ""},
 		{"unknown phase", `{"phase":"other"}`, ""},
@@ -480,7 +470,7 @@ func TestTheLongestFailedRestoreFitsItsParameter(t *testing.T) {
 	for name, reason := range map[string]string{"fits": strings.Repeat("short", 180), "escaped": strings.Repeat("<", 5000), "cut inside a letter": "x" + strings.Repeat("é", 3000)} {
 		session := request
 		r.setSession(t, request)
-		session.LaunchTime, session.RestoreSentAt, session.DNS, session.RestoreCommandID = at, at, "current", commandID
+		session.LaunchTime, session.RestoreAttemptedAt, session.DNS, session.RestoreCommandID = at, at, "current", commandID
 		if err := r.launcher.fail(t.Context(), session, errors.New(reason)); err == nil || err.Error() != reason {
 			t.Fatalf("%s: the run must report the whole reason and nothing else", name)
 		}
@@ -504,7 +494,6 @@ func TestOrdinaryStartAndStopDoNotDependOnTheBackupDate(t *testing.T) {
 	}
 	r.ec2.states, r.ec2.launch = []ec2types.InstanceStateName{ec2types.InstanceStateNameRunning}, now
 	r.launcher.Ping = func(context.Context, string) (int, error) {
-		// The same start can reach ready while Stop checks for players.
 		r.setSession(t, Session{Phase: Ready, RequestedAt: now, LaunchTime: now, LastRestore: old})
 		return 0, nil
 	}

@@ -43,8 +43,8 @@ func (l *Launcher) Restore(ctx context.Context, archive string) (Status, bool, e
 	if !validRestoreArchive(archive) {
 		return Status{}, false, fmt.Errorf("%w: use an archive name such as 20261016T031500Z.tar.gz or keep/20261016T031500Z.tar.gz", ErrBadRestoreRequest)
 	}
-	if target, _, status, err := l.restoreTarget(ctx); err != nil || target == nil {
-		return status, false, err
+	if check, err := l.restoreTarget(ctx); err != nil || check.target == nil {
+		return check.status, false, err
 	}
 	if l.CheckArchive == nil {
 		return Status{}, false, ErrArchivesUnconfirmed
@@ -56,16 +56,17 @@ func (l *Launcher) Restore(ctx context.Context, archive string) (Status, bool, e
 }
 
 func (l *Launcher) recheckAndBeginRestore(ctx context.Context, archive string) (Status, bool, error) {
-	h, previous, status, err := l.restoreTarget(ctx)
-	if err != nil || h == nil {
-		return status, false, err
+	check, err := l.restoreTarget(ctx)
+	if err != nil || check.target == nil {
+		return check.status, false, err
 	}
-	now := previous.nextRequestAt(l.Now().UTC())
+	h := check.target
+	now := check.session.nextRequestAt(l.Now().UTC())
 	session := Session{RequestedAt: now, Phase: Restoring, RestoreKey: l.restoreKey(archive), LastRestore: acceptedRestore(archive, now)}
 	if h.state == ec2types.InstanceStateNameRunning {
 		session.LaunchTime = h.launchTime
 	}
-	if err := l.saveRequest(ctx, previous.RequestedAt, session); err != nil {
+	if err := l.saveRequestIfCurrent(ctx, check.session.RequestedAt, session); err != nil {
 		return l.answer(Unknown, Session{}), false, err
 	}
 	if h.state == ec2types.InstanceStateNameStopped {
@@ -74,39 +75,43 @@ func (l *Launcher) recheckAndBeginRestore(ctx context.Context, archive string) (
 	return l.answer(Starting, session), true, l.followUp(ctx)
 }
 
-// restoreTarget answers the host when a restore may begin on it, or nil with the world's status, and the record it
-// decided from. It only reads.
-func (l *Launcher) restoreTarget(ctx context.Context) (*host, Session, Status, error) {
+type restoreDecision struct {
+	target  *host
+	session Session
+	status  Status
+}
+
+func (l *Launcher) restoreTarget(ctx context.Context) (restoreDecision, error) {
 	h, err := l.describeHost(ctx)
 	if err != nil {
-		return nil, Session{}, l.unknown(ctx), err
+		return restoreDecision{status: l.unknown(ctx)}, err
 	}
 	session, err := l.loadSession(ctx)
 	if err != nil {
-		return nil, Session{}, l.answer(Unknown, unreadable), err
+		return restoreDecision{status: l.answer(Unknown, unreadable)}, err
 	}
 	if h.state == ec2types.InstanceStateNameStopped {
 		// EC2 can still show a stopped host just after we record a start or restore.
 		if (session.Phase == Starting || session.Phase == Restoring) && l.Now().Sub(session.RequestedAt) < stoppedGrace {
-			return nil, session, l.answer(Starting, session), nil
+			return restoreDecision{session: session, status: l.answer(Starting, session)}, nil
 		}
-		return &h, session, Status{}, nil
+		return restoreDecision{session: session, target: &h}, nil
 	}
 
 	current := l.current(h, session)
 	state, err := l.decide(ctx, h, session)
 	if err != nil {
-		return nil, session, l.answer(Unknown, current), err
+		return restoreDecision{session: session, status: l.answer(Unknown, current)}, err
 	}
 	if h.state != ec2types.InstanceStateNameRunning || state != Failed {
-		return nil, session, l.answer(state, current), nil
+		return restoreDecision{session: session, status: l.answer(state, current)}, nil
 	}
 	if current.restoreOverridesPing() {
 		if _, up := l.gameAnswers(ctx, h.publicIP); up {
-			return nil, session, l.answer(state, current), nil
+			return restoreDecision{session: session, status: l.answer(state, current)}, nil
 		}
 	}
-	return &h, session, Status{}, nil
+	return restoreDecision{session: session, target: &h}, nil
 }
 
 // restoreKey answers the S3 key under which the host's adapter keeps the named archive of this server.
@@ -126,7 +131,7 @@ func (l *Launcher) finishRestore(ctx context.Context, session Session) error {
 	runCtx, cancel := context.WithTimeout(ctx, deadline.Sub(l.Now()))
 	defer cancel()
 	err := l.restoreSteps(runCtx, &session, deadline)
-	var refusal restoreRefusal
+	var refusal restoreCommandFailure
 	switch {
 	case err == nil:
 		session.LastRestore.Outcome = RestoreConfirmed
@@ -148,16 +153,13 @@ func (l *Launcher) finishRestore(ctx context.Context, session Session) error {
 	return l.failRestore(ctx, session, err)
 }
 
-// restoreRefusal is a failure the restore's command reported itself. After any other failure to follow it, the
-// archive may still have gone in place.
-type restoreRefusal string
+type restoreCommandFailure string
 
-func (r restoreRefusal) Error() string { return string(r) }
+func (r restoreCommandFailure) Error() string { return string(r) }
 
-// failRestore records a restore as failed. Its receipt says so only when the host was never asked or its command
-// reported the failure; otherwise it stays accepted, which reads as unconfirmed from here on.
 func (l *Launcher) failRestore(ctx context.Context, session Session, cause error) error {
-	if session.RestoreSentAt.IsZero() && session.RestoreCommandID == "" && !overdue(session, l.Now()) {
+	neverAttempted := session.RestoreAttemptedAt.IsZero() && session.RestoreCommandID == ""
+	if neverAttempted && !overdue(session, l.Now()) {
 		session.LastRestore.Outcome = RestoreFailed
 	}
 	return l.fail(ctx, session, cause)
@@ -212,7 +214,7 @@ func (l *Launcher) restoreSteps(ctx context.Context, session *Session, deadline 
 		}
 		// The adapter's installation comes first, so the host restores with the adapter this launcher carries.
 		command := l.onHost(remoteCommand + " restore " + l.Config.Instance + " --key '" + session.RestoreKey + "'")
-		session.RestoreSentAt = l.Now().UTC()
+		session.RestoreAttemptedAt = l.Now().UTC()
 		id, err := l.sendCommand(ctx, command, "minecraft launcher restore", timeout)
 		if err != nil {
 			return fmt.Errorf("send restore: %w", err)
@@ -235,7 +237,7 @@ func (l *Launcher) followRestore(ctx context.Context, session Session) error {
 		var missing *ssmtypes.InvocationDoesNotExist
 		switch {
 		case errors.As(err, &missing):
-			if l.Now().Sub(session.RestoreSentAt) > invisibleGrace {
+			if l.Now().Sub(session.RestoreAttemptedAt) > invisibleGrace {
 				return errors.New("the restore never became visible")
 			}
 		case err != nil:
@@ -244,7 +246,7 @@ func (l *Launcher) followRestore(ctx context.Context, session Session) error {
 			return checkRestored(aws.ToString(invocation.StandardOutputContent), invocation.ResponseCode, l.Config.Instance, session.RestoreKey)
 		case invocation.Status == ssmtypes.CommandInvocationStatusPending, invocation.Status == ssmtypes.CommandInvocationStatusInProgress, invocation.Status == ssmtypes.CommandInvocationStatusDelayed:
 		case invocation.Status == ssmtypes.CommandInvocationStatusFailed:
-			return restoreFailure(aws.ToString(invocation.StandardOutputContent), restoreRefusal("the restore ended with status Failed"))
+			return restoreFailure(aws.ToString(invocation.StandardOutputContent), restoreCommandFailure("the restore ended with status Failed"))
 		default:
 			// SSM cut the command off, so it reported nothing unless its output says so.
 			return restoreFailure(aws.ToString(invocation.StandardOutputContent), fmt.Errorf("the restore ended with status %s", invocation.Status))
@@ -259,7 +261,7 @@ func (l *Launcher) followRestore(ctx context.Context, session Session) error {
 // configured instance.
 func checkRestored(output string, code int32, instance, key string) error {
 	if code != 0 {
-		return restoreFailure(output, restoreRefusal("the host's adapter refused the restore"))
+		return restoreFailure(output, restoreCommandFailure("the host's adapter refused the restore"))
 	}
 	var result struct {
 		Instance string `json:"instance"`
@@ -276,7 +278,7 @@ func checkRestored(output string, code int32, instance, key string) error {
 // or fallback when it gave none.
 func restoreFailure(output string, fallback error) error {
 	if reason := adapterError(output); reason != "" {
-		return restoreRefusal("restore the archive" + reason)
+		return restoreCommandFailure("restore the archive" + reason)
 	}
 	return fallback
 }

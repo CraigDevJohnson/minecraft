@@ -115,11 +115,10 @@ type Session struct {
 	KeptArchive string `json:"kept_archive,omitempty"`
 	// RestoreKey is the S3 key of the archive a restore puts in place of the world.
 	RestoreKey string `json:"restore_key,omitempty"`
-	// A restore's command on the host, once sent, so a fresh run can follow it where the last one ended. The time
-	// is set before the command is sent, so a send that was never answered leaves it without an id.
-	RestoreCommandID string    `json:"restore_command_id,omitempty"`
-	RestoreSentAt    time.Time `json:"restore_sent_at,omitzero"`
-	// LastRestore outlives the request that made it: every later start or stop carries it on.
+	// A restore's command on the host, once sent, so a fresh run can follow it where the last one ended.
+	RestoreCommandID   string    `json:"restore_command_id,omitempty"`
+	RestoreAttemptedAt time.Time `json:"restore_sent_at,omitzero"`
+
 	LastRestore RestoreReceipt `json:"last_restore,omitzero"`
 }
 
@@ -234,7 +233,7 @@ func (l *Launcher) Start(ctx context.Context) (Status, bool, error) {
 		}
 		// Record the start before EC2 sees it, so every status read from here on knows a start is under way.
 		next := Session{RequestedAt: session.nextRequestAt(now), Phase: Starting}
-		if err := l.saveRequest(ctx, session.RequestedAt, next); err != nil {
+		if err := l.saveRequestIfCurrent(ctx, session.RequestedAt, next); err != nil {
 			return l.answer(Unknown, Session{}), false, err
 		}
 		return l.answer(Starting, next), true, errors.Join(l.startHost(ctx), l.followUp(ctx))
@@ -250,7 +249,7 @@ func (l *Launcher) Start(ctx context.Context) (Status, bool, error) {
 		}
 		// The host runs, or is still pending, but this function's start failed: try again on the same run.
 		next := Session{RequestedAt: session.nextRequestAt(now), LaunchTime: h.launchTime, Phase: Starting}
-		if err := l.saveRequest(ctx, session.RequestedAt, next); err != nil {
+		if err := l.saveRequestIfCurrent(ctx, session.RequestedAt, next); err != nil {
 			return l.answer(Unknown, Session{}), false, err
 		}
 		return l.answer(Starting, next), true, l.followUp(ctx)
@@ -596,9 +595,7 @@ func (s Session) nextRequestAt(now time.Time) time.Time {
 	return now
 }
 
-// The game can take several seconds to answer. A new request during that
-// wait owns the record, even if it names the same backup.
-func (l *Launcher) saveRequest(ctx context.Context, owner time.Time, session Session) error {
+func (l *Launcher) saveRequestIfCurrent(ctx context.Context, owner time.Time, session Session) error {
 	saved, err := l.loadSession(ctx)
 	if err != nil {
 		return err
@@ -906,7 +903,6 @@ func (l *Launcher) loadSession(ctx context.Context) (Session, error) {
 func (l *Launcher) saveSession(ctx context.Context, session Session) error {
 	encoded, err := json.Marshal(session)
 	for len(encoded) > recordLimit && session.Detail != "" {
-		// Shorten only the diagnostic. A single byte can take six in JSON.
 		session.Detail = strings.ToValidUTF8(session.Detail[:len(session.Detail)/2], "")
 		encoded, err = json.Marshal(session)
 	}

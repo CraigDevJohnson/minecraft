@@ -273,7 +273,7 @@ func TestFinishRestorePutsTheArchiveInPlaceThenStartsTheGame(t *testing.T) {
 	// The restore's command is recorded while it runs, so a fresh run can follow it.
 	launch := now.Add(30 * time.Second)
 	receipt := acceptedRestore(archiveFile, now.Add(-time.Minute))
-	if want := (Session{RequestedAt: now.Add(-time.Minute), LaunchTime: launch, Phase: Restoring, DNS: "current", RestoreKey: archiveKey, RestoreCommandID: commandID, RestoreSentAt: now, LastRestore: receipt}); during != want {
+	if want := (Session{RequestedAt: now.Add(-time.Minute), LaunchTime: launch, Phase: Restoring, DNS: "current", RestoreKey: archiveKey, RestoreCommandID: commandID, RestoreAttemptedAt: now, LastRestore: receipt}); during != want {
 		t.Fatalf("while the restore ran: %+v", during)
 	}
 	// Then a fresh start, with a start's whole time, replaces the restore and its follow-up starts the game.
@@ -405,7 +405,7 @@ func TestFinishRestoreHandsOffWhenItsRunEndsFirst(t *testing.T) {
 		t.Fatalf("err=%v followUps=%d commands=%d", err, r.followUps, len(r.ssm.commands))
 	}
 	session := r.session(t)
-	if session.Phase != Restoring || session.RestoreCommandID != commandID || !session.RestoreSentAt.Equal(now) || !session.LaunchTime.Equal(now.Add(30*time.Second)) {
+	if session.Phase != Restoring || session.RestoreCommandID != commandID || !session.RestoreAttemptedAt.Equal(now) || !session.LaunchTime.Equal(now.Add(30*time.Second)) {
 		t.Fatalf("session %+v", session)
 	}
 	// The next run follows the same restore instead of sending another.
@@ -479,7 +479,7 @@ func TestFinishRestoreFailsWithTheAdaptersReason(t *testing.T) {
 
 func TestFinishRestoreFailsWhenItsCommandNeverAppears(t *testing.T) {
 	sent := func(at time.Time) Session {
-		return Session{RequestedAt: now.Add(-5 * time.Minute), LaunchTime: now.Add(30 * time.Second), Phase: Restoring, DNS: "current", RestoreKey: archiveKey, RestoreCommandID: commandID, RestoreSentAt: at, LastRestore: acceptedRestore(archiveFile, now.Add(-5*time.Minute))}
+		return Session{RequestedAt: now.Add(-5 * time.Minute), LaunchTime: now.Add(30 * time.Second), Phase: Restoring, DNS: "current", RestoreKey: archiveKey, RestoreCommandID: commandID, RestoreAttemptedAt: at, LastRestore: acceptedRestore(archiveFile, now.Add(-5*time.Minute))}
 	}
 	r := restoreRig(t)
 	r.ec2.states = []ec2types.InstanceStateName{ec2types.InstanceStateNameRunning}

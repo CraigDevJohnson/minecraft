@@ -105,7 +105,7 @@ func (l *Launcher) Stop(ctx context.Context, force bool) (Status, bool, error) {
 	// Record the stop before anything else, so every status read from here on shows it, and tie it to this
 	// run of the host: a later run never inherits it.
 	next := Session{RequestedAt: session.nextRequestAt(l.Now().UTC()), LaunchTime: h.launchTime, Phase: Stopping, Force: force}
-	if err := l.saveRequest(ctx, session.RequestedAt, next); err != nil {
+	if err := l.saveRequestIfCurrent(ctx, session.RequestedAt, next); err != nil {
 		return l.answer(Unknown, Session{}), false, err
 	}
 	if err := l.FollowUpStop(ctx); err != nil {

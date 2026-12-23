@@ -12,7 +12,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 )
 
-// The outcomes a restore receipt reports.
 const (
 	RestoreAccepted = "accepted"
 	// The adapter confirmed the archive in place, whatever the game did next.
@@ -24,9 +23,10 @@ const (
 	RestoreUnconfirmed = "unconfirmed"
 )
 
-// restoreReportWindow ends a report while the site, which waits seven seconds, still listens. The game may take
-// four of them not to answer.
-const restoreReportWindow = 6 * time.Second
+const (
+	siteRequestTimeout  = 7 * time.Second
+	restoreReportWindow = siteRequestTimeout - time.Second
+)
 
 // RestoreReceipt is the last restore of a world that was accepted. The world's record keeps it across starts and
 // stops, until another restore of that world is accepted.
@@ -64,24 +64,23 @@ func (l *Launcher) RestoreReport(ctx context.Context, check bool) (RestoreReport
 		if l.Config.HostID == "" {
 			return RestoreReport{}, ErrNoServer
 		}
-		var target *host
-		target, session, _, err = l.restoreTarget(ctx)
-		report.Eligible = aws.Bool(target != nil)
+		var decision restoreDecision
+		decision, err = l.restoreTarget(ctx)
+		session = decision.session
+		report.Eligible = aws.Bool(decision.target != nil)
 	} else {
 		session, err = l.loadSession(ctx)
 	}
 	if err = errors.Join(err, ctx.Err()); err != nil {
 		return RestoreReport{}, err
 	}
-	if report.Receipt, err = l.receipt(session); err != nil {
+	if report.Receipt, err = l.validatedReceipt(session); err != nil {
 		return RestoreReport{}, err
 	}
 	return report, nil
 }
 
-// Validate receipt evidence only for this read. An unreadable backup date
-// must not prevent the ordinary start or stop of a world.
-func (l *Launcher) receipt(s Session) (*RestoreReceipt, error) {
+func (l *Launcher) validatedReceipt(s Session) (*RestoreReceipt, error) {
 	switch s.Phase {
 	case "":
 		if s != (Session{}) {
@@ -122,8 +121,6 @@ func (l *Launcher) receipt(s Session) (*RestoreReceipt, error) {
 	return &receipt, nil
 }
 
-// legacyReceipt answers the receipt of a record written before receipts were kept, which names an archive only
-// while its restore is under way or once it failed.
 func (l *Launcher) legacyReceipt(session Session) RestoreReceipt {
 	if session.RestoreKey == "" {
 		return RestoreReceipt{}
@@ -131,7 +128,6 @@ func (l *Launcher) legacyReceipt(session Session) RestoreReceipt {
 	return acceptedRestore(strings.TrimPrefix(session.RestoreKey, l.restoreKey("")), session.RequestedAt)
 }
 
-// RestoreReport answers one world's last accepted restore and, with check, whether it may be restored now.
 func (w *Worlds) RestoreReport(ctx context.Context, world string, check bool) (RestoreReport, error) {
 	launcher, ok := w.Launchers[world]
 	if !ok {
@@ -140,7 +136,6 @@ func (w *Worlds) RestoreReport(ctx context.Context, world string, check bool) (R
 	return launcher.RestoreReport(ctx, check)
 }
 
-// parseRestoreQuery reads world=<id>, alone or with check=1, and refuses anything else.
 func parseRestoreQuery(raw string) (world string, check, ok bool) {
 	values, err := url.ParseQuery(raw)
 	world, check = values.Get("world"), values.Has("check")
