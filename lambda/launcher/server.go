@@ -190,16 +190,14 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 	if started {
 		s.Log.Info("start", "member", member, "world", world)
 		if err != nil {
-			s.Log.Error("start follow-up", "member", member, "world", world, "err", err)
-			s.countFailure()
+			s.logRequestError("start follow-up", err, s.StartFailed, "member", member, "world", world)
 		}
 		writeJSON(w, http.StatusAccepted, s.remember(world, status))
 		return
 	}
 	if err != nil {
 		// The site shows anything but 200, 202 and 404 as a status it can't confirm.
-		s.Log.Error("start", "member", member, "world", world, "err", err)
-		s.countFailure()
+		s.logRequestError("start", err, s.StartFailed, "member", member, "world", world)
 		writeJSON(w, http.StatusBadGateway, map[string]string{"code": "start_unconfirmed"})
 		return
 	}
@@ -236,8 +234,7 @@ func (s *Server) stop(w http.ResponseWriter, r *http.Request) {
 	case stopped:
 		s.Log.Info("stop", "member", member, "world", world, "force", request.Force)
 		if err != nil {
-			s.Log.Error("stop follow-up", "member", member, "world", world, "err", err)
-			s.countStopFailure()
+			s.logRequestError("stop follow-up", err, s.StopFailed, "member", member, "world", world)
 		}
 		writeJSON(w, http.StatusAccepted, s.remember(world, status))
 	case errors.Is(err, ErrStarting):
@@ -251,8 +248,7 @@ func (s *Server) stop(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]string{"code": "players_unknown"})
 	case err != nil:
 		// The site shows anything but 200, 202, 404 and 409 as a status it can't confirm.
-		s.Log.Error("stop", "member", member, "world", world, "err", err)
-		s.countStopFailure()
+		s.logRequestError("stop", err, s.StopFailed, "member", member, "world", world)
 		writeJSON(w, http.StatusBadGateway, map[string]string{"code": "stop_unconfirmed"})
 	default:
 		s.Log.Info("stop unchanged", "member", member, "world", world, "state", status.State)
@@ -402,13 +398,11 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 	case started:
 		s.Log.Info("restore", "member", member, "world", world, "archive", request.Archive)
 		if err != nil {
-			s.Log.Error("restore follow-up", "member", member, "world", world, "archive", request.Archive, "err", err)
-			s.countFailure()
+			s.logRequestError("restore follow-up", err, s.StartFailed, "member", member, "world", world, "archive", request.Archive)
 		}
 		writeJSON(w, http.StatusAccepted, s.remember(world, status))
 	case err != nil:
-		s.Log.Error("restore", "member", member, "world", world, "archive", request.Archive, "err", err)
-		s.countFailure()
+		s.logRequestError("restore", err, s.StartFailed, "member", member, "world", world, "archive", request.Archive)
 		code := "restore_unconfirmed"
 		if errors.Is(err, ErrArchivesUnconfirmed) {
 			code = "archives_unconfirmed"
@@ -502,15 +496,14 @@ func (s *Server) switchMod(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) countFailure() {
-	if s.StartFailed != nil {
-		s.StartFailed()
+func (s *Server) logRequestError(action string, err error, count func(), fields ...any) {
+	if err == errSuperseded {
+		s.Log.Info(action+" superseded", fields...)
+		return
 	}
-}
-
-func (s *Server) countStopFailure() {
-	if s.StopFailed != nil {
-		s.StopFailed()
+	s.Log.Error(action, append(fields, "err", err)...)
+	if count != nil {
+		count()
 	}
 }
 

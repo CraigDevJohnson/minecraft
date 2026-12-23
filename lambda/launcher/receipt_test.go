@@ -451,7 +451,10 @@ func TestARestoreAcceptedWhileTheGameIsAskedKeepsItsReceipt(t *testing.T) {
 			}
 			return 0, errors.New("no answer")
 		}
-		if code, body := w.post(t, name, ""); code != 502 {
+		log, _ := quiet()
+		count := func() { t.Error("superseded request counted as a failure") }
+		server := &Server{Launcher: w.worlds, Log: log, StartFailed: count, StopFailed: count}
+		if code, body := serve(t, server, "POST", name); code != 502 {
 			t.Fatalf("%s: %d %v", name, code, body)
 		}
 		w.wantReceipt(t, name, archiveFile, now, "accepted")
@@ -478,6 +481,39 @@ func TestTheLongestFailedRestoreFitsItsParameter(t *testing.T) {
 		if saved.Phase != Failed || saved.LastRestore != session.LastRestore || !strings.HasPrefix(reason, saved.Detail) || saved.Detail == "" || (name == "fits" && saved.Detail != reason) {
 			t.Fatalf("%s: saved %+v", name, saved)
 		}
+	}
+}
+
+func TestAConcurrentRequestDoesNotCountAsAFailure(t *testing.T) {
+	for _, test := range []struct {
+		path, initial, concurrent string
+	}{
+		{"/server/start", Failed, Starting},
+		{"/server/stop", Ready, Stopping},
+	} {
+		t.Run(test.path, func(t *testing.T) {
+			w := restorable(t)
+			r := w.survival
+			launch := now.Add(-time.Hour)
+			r.ec2.states, r.ec2.launch = []ec2types.InstanceStateName{ec2types.InstanceStateNameRunning}, launch
+			r.setSession(t, Session{RequestedAt: launch, LaunchTime: launch, Phase: test.initial})
+			other := Session{RequestedAt: now, LaunchTime: launch, Phase: test.concurrent}
+			r.launcher.Ping = func(context.Context, string) (int, error) {
+				r.setSession(t, other)
+				if test.initial == Ready {
+					return 0, nil
+				}
+				return 0, errors.New("game has not started")
+			}
+			log, _ := quiet()
+			failures := 0
+			count := func() { failures++ }
+			server := &Server{Launcher: w.worlds, Log: log, StartFailed: count, StopFailed: count}
+			code, answer := serveBody(t, server, "POST", test.path, `{"world":"survival"}`)
+			if code != 200 || answer["state"] != test.concurrent || failures != 0 || r.ssm.puts != 0 || len(w.sent) != 0 {
+				t.Fatalf("reply %d %v, failures=%d writes=%d work=%d", code, answer, failures, r.ssm.puts, len(w.sent))
+			}
+		})
 	}
 }
 

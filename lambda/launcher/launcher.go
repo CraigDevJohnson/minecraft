@@ -233,10 +233,11 @@ func (l *Launcher) Start(ctx context.Context) (Status, bool, error) {
 		}
 		// Record the start before EC2 sees it, so every status read from here on knows a start is under way.
 		next := Session{RequestedAt: session.nextRequestAt(now), Phase: Starting}
-		if err := l.saveRequestIfCurrent(ctx, session.RequestedAt, next); err != nil {
-			return l.answer(Unknown, Session{}), false, err
+		status, started, err := l.recordRequest(ctx, session.RequestedAt, next)
+		if !started {
+			return status, false, err
 		}
-		return l.answer(Starting, next), true, errors.Join(l.startHost(ctx), l.followUp(ctx))
+		return status, true, errors.Join(l.startHost(ctx), l.followUp(ctx))
 	case ec2types.InstanceStateNameRunning, ec2types.InstanceStateNamePending:
 		game, err := l.classify(ctx, h, session)
 		if err != nil {
@@ -249,10 +250,11 @@ func (l *Launcher) Start(ctx context.Context) (Status, bool, error) {
 		}
 		// The host runs, or is still pending, but this function's start failed: try again on the same run.
 		next := Session{RequestedAt: session.nextRequestAt(now), LaunchTime: h.launchTime, Phase: Starting}
-		if err := l.saveRequestIfCurrent(ctx, session.RequestedAt, next); err != nil {
-			return l.answer(Unknown, Session{}), false, err
+		status, started, err := l.recordRequest(ctx, session.RequestedAt, next)
+		if !started {
+			return status, false, err
 		}
-		return l.answer(Starting, next), true, l.followUp(ctx)
+		return status, true, l.followUp(ctx)
 	default:
 		// Stopping and anything else: someone else's transition is under way.
 		state, err := l.decide(ctx, h, session)
@@ -595,18 +597,31 @@ func (s Session) nextRequestAt(now time.Time) time.Time {
 	return now
 }
 
-func (l *Launcher) saveRequestIfCurrent(ctx context.Context, owner time.Time, session Session) error {
+// Only the caller that records a new request may hand off its follow-up.
+func (l *Launcher) recordRequest(ctx context.Context, owner time.Time, session Session) (Status, bool, error) {
 	saved, err := l.loadSession(ctx)
 	if err != nil {
-		return err
+		return l.answer(Unknown, unreadable), false, err
 	}
 	if !saved.RequestedAt.Equal(owner) {
-		return errSuperseded
+		if saved.Phase == session.Phase && saved.LaunchTime.Equal(session.LaunchTime) {
+			age := l.Now().Sub(saved.RequestedAt)
+			if (saved.Phase == Starting && age < startDeadline) || (saved.Phase == Stopping && age < stopDeadline) {
+				return l.answer(saved.Phase, saved), false, nil
+			}
+		}
+		return l.answer(Unknown, unreadable), false, errSuperseded
 	}
-	if session.Phase != Restoring {
+	state := session.Phase
+	if state == Restoring {
+		state = Starting
+	} else {
 		session.LastRestore = saved.LastRestore
 	}
-	return l.saveSession(ctx, session)
+	if err := l.saveSession(ctx, session); err != nil {
+		return l.answer(Unknown, unreadable), false, err
+	}
+	return l.answer(state, session), true, nil
 }
 
 // saveOwned saves a follow-up's progress only while its request still owns the record, so a sibling

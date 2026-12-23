@@ -66,13 +66,14 @@ func (l *Launcher) recheckAndBeginRestore(ctx context.Context, archive string) (
 	if h.state == ec2types.InstanceStateNameRunning {
 		session.LaunchTime = h.launchTime
 	}
-	if err := l.saveRequestIfCurrent(ctx, check.session.RequestedAt, session); err != nil {
-		return l.answer(Unknown, Session{}), false, err
+	status, started, err := l.recordRequest(ctx, check.session.RequestedAt, session)
+	if !started {
+		return status, false, err
 	}
 	if h.state == ec2types.InstanceStateNameStopped {
-		return l.answer(Starting, session), true, errors.Join(l.startHost(ctx), l.followUp(ctx))
+		return status, true, errors.Join(l.startHost(ctx), l.followUp(ctx))
 	}
-	return l.answer(Starting, session), true, l.followUp(ctx)
+	return status, true, l.followUp(ctx)
 }
 
 type restoreDecision struct {

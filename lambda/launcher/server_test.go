@@ -477,6 +477,7 @@ func TestRestoreAnswers(t *testing.T) {
 		{"accepted without its follow-up", &fakeLauncher{status: Status{State: Starting}, started: true, err: errors.New("throttled")}, request, 202, "starting", 1, 1},
 		{"ready", &fakeLauncher{status: Status{State: Ready}}, request, 409, "not_stopped", 1, 0},
 		{"a restore under way", &fakeLauncher{status: Status{State: Starting}}, request, 409, "not_stopped", 1, 0},
+		{"another request arrived first", &fakeLauncher{err: errSuperseded}, request, 502, "restore_unconfirmed", 1, 0},
 		{"missing archive", &fakeLauncher{err: ErrArchiveNotFound}, request, 404, "archive_not_found", 1, 0},
 		{"incomplete archive", &fakeLauncher{err: ErrArchiveIncomplete}, request, 409, "archive_incomplete", 1, 0},
 		{"failed listing", &fakeLauncher{err: ErrArchivesUnconfirmed}, request, 502, "archives_unconfirmed", 1, 1},
