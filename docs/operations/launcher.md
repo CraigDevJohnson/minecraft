@@ -127,6 +127,8 @@ The restore has one deadline, 45 minutes from the request. The adapter's own com
 
 ## Rare overlaps
 
+If the Launcher sees a newer request before it saves, it leaves that request in charge. A matching Start or Stop still in progress on the same run returns `200` with `starting` or `stopping`. For any other change of owner, including a second restore, the superseded request returns `502` because the Launcher cannot confirm the action. Neither case starts another follow-up or counts toward `StartFailures` or `StopFailures`.
+
 **Resolved in #141.** A Member can press Start as soon as EC2 reports the world stopped. If the new Start takes over the record before the previous Stop finishes, the old follow-up stands down without overwriting the Start or raising a false alarm. A failed [DNS update or repair](#how-a-stop-runs) still raises the alarm.
 
 The launcher and the idle stop share their records through SSM parameters, which have no conditional write, so each change of owner is a read and then a write. Each world has its own records, so the windows below are per world. A start, stop or restore checks the owner again before saving. A change of request during the check leaves the new owner in place. Four narrow windows remain open, each needing a press to land within seconds of another request for the same world. Craig chose to leave them documented rather than move the records to a store with conditional writes (#64).

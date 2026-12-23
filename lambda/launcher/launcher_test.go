@@ -537,6 +537,26 @@ func TestStartAStoppedHost(t *testing.T) {
 	}
 }
 
+func TestTwoStartsWhileTheHostIsStopped(t *testing.T) {
+	r := newRig(ec2types.InstanceStateNameStopped, 0)
+	other := Session{RequestedAt: now, Phase: Starting}
+	reads := 0
+	r.ssm.onGet = func() error {
+		reads++
+		if reads == 2 {
+			r.setSession(t, other)
+		}
+		return nil
+	}
+	status, started, err := r.launcher.Start(t.Context())
+	if err != nil || started || status.State != Starting {
+		t.Fatalf("state=%s started=%v err=%v", status.State, started, err)
+	}
+	if r.ssm.puts != 0 || r.ec2.starts != 0 || r.followUps != 0 || r.session(t) != other {
+		t.Fatalf("writes=%d starts=%d followUps=%d", r.ssm.puts, r.ec2.starts, r.followUps)
+	}
+}
+
 func TestStartRecordsBeforeEC2(t *testing.T) {
 	r := newRig(ec2types.InstanceStateNameStopped, 0)
 	r.ssm.putErr = errors.New("denied")
