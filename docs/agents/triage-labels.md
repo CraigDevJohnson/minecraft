@@ -16,12 +16,13 @@ Edit the GitHub label column if the repository's vocabulary changes.
 
 ## Priority labels
 
-Priority describes delivery impact; it does not replace a canonical triage role.
+Priority describes how urgent an issue is. It does not replace a canonical triage role.
 
 | Label | Meaning |
 | --- | --- |
-| `priority:high` | Required to deliver or safely operate the first family server. |
-| `priority:medium` | Important follow-up that does not block the first safe delivery. |
-| `priority:low` | Optional improvement that can wait without affecting the first delivery. |
+| `P0` | Emergency: lost world data, a security bypass, or a world unusable for play. |
+| `P1` | High: blocks planned play or work, needs attention soon. |
+| `P2` | Medium: normal priority. |
+| `P3` | Low: nice to have. |
 
 Reassess readiness whenever acceptance criteria, dependencies, or required human actions change. Keep exactly one canonical triage role aligned with the current next action: move blocked or underspecified work out of `ready-for-agent`, and return it only after its information and dependencies are resolved. Priority may remain unchanged while readiness changes.
