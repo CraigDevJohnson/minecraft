@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"strings"
@@ -53,6 +54,14 @@ func LoadHostAdapter(fsys fs.FS) (*HostAdapter, error) {
 		}
 		if len(content) == 0 {
 			return nil, fmt.Errorf("host adapter file %s is empty", name)
+		}
+		if name == "server.json" {
+			// The adapter only parses it, so its indentation would take up room in every command for nothing.
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, content); err != nil {
+				return nil, fmt.Errorf("host adapter file %s: %w", name, err)
+			}
+			content = compact.Bytes()
 		}
 		sum := sha256.Sum256(content)
 		var packed bytes.Buffer

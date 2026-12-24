@@ -230,7 +230,7 @@ func TestTheHostAdapterComesFromThePackageOnLambdaOrTheCheckout(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range adapterFiles {
-		if err := os.WriteFile(filepath.Join(task, "adapter", name), []byte("packaged "+name), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(task, "adapter", name), []byte(`"packaged `+name+`"`), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -247,6 +247,10 @@ func TestTheHostAdapterComesFromThePackageOnLambdaOrTheCheckout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	repository, err := LoadHostAdapter(checkout{os.DirFS(root)})
+	if err != nil {
+		t.Fatal(err)
+	}
 	local := func(string) string { return "" }
 	for _, directory := range []string{filepath.Join(root, "lambda", "launcher"), root, filepath.Join(root, "docs")} {
 		t.Chdir(directory)
@@ -254,8 +258,7 @@ func TestTheHostAdapterComesFromThePackageOnLambdaOrTheCheckout(t *testing.T) {
 		if err != nil {
 			t.Fatalf("from %s: %v", directory, err)
 		}
-		if sum(t, adapter, "minecraft_crafty.py") != pinned(t, filepath.Join(root, "scripts", "minecraft_crafty.py")) ||
-			sum(t, adapter, "server.json") != pinned(t, filepath.Join(root, "runtime", "crafty", "server.json")) {
+		if !slices.Equal(adapter.sums, repository.sums) {
 			t.Fatalf("from %s the adapter is not the checkout's scripts and pinned server content", directory)
 		}
 	}
