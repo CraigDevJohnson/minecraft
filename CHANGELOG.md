@@ -24,8 +24,9 @@ Notable changes to the family's Minecraft worlds and the tooling around them, ne
 
 - After the next Launcher deploy, only a world's operators can use WorldEdit. It ignores land claims, so until then any player in Creative can edit land someone else has claimed ([land claims](docs/operations/worlds.md#land-claims)).
 - After the next Launcher deploy, the mods the family plays with are each world's defaults, so a world keeps them even if the saved switches are reset. Chunky is off by default, but it is switched on in all three worlds and stays on until someone switches it off.
+- Both loaders now pin Geyser 2.12.2 build 1352 for Bedrock 26.71, and 13 other mods and libraries move to their newest builds for Minecraft 26.3. Campfires in villages still keep monsters away, and Flan now keeps copper golems from walking into a claim. Each world picks up the new jars on its first start after Deploy.
 - After the next Launcher deploy, each start applies the world's settings from `server.json` to `server.properties`, including after a restore. The adapter leaves other settings alone (refs #140).
-- Both loaders now pin Geyser 2.12.2 build 1335 for Bedrock 26.70. Each world picks up the new jar on its first start after Deploy (refs #132).
+- Both loaders moved to Geyser 2.12.2 build 1335 for Bedrock 26.70 on December 14 (refs #132).
 - Each world keeps its 14 most recent backups plus the newest one from each of the last four completed UTC weeks. A busy day of play can no longer push every recent weekend out of the restore list. This takes effect on the next Launcher deploy (refs #124).
 
 ### Fixed

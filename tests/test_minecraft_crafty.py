@@ -1815,10 +1815,10 @@ class ContentTests(unittest.TestCase):
         api.is_running = False
         adapter, api, host = self.adapter(api, with_flan)
         adapter.start("family")
-        self.assertEqual(jars["flan"].read_bytes(), b"flan 1.12.8.b")
+        self.assertEqual(jars["flan"].read_bytes(), b"flan 1.12.9")
         self.assertEqual(claims.read_bytes(), crafty._managed_file_bytes(managed["config/flan/flan_config.json"]))
         self.assertEqual([call for call in host.calls if call[0] == "fetch"],
-                         [("fetch", "https://cdn.modrinth.com/data/Si383TIH/versions/dAcEMeRZ/flan-26.3-1.12.8.b-fabric.jar")])
+                         [("fetch", "https://cdn.modrinth.com/data/Si383TIH/versions/8PVcH9Li/flan-26.3-1.12.9-fabric.jar")])
 
     def test_a_failed_download_changes_nothing_in_the_server_folder(self):
         manifest = content_manifest()
@@ -2092,7 +2092,7 @@ class ContentTests(unittest.TestCase):
         self.assertEqual((self.server / "neoforge-installer.jar").read_bytes(), jar(manifest["artifacts"][1]))
         self.assertEqual(api.command, "java -Xms1024M -Xmx5120M -DgeyserAdvertiseAddresses=34.212.10.20 -jar server.jar nogui")
         self.assertEqual(sorted(path.name for path in (self.server / "mods").iterdir()),
-                         ["Floodgate-Neoforge.jar", "Geyser-NeoForge.jar", "flan-26.3-1.12.8-neoforge.jar"])
+                         ["Floodgate-Neoforge.jar", "Geyser-NeoForge.jar", "flan-26.3-1.12.9-neoforge.jar"])
         # With the installer in place, the run script it wrote stays.
         (self.server / "run.sh").write_bytes(b"this install")
         api.is_running = False
@@ -2328,7 +2328,7 @@ class ContentTests(unittest.TestCase):
         database.write_bytes(b"history")
         config.write_bytes(b"edited\n")
         code, _, api, host = self.cli_start("--mods=flan,sit")
-        self.assertEqual((code, self.plugins()), (0, sorted([*base, "sit-2.0.0.jar", "flan-26.3-1.12.8.b-fabric.jar"])))
+        self.assertEqual((code, self.plugins()), (0, sorted([*base, "sit-2.0.0.jar", "flan-26.3-1.12.9-fabric.jar"])))
         self.assertEqual(config.read_bytes(), b"edited\n")
         self.assertEqual(database.read_bytes(), b"history")
 
@@ -4149,6 +4149,12 @@ class ManifestTests(unittest.TestCase):
         for world in manifest["worlds"]:
             self.assertEqual(set(world["mods"]), {name for name, mod in manifest["mods"].items() if world["loader"] in mod["loaders"]} - libraries,
                              world["id"])
+        # A loader skips a jar made for the other one, and the world starts without that mod.
+        pins = [(mod["url"], mod["loaders"]) for mod in manifest["mods"].values()]
+        pins += [(artifact["url"], [name]) for name, loader in manifest["loaders"].items() for artifact in loader["artifacts"]]
+        for url, loaders in pins:
+            for other in {"fabric", "neoforge"} - set(loaders):
+                self.assertNotIn(other, url.lower())
         # Multiverse left with the worlds' own hosts.
         self.assertFalse([path for path in (mod["path"] for mod in manifest["mods"].values()) if "multiverse" in path.lower()])
 
@@ -4163,8 +4169,10 @@ class ManifestTests(unittest.TestCase):
                           "zombie-proof-doors"])
         managed = {item["path"]: content.verified_managed_file_bytes(item) for item in creative["managed_files"]}
         self.assertEqual(set(managed), {GEYSER_CONFIG, "config/flan/flan_config.json", "config/ledger.toml",
-                                        "config/worldedit/worldedit.properties"})
+                                        "config/serilum/nohostilesaroundcampfire.json", "config/worldedit/worldedit.properties"})
         self.assertEqual(managed["config/ledger.toml"], b"[database]\nautoPurgeDays = 30\n")
+        # From version 8.3 the mod ignores campfires that came with a village or another structure unless this is true.
+        self.assertEqual(managed["config/serilum/nohostilesaroundcampfire.json"], b'{"campfiresInStructuresBlockSpawns":true}\n')
         # WorldEdit changes blocks without asking Flan, so false leaves it to the world's operators.
         self.assertEqual(managed["config/worldedit/worldedit.properties"], b"use-in-creative=false\n")
         self.assertEqual(creative["jar"], "fabric-server-launch.jar")
