@@ -4169,10 +4169,13 @@ class ManifestTests(unittest.TestCase):
                           "zombie-proof-doors"])
         managed = {item["path"]: content.verified_managed_file_bytes(item) for item in creative["managed_files"]}
         self.assertEqual(set(managed), {GEYSER_CONFIG, "config/flan/flan_config.json", "config/ledger.toml",
-                                        "config/serilum/nohostilesaroundcampfire.json", "config/worldedit/worldedit.properties"})
+                                        "config/serilum/nohostilesaroundcampfire.json", "config/universal-graves/config.json",
+                                        "config/worldedit/worldedit.properties"})
         self.assertEqual(managed["config/ledger.toml"], b"[database]\nautoPurgeDays = 30\n")
         # From version 8.3 the mod ignores campfires that came with a village or another structure unless this is true.
         self.assertEqual(managed["config/serilum/nohostilesaroundcampfire.json"], b'{"campfiresInStructuresBlockSpawns":true}\n')
+        # Without -1, Universal Graves lets anyone open a grave after 15 minutes.
+        self.assertEqual(managed["config/universal-graves/config.json"], b'{"config_version":4,"protection":{"non_owner_protection_time":-1}}\n')
         # WorldEdit changes blocks without asking Flan, so false leaves it to the world's operators.
         self.assertEqual(managed["config/worldedit/worldedit.properties"], b"use-in-creative=false\n")
         self.assertEqual(creative["jar"], "fabric-server-launch.jar")
@@ -4186,8 +4189,9 @@ class ManifestTests(unittest.TestCase):
         # A library a mod needs goes on with it, once, and leaves with the last mod that needs it.
         self.assertEqual([artifact["name"] for artifact in crafty.world_content(manifest, "survival", ["healing-campfire", "starter-kit"])["artifacts"]],
                          [*loader, "collective", "healing-campfire", "starter-kit"])
-        self.assertEqual([artifact["name"] for artifact in crafty.world_content(manifest, "survival", ["graves"])["artifacts"]],
-                         [*loader, "graves", "polymer"])
+        only_graves = crafty.world_content(manifest, "survival", ["graves"])
+        self.assertEqual([artifact["name"] for artifact in only_graves["artifacts"]], [*loader, "graves", "polymer"])
+        self.assertEqual([item["path"] for item in only_graves["managed_files"]], [GEYSER_CONFIG, "config/universal-graves/config.json"])
         # The adventure world runs NeoForge: its own loader's jars and Geyser configuration.
         bare = crafty.world_content(manifest, "adventure", [])
         self.assertEqual((bare["jar"], bare["artifacts"], bare["managed_files"]), ("server.jar", neoforge["artifacts"], neoforge["managed_files"]))

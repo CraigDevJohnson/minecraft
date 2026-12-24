@@ -23,6 +23,7 @@ Notable changes to the family's Minecraft worlds and the tooling around them, ne
 ### Changed
 
 - After the next Launcher deploy, only a world's operators can use WorldEdit. It ignores land claims, so until then any player in Creative can edit land someone else has claimed ([land claims](docs/operations/worlds.md#land-claims)).
+- After the next Launcher deploy, only the player who died can open or break a grave in Survival or Creative, for as long as it stands. By default, Universal Graves lets anyone do so after 15 minutes ([worlds](docs/operations/worlds.md#what-the-pinned-content-holds)).
 - After the next Launcher deploy, the mods the family plays with are each world's defaults, so a world keeps them even if the saved switches are reset. Chunky is off by default, but it is switched on in all three worlds and stays on until someone switches it off.
 - Both loaders now pin Geyser 2.12.2 build 1352 for Bedrock 26.71, and 13 other mods and libraries move to their newest builds for Minecraft 26.3. Campfires in villages still keep monsters away, and Flan now keeps copper golems from walking into a claim. Each world picks up the new jars on its first start after Deploy.
 - After the next Launcher deploy, each start applies the world's settings from `server.json` to `server.properties`, including after a restore. The adapter leaves other settings alone (refs #140).
@@ -31,7 +32,7 @@ Notable changes to the family's Minecraft worlds and the tooling around them, ne
 
 ### Fixed
 
-- After the next Launcher deploy, a player who dies inside someone else's land claim in Survival or Creative can open their own grave. Our Flan settings had dropped the exception Flan ships for Universal Graves. After 15 minutes of running time anyone can open a grave, inside a claim too ([land claims](docs/operations/worlds.md#land-claims)).
+- After the next Launcher deploy, a player who dies inside someone else's land claim in Survival or Creative can open their own grave. Our Flan settings had dropped the exception Flan ships for Universal Graves ([land claims](docs/operations/worlds.md#land-claims)).
 - After the next Launcher deploy, the owner of a land claim can no longer make players fly there, stop their hunger or give them potion effects. Our Flan settings had dropped the limits Flan ships with. An effect saved in a claim earlier keeps working until someone removes it ([land claims](docs/operations/worlds.md#land-claims)).
 - After the next Launcher deploy, restore choices omit incomplete uploads and the Launcher checks the selected backup again before starting a host. Pasting an S3 key or URI into Server control requires selecting the matching world (#128).
 - After the next Launcher deploy, starting a world as soon as it reads `stopped` no longer makes the previous Stop raise a false alarm (#141).
