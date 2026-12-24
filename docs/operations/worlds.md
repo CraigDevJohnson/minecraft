@@ -23,8 +23,8 @@ Every world lists every mod that has a build for its loader, so a `minecraft-adm
 
 | Mod | What it does | Worlds |
 | --- | --- | --- |
-| Flan | Claim land with a golden hoe | all three |
-| WorldEdit | Bulk building tools for players in creative mode | all three |
+| [Flan](#land-claims) | Claim land with a golden hoe | all three |
+| [WorldEdit](#land-claims) | Bulk building tools for the world's operators | all three |
 | Sit | Sit on stairs with a click | all three |
 | [Ledger](#undo-one-players-damage) | Records block changes so an operator can undo one player's damage | `survival`, `creative` |
 | Lithium | Speeds up the server without changing how the game plays | all three |
@@ -52,6 +52,15 @@ World and mod ids match `^[a-z][a-z0-9-]{0,31}$`, because they travel unquoted i
 
 Only a mod a world lists can be switched on for it. The mods list the Launcher answers carries each mod's `source`, its page on Modrinth, which the Launcher works out from the pinned `url`; the site links the mod's name to it. A Member with the site's `minecraft-admin` grant switches mods on the site; an operator can use the [Server control workflow](cloud-controls.md#the-server-control-workflow) or `task server:mod-on` and `task server:mod-off`. The Launcher keeps only the switches that differ from the defaults, in `/<resource_prefix>/launcher/mods`, and a switch applies at that world's next start. At that start the adapter downloads and checks any jar it lacks, writes the managed files of the mods that are on, and removes every other jar directly in `mods/`. A mod's own configuration under `config/` and its data in the world folder stay, so switching a mod back on brings its data back.
 
+## Land claims
+
+A player claims land with a golden hoe, and Flan then lets only the people they trust build or break there. Two managed files keep other mods in step with that.
+
+- **A player can open their own grave, even in someone else's claim.** Without an exception, Flan would refuse them. The Fabric worlds' `config/flan/flan_config.json` names `universal_graves:grave` in `breakBlockBlacklist` and `interactBlockBlacklist`, the blocks Flan leaves alone. Keep both lists when you change that file, because Flan reads a list the file leaves out as empty and drops the exception it ships with. Universal Graves then decides who may open the grave. Only the player who died can for the first 15 minutes, counted while the world is running. After that anyone can open or break it, inside a claim too. To keep graves private for good, an operator runs `/gamerule universal_graves:protection_time -1` on that world.
+- **WorldEdit is for operators.** It changes blocks without asking Flan, so it works inside anyone's claim. `config/worldedit/worldedit.properties` sets `use-in-creative` to `false`, which leaves it to the world's [operators](launcher.md#operators).
+
+On 2026-12-23, test servers built from this manifest let a player open and empty their own grave inside someone else's claim, and refused WorldEdit to a player in Creative who was not an operator. The game rule kept another player out of an expired grave there, also after a restart. None of this has been tried on a live world yet.
+
 ## Undo one player's damage
 
 Join `survival` or `creative` as an operator of that world. You must be in game to see the preview. On `adventure`, NeoForge cannot run Ledger, so use a [whole-world restore](crafty.md#recover-from-an-archive).
@@ -61,7 +70,7 @@ Join `survival` or `creative` as an operator of that world. You must be in game 
 3. For blocks a player broke, replace `<player>` with the name in the results. Run `/ledger preview rollback source:<player> after:1h range:10 action:block-break`. For other damage, match the source and action in the results. Keep the time and range small, especially for a shared source like `@tnt` that can include other explosions.
 4. Check the build and the work around it. If anything else would change, run `/ledger preview cancel` and narrow the search. If the preview fixes only the damage, run `/ledger preview apply`. Check that the missing blocks are back and nearby work is untouched.
 
-Ledger can undo only changes it logged since it first ran on that world. It purges entries older than 30 days.
+Ledger can undo only changes it logged since it first ran on that world. It purges entries older than 30 days. It never logs WorldEdit's changes, so the operator who made one takes it back with `//undo` before leaving the world.
 
 The record of who placed or broke each block is player data. Keep it on the host and in the world's archives. Each archive includes the world folder's `ledger.sqlite`, so older archives can still hold entries that Ledger has purged. Switching Ledger off removes both jars at the next start and keeps the database and `config/ledger.toml`.
 
