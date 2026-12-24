@@ -207,7 +207,9 @@ resource "aws_lambda_function" "launcher" {
   handler          = "bootstrap"
   filename         = local.launcher_package_path
   source_code_hash = filebase64sha256(local.launcher_package_path)
-  memory_size      = 128
+  # Lambda gives a function processor time in step with its memory. At 128 MB the first answer after a quiet
+  # spell took about 1.8 seconds, most of it starting the function and its first calls to AWS.
+  memory_size = 256
   # A request answers in seconds; the follow-up run of a start or stop waits for EC2, SSM and the game, and a
   # stop's hands the rest to a fresh run when this runs out.
   timeout = 900
