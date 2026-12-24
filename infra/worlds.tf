@@ -25,7 +25,7 @@ locals {
 resource "aws_instance" "world" {
   for_each                             = toset(local.world_ids)
   ami                                  = data.aws_ami.host.id
-  instance_type                        = "m7g.large"
+  instance_type                        = "m9g.large"
   availability_zone                    = var.availability_zone
   subnet_id                            = aws_subnet.public.id
   vpc_security_group_ids               = [aws_security_group.host.id]

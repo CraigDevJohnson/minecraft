@@ -6,7 +6,7 @@ Issue #4 implements the offline contract in the [approved Agent Brief](https://g
 
 | Owner | Resources | Replacement and cost behavior |
 | --- | --- | --- |
-| `infra`: world hosts | One `m7g.large` per world (`aws_instance.world["<world>"]`), each with an encrypted gp3 root disk, 20 GiB by default ([resize](#resize-the-world-hosts-root-disks)), and no data disk; tagged `Name = <resource_prefix>-<world>`, `World = <world>`, `Purpose = replaceable-host`. They share one AMI, the public subnet, the security group and the instance profile | Compute charges while a world runs. The world lives on the root disk, which persists while stopped and is deleted on termination; the archive in S3 from the world's last stop is the recovery point, and a replaced host restores it at the world's next start. A new host powers itself off after its first boot. |
+| `infra`: world hosts | One `m9g.large` per world (`aws_instance.world["<world>"]`, [change the type](#change-the-host-type)), each with an encrypted gp3 root disk, 20 GiB by default ([resize](#resize-the-world-hosts-root-disks)), and no data disk; tagged `Name = <resource_prefix>-<world>`, `World = <world>`, `Purpose = replaceable-host`. They share one AMI, the public subnet, the security group and the instance profile | Compute charges while a world runs. The world lives on the root disk, which persists while stopped and is deleted on termination; the archive in S3 from the world's last stop is the recovery point, and a replaced host restores it at the world's next start. A new host powers itself off after its first boot. |
 | `infra`: retained backups | Private AES256 encrypted, versioned S3 bucket, ownership/public/TLS controls and lifecycle | Separate from host and state; `prevent_destroy`, no forced emptying; storage and requests continue while compute stops. |
 | `infra`: network | VPC, public subnet, Internet gateway, route table/association, security group/rules; each host takes an auto-assigned public IPv4 address | The address is assigned at launch and on every start, billed only while the host runs, and released on stop. It changes on every start; the launcher points the world's existing A record, `<world>.<public_hostname>`, at it and parks the record while the host is stopped. No Elastic IP. Java TCP 25565, RakNet UDP 19132, built-in signaling TCP 19132 and WebRTC UDP 19133 for game ingress; no SSH or RCON ingress. No NAT gateway or paid VPC endpoints. |
 | `infra`: budget | Monthly account cost budget, actual-cost email notice | Default $25; required private recipient from Craig. Account-wide, including unrelated account costs; a notification, never a spending cap or automatic stop. |
@@ -73,7 +73,7 @@ Two inputs decide the size of the root disks. Both apply to every world host.
 | `world_root_volume_gib` | 20 | A higher number grows each disk in place. A lower number needs new hosts. Whole numbers from 8 to 64. |
 | `world_host_generation` | 1 | Any change, up or down, replaces every world host. |
 
-Set them in the private `deployment.tfvars`, the way every input changes ([one-time setup](cloud-controls.md#one-time-setup), step 5). Leave the defaults in `infra/variables.tf` alone, because a value in the private file overrides them. Neither the shrink nor the growth below has been run in AWS yet.
+Set them in the private `deployment.tfvars`, the way every input changes ([one-time setup](cloud-controls.md#one-time-setup), step 5). Leave the defaults in `infra/variables.tf` alone, because a value in the private file overrides them. The shrink below ran in AWS on December 24, 2026 ([#142](https://github.com/CraigDevJohnson/minecraft/issues/142)). The growth has not been run there yet.
 
 ### Decide the size
 
@@ -127,9 +127,29 @@ To recover, before or after a failed apply, raise `world_host_generation` by one
 
 Step 4 is the proof that the space can be used. AWS grows only the volume, and nothing in this repository grows the filesystem on it. Ubuntu's cloud-init normally grows the root partition and its filesystem at boot, but that has not been tried here. If the percentage does not fall, [extend the filesystem](https://docs.aws.amazon.com/ebs/latest/userguide/recognize-expanded-volume-linux.html) in a [shell on the host](crafty.md#open-a-shell-on-the-host).
 
+## Change the host type
+
+`instance_type` in `infra/worlds.tf` sets the EC2 type of every world host. Moving between two ARM64 types keeps each host and its disk. The provider stops the host, changes the type and starts it again, even if the host was already stopped. Choose a type with at least 8 GiB of memory, because each game may use up to 5 GB.
+
+1. Check that AWS offers the new type in the hosts' Availability Zone, which the EC2 console shows for each host. This command prints the zones that offer it:
+
+   ```sh
+   aws ec2 describe-instance-type-offerings --profile workloads-readonly --region us-west-2 \
+     --location-type availability-zone --filters "Name=instance-type,Values=<new type>" \
+     --query 'InstanceTypeOfferings[].Location' --output text
+   ```
+
+2. Change the type in `infra/worlds.tf`, in the assertion in `infra/tests/infrastructure.tftest.hcl` and in the [inventory](#ownership-and-inventory). Update the prices in the [cost review](#cost-review) and in the [idle stop's cost](idle-stop.md#cost). Merge the change, because Deploy plans only `main`.
+3. Stop every world, then run the [Deploy workflow](cloud-controls.md#deploys) with `mode` set to `plan`. Expect every `aws_instance.world["<world>"]` with `will be updated in-place`, and `0 to destroy`. Stop if a host shows `must be replaced`.
+4. Apply with the plan's digest. The hosts are now on without a game, and the [idle stop](idle-stop.md) cannot stop them. Its alarm may email the maintainer within ten minutes, and again when it clears. Ignore both. The idle stop does not need a pause.
+5. Stop each world with the [Server control workflow](cloud-controls.md#the-server-control-workflow) and `nobody_playing` ticked. The Launcher refuses that stop until the host has been up for ten minutes.
+6. Start each world and join it from Java and from Bedrock.
+
+To go back, make the same change with the old type.
+
 ## Cost review
 
-The design's Oregon planning inputs remain estimates to revalidate in #7: `m7g.large` $0.0816/running hour, gp3 $0.08/GB-month, public IPv4 $0.005/hour, and an illustrative 10 GB average backup footprint. For a 730-hour month, each world host's root disk at the default 20 GiB is about $1.60 whether or not the world is played, $4.80 for three worlds. Each GiB more or less changes that by $0.08 a host, $0.24 for three ([resize](#resize-the-world-hosts-root-disks)). On top of the disks, each running world adds its own compute and public IPv4 by the hour. The public IPv4 address bills only while a host runs: with compute, that adds $3.46–$8.66 for 40–100 running hours of one host. With the disks above, a month of 40–100 world-hours in all is approximately $8.26–$13.46, **before S3 storage/versions/requests, traffic, taxes, monitoring, and temporary recovery resources**. An Elastic IP would instead bill about $3.65 every month, running or not. The hostnames' Cloudflare DNS is on the free plan. Retained resources continue billing when EC2 is stopped. Long-lived current recovery points and noncurrent versions count toward S3 usage; actual storage can exceed the example.
+The design's Oregon planning inputs remain estimates to revalidate in #7: `m9g.large` $0.0978/running hour, gp3 $0.08/GB-month, public IPv4 $0.005/hour, and an illustrative 10 GB average backup footprint. For a 730-hour month, each world host's root disk at the default 20 GiB is about $1.60 whether or not the world is played, $4.80 for three worlds. Each GiB more or less changes that by $0.08 a host, $0.24 for three ([resize](#resize-the-world-hosts-root-disks)). On top of the disks, each running world adds its own compute and public IPv4 by the hour. The public IPv4 address bills only while a host runs: with compute, that adds $4.11–$10.28 for 40–100 running hours of one host. With the disks above, a month of 40–100 world-hours in all is approximately $8.91–$15.08, **before S3 storage/versions/requests, traffic, taxes, monitoring, and temporary recovery resources**. An Elastic IP would instead bill about $3.65 every month, running or not. The hostnames' Cloudflare DNS is on the free plan. Retained resources continue billing when EC2 is stopped. Long-lived current recovery points and noncurrent versions count toward S3 usage; actual storage can exceed the example.
 
 Reprice the exact region, instance/AMI, storage, public IPv4, AWS Budgets notification configuration, account allowances, and recovery test resources at deployment using [EC2 pricing](https://aws.amazon.com/ec2/pricing/on-demand/), [EBS pricing](https://aws.amazon.com/ebs/pricing/), [VPC pricing](https://aws.amazon.com/vpc/pricing/), and [S3 pricing](https://aws.amazon.com/s3/pricing/). Rates here are review inputs, not a bill forecast. The budget recipient remains a required private input; budget notifications can be delayed and do not cap spending.
 

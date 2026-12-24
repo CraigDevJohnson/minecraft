@@ -39,7 +39,7 @@ aws events disable-rule --name "<resource_prefix>-idle-stop"
 aws events enable-rule --name "<resource_prefix>-idle-stop"
 ```
 
-An apply restores the rule's configured `ENABLED` state.
+A Deploy leaves a disabled rule disabled, so enable it yourself.
 
 ## Enable
 
@@ -73,7 +73,7 @@ The operator creates the `<resource_prefix>-idle-stop` role under the launcher's
 
 ## Cost
 
-The function adds Lambda invocations, scheduling, logs, an alarm and an SNS email subscription: about 8,900 scheduled invocations a month for each world, plus retries, a few cents at most ([Lambda pricing](https://aws.amazon.com/lambda/pricing/)). The token is read only when parking is required, rather than on every player-count check. A world's host left running by mistake costs about 8 cents an hour.
+The function adds Lambda invocations, scheduling, logs, an alarm and an SNS email subscription: about 8,900 scheduled invocations a month for each world, plus retries, a few cents at most ([Lambda pricing](https://aws.amazon.com/lambda/pricing/)). The token is read only when parking is required, rather than on every player-count check. A world's host left running by mistake costs about 10 cents an hour.
 
 ## Evidence limits
 
