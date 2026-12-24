@@ -6,9 +6,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -99,9 +101,15 @@ func TestTheRepositoryAdapterLoadsAndFitsOneCommand(t *testing.T) {
 	}
 }
 
-// Creative has ten player slots. The install shares one parameter with the roster and the operator file.
-func TestCreativeStartFitsOneCommandWithTenPlayers(t *testing.T) {
-	adapter, err := LoadHostAdapter(checkout{os.DirFS(filepath.Join("..", ".."))})
+// Each world has ten player slots, and a Member can switch on every mod it lists. The install shares one parameter
+// with the mods, the roster and the operator file.
+func TestEveryWorldStartFitsOneCommandWithTenPlayers(t *testing.T) {
+	files := checkout{os.DirFS(filepath.Join("..", ".."))}
+	adapter, err := LoadHostAdapter(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := LoadManifest(files)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,9 +136,11 @@ func TestCreativeStartFitsOneCommandWithTenPlayers(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.creative.launcher.Adapter = adapter
-	command := w.creative.launcher.onHost(startScript("creative", []string{"flan", "ledger", "worldedit"}, allow, ops))
-	if len(command) > 64<<10 {
-		t.Fatalf("the Creative start command is %d bytes", len(command))
+	for _, world := range manifest.Worlds {
+		command := w.creative.launcher.onHost(startScript(world.ID, slices.Sorted(maps.Keys(world.Mods)), allow, ops))
+		if len(command) > 64<<10 {
+			t.Errorf("the %s start command is %d bytes", world.Name, len(command))
+		}
 	}
 }
 

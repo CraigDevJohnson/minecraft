@@ -21,6 +21,10 @@ Every world ran Paper, so a mod was a Paper plugin. On November 11, 2026, Craig 
 
 Craig limited WorldEdit to a world's operators. It changes blocks without asking Flan, so with `use-in-creative = true` any player on `creative` could edit inside someone else's claim. The Consequences below took Flan to prevent that. The adapter now writes `false`. The Fabric worlds' Flan file also names Universal Graves' block among the blocks claims leave alone. The earlier file left those lists out, Flan read them as empty, and a claim locked other players out of the graves they left in it ([land claims](../operations/worlds.md#land-claims)).
 
+## Amendment for the defaults, 2026-12-23
+
+By December 23 the family had switched on nearly every mod in the catalog, but the manifest still started a world with three or fewer. Craig chose to make the family's choices the defaults. A world now starts with every mod it lists except WorldEdit on `survival`, FallingTree, Healing Campfire and Starter Kit on `creative`, and Chunky on all three. Chunky was on too, but it only builds the map ahead when an operator runs it. A switch the Launcher has stored still wins over the default.
+
 ## Consequences
 
 - A mod that adds blocks, items or creatures needs the same mod in each player's own Minecraft, which Bedrock players cannot have. Such a mod can be pinned, but a world that runs it is for Java players with that mod installed.

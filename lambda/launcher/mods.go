@@ -8,9 +8,9 @@ import (
 )
 
 // A mod is a Fabric or NeoForge mod the manifest pins. Each world lists the mods it may run, each on or off by default,
-// and a Member with the site's minecraft-admin grant switches them. The parameter holds only the switches that
-// differ from the manifest's defaults, as {"creative":{"fawe":false}}, and a switch applies at that world's next
-// start, whose command names the mods that are on. An id the manifest does not list for a world is never sent,
+// and a Member with the site's minecraft-admin grant switches them. The parameter holds each switch that differed
+// from the manifest's default when it was made, as {"creative":{"fawe":false}}, and a switch applies at that world's
+// next start, whose command names the mods that are on. An id the manifest does not list for a world is never sent,
 // whatever the parameter holds.
 
 // ErrUnknownMod means the request names a mod the pinned server content does not list for that world.
@@ -77,7 +77,7 @@ func (w *Worlds) SwitchMod(ctx context.Context, id, mod string, enabled bool) (M
 	return w.list(switches), nil
 }
 
-// switches reads the Members' switches: for each world, the mods set differently from the manifest's default.
+// switches reads the Members' switches: for each world, the mods set differently from the manifest's default at the time.
 func (w *Worlds) switches(ctx context.Context) (map[string]map[string]bool, error) {
 	switches := map[string]map[string]bool{}
 	if err := w.read(ctx, w.ModsParameter, "mods", &switches); err != nil {
