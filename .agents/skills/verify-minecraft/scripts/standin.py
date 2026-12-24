@@ -31,11 +31,8 @@ import xml.sax.saxutils as xmlutils
 
 
 WORLDS_ORDER = ("survival", "creative", "adventure")
-DEFAULT_WORLD_MODS = {
-    "survival": ["flan", "ledger", "sit"],
-    "creative": ["flan", "ledger", "worldedit"],
-    "adventure": ["flan-neoforge"],
-}
+CONTENT = json.loads((Path(__file__).resolve().parents[4] / "runtime" / "crafty" / "server.json").read_text(encoding="utf-8"))
+DEFAULT_WORLD_MODS = {world["id"]: sorted(mod for mod, on in world["mods"].items() if on) for world in CONTENT["worlds"]}
 ALLOWED_EXTERNAL_HOSTS = {
     "api.cloudflare.com",
     "api.mojang.com",

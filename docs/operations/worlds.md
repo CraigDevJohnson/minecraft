@@ -2,7 +2,7 @@
 
 Each world runs on an EC2 host of its own ([ADR 0009](../adr/0009-one-host-per-world.md)). [`runtime/crafty/server.json`](../../runtime/crafty/server.json) names the worlds and pins everything they run, and OpenTofu makes one host per world from that list. This runbook covers what the file holds, how to add a mod or a world, the first Deploy, the proof run for a world, and the record of the old family host's retirement. Day-to-day starts and stops are in [cloud controls](cloud-controls.md).
 
-Status: the first Deploy ran on 2026-11-11 (Deploy runs 42983546750 and 42985094870), and the same day every world started, passed the Minecraft health check (run 42993895587), took Java and Bedrock joins, idle-stopped with an archive and a parked address, started again, and switched a mod off and on. Which plugins each server loaded has not been read on a host. That proof was on Paper. The move to Fabric and NeoForge ([below](#the-move-from-paper)) is built and checked offline, with every pin downloaded and checked; no world has started on its loader yet.
+Status: the first Deploy ran on 2026-11-11 (Deploy runs 42983546750 and 42985094870), and the same day every world started, passed the Minecraft health check (run 42993895587), took Java and Bedrock joins, idle-stopped with an archive and a parked address, started again, and switched a mod off and on. Which plugins each server loaded has not been read on a host. That proof was on Paper. The move to Fabric and NeoForge ([below](#the-move-from-paper)) went live later that day (Deploy run 43070210192). Every world then started on its loader and passed the health check (run 43071539445).
 
 ## What the pinned content holds
 
@@ -13,13 +13,13 @@ Status: the first Deploy ran on 2026-11-11 (Deploy runs 42983546750 and 42985094
 - **`mods`** is the catalog. A mod is a Fabric or NeoForge mod with an id, a `name`, a `version`, the `loaders` it runs on, a jar `path` under `mods/`, a `url`, a `sha256`, a `summary` for the mods page, and optionally `managed_files`: configuration the adapter writes at each start while the mod is on, and `needs`: the ids of library mods in the catalog that must load with it. A start puts a needed library on with the mod and takes it off with the last mod that needs it. A library is listed by no world, so the mods page does not show it. Managed files can be canonical JSON, Java properties or TOML. They stay in place when the mod is off.
 - **`worlds`** is an ordered list. Its order is the display order, and the first world is the one a request that names no world means. Each world has an `id`, a `name`, its `loader`, `server_properties` of its own (`level-name`, `gamemode`, `motd`), and `mods`: each catalog id the world may run, with `true` or `false` for its default. A world may list only mods that run on its loader.
 
-| World | Loader | Game mode | Mods on by default |
+| World | Loader | Game mode | Mods off by default |
 | --- | --- | --- | --- |
-| `survival` | Fabric | survival | Flan, Sit, Ledger |
-| `creative` | Fabric | creative, forced | Flan, WorldEdit, Ledger |
-| `adventure` | NeoForge | survival | Flan |
+| `survival` | Fabric | survival | Chunky, WorldEdit |
+| `creative` | Fabric | creative, forced | Chunky, FallingTree, Healing Campfire, Starter Kit |
+| `adventure` | NeoForge | survival | Chunky |
 
-Every world lists every mod that has a build for its loader, so a `minecraft-admin` Member can switch any of them on. Apart from the defaults above, each is off until switched on. Flan has a build for each loader, so the catalog holds it twice: `flan` for the Fabric worlds and `flan-neoforge` for `adventure`.
+Every world lists every mod that has a build for its loader, so a `minecraft-admin` Member can switch any of them on or off. Without a stored switch, a world starts with all of its mods except those in the last column. Chunky is a job to run, so switch it on to build the map ahead of time and off again when it finishes. Keep a player online while it runs, because idle stop counts only players. Flan has a build for each loader, so the catalog holds it twice: `flan` for the Fabric worlds and `flan-neoforge` for `adventure`.
 
 | Mod | What it does | Worlds |
 | --- | --- | --- |
@@ -46,11 +46,11 @@ Healing Campfire, No Hostiles Around Campfire, Replanting Crops, Starter Kit and
 
 Lithium, spark and Chunky have a jar for each loader, so each is in the catalog twice, like Flan.
 
-`server.json` travels inside every command the Launcher sends a host, and Go tests keep the install script and a representative ten-player Creative start under 64 KiB ([launcher](launcher.md)). A mod adds about 200 bytes.
+`server.json` travels inside every command the Launcher sends a host, and Go tests keep the install script, and each world's start with every mod on and ten players, under 64 KiB ([launcher](launcher.md)). A mod adds about 200 bytes.
 
 World and mod ids match `^[a-z][a-z0-9-]{0,31}$`, because they travel unquoted in the commands the Launcher sends. A world may not set `server-port`, `online-mode`, `white-list`, `enforce-whitelist`, `enable-rcon` or `enable-query`. The adapter refuses a manifest that breaks these rules, and the Launcher refuses to start up unless the manifest's world ids are exactly the worlds OpenTofu gave it.
 
-Only a mod a world lists can be switched on for it. The mods list the Launcher answers carries each mod's `source`, its page on Modrinth, which the Launcher works out from the pinned `url`; the site links the mod's name to it. A Member with the site's `minecraft-admin` grant switches mods on the site; an operator can use the [Server control workflow](cloud-controls.md#the-server-control-workflow) or `task server:mod-on` and `task server:mod-off`. The Launcher keeps only the switches that differ from the defaults, in `/<resource_prefix>/launcher/mods`, and a switch applies at that world's next start. At that start the adapter downloads and checks any jar it lacks, writes the managed files of the mods that are on, and removes every other jar directly in `mods/`. A mod's own configuration under `config/` and its data in the world folder stay, so switching a mod back on brings its data back.
+Only a mod a world lists can be switched on for it. The mods list the Launcher answers carries each mod's `source`, its page on Modrinth, which the Launcher works out from the pinned `url`; the site links the mod's name to it. A Member with the site's `minecraft-admin` grant switches mods on the site; an operator can use the [Server control workflow](cloud-controls.md#the-server-control-workflow) or `task server:mod-on` and `task server:mod-off`. The Launcher stores a switch in `/<resource_prefix>/launcher/mods` only if it differs from the default at that moment, and a switch applies at that world's next start. At that start the adapter downloads and checks any jar it lacks, writes the managed files of the mods that are on, and removes every other jar directly in `mods/`. A mod's own configuration under `config/` and its data in the world folder stay, so switching a mod back on brings its data back.
 
 ## Land claims
 
@@ -70,7 +70,7 @@ Join `survival` or `creative` as an operator of that world. You must be in game 
 3. For blocks a player broke, replace `<player>` with the name in the results. Run `/ledger preview rollback source:<player> after:1h range:10 action:block-break`. For other damage, match the source and action in the results. Keep the time and range small, especially for a shared source like `@tnt` that can include other explosions.
 4. Check the build and the work around it. If anything else would change, run `/ledger preview cancel` and narrow the search. If the preview fixes only the damage, run `/ledger preview apply`. Check that the missing blocks are back and nearby work is untouched.
 
-Ledger can undo only changes it logged since it first ran on that world. It purges entries older than 30 days. It never logs WorldEdit's changes, so the operator who made one takes it back with `//undo` before leaving the world.
+Ledger can undo only changes it logged since it first ran on that world. It purges entries older than 30 days. It never logs WorldEdit's changes, so the operator who made one takes it back with `//undo` before leaving the world. When FallingTree fells a tree, Ledger logs only the block the player broke, so a rollback puts back that one log.
 
 The record of who placed or broke each block is player data. Keep it on the host and in the world's archives. Each archive includes the world folder's `ledger.sqlite`, so older archives can still hold entries that Ledger has purged. Switching Ledger off removes both jars at the next start and keeps the database and `config/ledger.toml`.
 
@@ -198,7 +198,7 @@ Run it once for each world after the first Deploy, and again for a new world. Us
 2. **Check the address.** `status` shows the world `ready` with `<world>.<the public hostname>` for Java and for Bedrock on port 19132.
 3. **Run the [Minecraft health](unattended-health.md) workflow** with the same world. Expect `healthy`, with `dns_matches_host`, `java_status_ok`, `bedrock_discovery_ok` and `nethernet_signaling_ok` all true.
 4. **Join.** A Java client and a Bedrock client join the address, and an account that is not on the allowlist is refused. The Bedrock player should be one added while the world was stopped: that proves Floodgate admits a player from the entry the start wrote, which no test can show. A Bedrock client accepts the trust prompt once for each world.
-5. **Check the world is the right one.** Players are in the world's game mode. In a [shell on the host](crafty.md#open-a-shell-on-the-host), `sudo ls /srv/minecraft/crafty/servers/*/mods` lists Geyser, Floodgate, the loader's own jars and the world's default mods, and no other, and the top of the server's log (`logs/latest.log` beside `mods`) names each as loaded.
+5. **Check the world is the right one.** Players are in the world's game mode. In a [shell on the host](crafty.md#open-a-shell-on-the-host), `sudo ls /srv/minecraft/crafty/servers/*/mods` lists Geyser, Floodgate, the loader's own jars, and the mods that are on for the world with the libraries they need, and no other, and the top of the server's log (`logs/latest.log` beside `mods`) names each as loaded.
 6. **Stop it** with nobody playing. Expect `stopped`, an archive and its `.sha256` under `instances/<world>/crafty/` in the backup bucket, and the hostname back on `192.0.2.1`.
 7. **Start it again.** What was built in step 4 is still there.
 8. **Switch a mod** off with `mod-off`, stop and start the world, and check in `mods` that it is gone; then switch it back on the same way.

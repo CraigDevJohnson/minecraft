@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "revision": "claims-2026-12-23-graves-worldedit",
+  "revision": "defaults-2026-12-23-live-switches",
   "crafty": {
     "image": "registry.gitlab.com/crafty-controller/crafty-4@sha256:7b6e87514259549647e15ceeaf73d238792e6d77e2c79fc744d5badc8d6e997c",
     "version": "4.11.0"
@@ -508,18 +508,18 @@
         "flan": true,
         "sit": true,
         "ledger": true,
-        "lithium": false,
-        "fallingtree": false,
-        "essential-commands": false,
-        "spark": false,
+        "lithium": true,
+        "fallingtree": true,
+        "essential-commands": true,
+        "spark": true,
         "chunky": false,
-        "graves": false,
-        "sleep": false,
-        "healing-campfire": false,
-        "safe-campfire": false,
-        "replanting-crops": false,
-        "starter-kit": false,
-        "zombie-proof-doors": false,
+        "graves": true,
+        "sleep": true,
+        "healing-campfire": true,
+        "safe-campfire": true,
+        "replanting-crops": true,
+        "starter-kit": true,
+        "zombie-proof-doors": true,
         "worldedit": false
       }
     },
@@ -537,19 +537,19 @@
         "flan": true,
         "worldedit": true,
         "ledger": true,
-        "lithium": false,
-        "essential-commands": false,
-        "spark": false,
+        "lithium": true,
+        "essential-commands": true,
+        "spark": true,
         "chunky": false,
-        "sit": false,
+        "sit": true,
         "fallingtree": false,
-        "graves": false,
-        "sleep": false,
+        "graves": true,
+        "sleep": true,
         "healing-campfire": false,
-        "safe-campfire": false,
-        "replanting-crops": false,
+        "safe-campfire": true,
+        "replanting-crops": true,
         "starter-kit": false,
-        "zombie-proof-doors": false
+        "zombie-proof-doors": true
       }
     },
     {
@@ -563,18 +563,18 @@
       },
       "mods": {
         "flan-neoforge": true,
-        "sit": false,
-        "worldedit": false,
-        "fallingtree": false,
-        "lithium-neoforge": false,
-        "spark-neoforge": false,
+        "sit": true,
+        "worldedit": true,
+        "fallingtree": true,
+        "lithium-neoforge": true,
+        "spark-neoforge": true,
         "chunky-neoforge": false,
-        "sleep": false,
-        "healing-campfire": false,
-        "safe-campfire": false,
-        "replanting-crops": false,
-        "starter-kit": false,
-        "zombie-proof-doors": false
+        "sleep": true,
+        "healing-campfire": true,
+        "safe-campfire": true,
+        "replanting-crops": true,
+        "starter-kit": true,
+        "zombie-proof-doors": true
       }
     }
   ]
