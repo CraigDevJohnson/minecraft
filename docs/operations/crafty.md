@@ -19,7 +19,7 @@ Use the existing OpenTofu root. The worlds need nothing new in the private `depl
 - No input names a world: the host role may store archives under each world's `instances/<world>/` without the worlds being named.
 - `bedrock_transport = "both"`, the default, so the security group the hosts share admits signaling TCP 19132 and WebRTC UDP 19133 and lets ICE checks out. Set `"raknet"` only with a manifest whose Geyser configuration selects RakNet alone.
 - No `additional_game_ingress`: every world uses the same ports on its own host.
-- A world host has no data disk, and no input sizes its root disk. The retired family host's `data_filesystem_uuid`, `data_volume_size_gib`, `instance_ids` and `launcher.server_name` are no longer read ([worlds](worlds.md#the-family-hosts-retirement)).
+- A world host has no data disk. `world_root_volume_gib` sizes every world host's root disk, 20 GiB by default. The retired family host's `data_filesystem_uuid`, `data_volume_size_gib`, `instance_ids` and `launcher.server_name` are no longer read ([worlds](worlds.md#the-family-hosts-retirement)).
 
 ## How a world host sets itself up
 
