@@ -4212,6 +4212,17 @@ class ManifestTests(unittest.TestCase):
                 with self.subTest(world=world, blocks=blocks):
                     self.assertIn("universal_graves:grave", claims.get(blocks, []))
 
+    def test_a_claim_cannot_grant_flight_or_effects(self):
+        # Flan ships with these three forced off, and drops the limits its file leaves out.
+        manifest = crafty.load_manifest(MANIFEST)
+        for world in manifest["worlds"]:
+            (flan,) = {"flan", "flan-neoforge"} & set(world["mods"])
+            files = crafty.world_content(manifest, world["id"], [flan])["managed_files"]
+            (claims,) = (json.loads(content.verified_managed_file_bytes(item)) for item in files if item["path"] == "config/flan/flan_config.json")
+            for permission in ("flan:edit_potions", "flan:may_flight", "flan:no_hunger"):
+                with self.subTest(world=world["id"], permission=permission):
+                    self.assertIs(claims.get("globalDefaultPerms", {}).get("*", {}).get(permission), False)
+
     def refused(self, change, message):
         manifest = json.loads(MANIFEST.read_text())
         change(manifest)

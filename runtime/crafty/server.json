@@ -180,9 +180,16 @@
             ],
             "interactBlockBlacklist": [
               "universal_graves:grave"
-            ]
+            ],
+            "globalDefaultPerms": {
+              "*": {
+                "flan:edit_potions": false,
+                "flan:may_flight": false,
+                "flan:no_hunger": false
+              }
+            }
           },
-          "sha256": "d8f20c4248a5bea8c0e49fa9cf8f199dd9ae1f788c04c1e17ddee807790eb40f"
+          "sha256": "7176568cdd70d2d42f7c5de65f7ffa6bfb0a5c2a8b040e2918201dbf05230945"
         }
       ]
     },
@@ -203,9 +210,16 @@
           "content": {
             "configVersion": 7,
             "startingBlocks": 10000,
-            "maxClaimBlocks": 20000
+            "maxClaimBlocks": 20000,
+            "globalDefaultPerms": {
+              "*": {
+                "flan:edit_potions": false,
+                "flan:may_flight": false,
+                "flan:no_hunger": false
+              }
+            }
           },
-          "sha256": "bba9cd2bb5b75a889f1d7e801d901ad0c273e92b88b6e6a1aecda1c5c63dda1e"
+          "sha256": "0e7154f026ba73bb516b2c293be0c4f993e00bd21959cc333920afad7fdff874"
         }
       ]
     },
