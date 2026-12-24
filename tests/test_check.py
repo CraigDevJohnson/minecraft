@@ -72,5 +72,44 @@ class InfrastructureValidationTests(unittest.TestCase):
             )
 
 
+class GoVersionTests(unittest.TestCase):
+    def test_each_module_is_checked_with_the_go_its_own_file_pins(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory)
+            for name in ("scripts", "tests", "infra", ".tools/bin", "bin", "lambda/idlestop", "lambda/launcher"):
+                (fixture / name).mkdir(parents=True)
+            shutil.copy2(ROOT / "scripts/check.sh", fixture / "scripts/check.sh")
+            (fixture / "scripts/validate_infra.py").write_text("")
+            (fixture / "tests/test_one.py").write_text(
+                "import unittest\n\n\nclass One(unittest.TestCase):\n    def test_one(self):\n        pass\n"
+            )
+            for module, version in (("idlestop", "go1.25.9"), ("launcher", "go1.26.4")):
+                (fixture / "lambda" / module / "go.mod").write_text(f"module x\n\ngo 1.24\n\ntoolchain {version}\n")
+            for tool in (".tools/bin/tofu", ".tools/bin/shellcheck", ".tools/bin/shfmt", "bin/gofmt"):
+                (fixture / tool).write_text("#!/usr/bin/env bash\n")
+                (fixture / tool).chmod(0o755)
+            calls = fixture / "calls"
+            (fixture / "bin/go").write_text(
+                '#!/usr/bin/env bash\nprintf "%s %s %s\\n" "${PWD##*/}" "$GOTOOLCHAIN" "$1" >>"$CALLS"\n'
+            )
+            (fixture / "bin/go").chmod(0o755)
+            environment = os.environ | {
+                "PATH": f"{fixture / 'bin'}:{os.environ['PATH']}", "CALLS": str(calls), "GOTOOLCHAIN": "local",
+            }
+
+            result = subprocess.run(
+                ["bash", str(fixture / "scripts/check.sh")],
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(
+                calls.read_text().splitlines(),
+                ["idlestop go1.25.9 vet", "idlestop go1.25.9 test", "launcher go1.26.4 vet", "launcher go1.26.4 test"],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
