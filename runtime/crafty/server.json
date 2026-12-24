@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "revision": "updates-2026-12-23-geyser-1352",
+  "revision": "graves-2026-12-23-private",
   "crafty": {
     "image": "registry.gitlab.com/crafty-controller/crafty-4@sha256:7b6e87514259549647e15ceeaf73d238792e6d77e2c79fc744d5badc8d6e997c",
     "version": "4.11.0"
@@ -418,6 +418,19 @@
       "summary": "When you die, your items wait in a grave where you fell.",
       "needs": [
         "polymer"
+      ],
+      "managed_files": [
+        {
+          "path": "config/universal-graves/config.json",
+          "format": "canonical-json-v1",
+          "content": {
+            "config_version": 4,
+            "protection": {
+              "non_owner_protection_time": -1
+            }
+          },
+          "sha256": "ee4632c8aa73313adeebed822474dccb02c9f762a843527ead796b1af5dd71a1"
+        }
       ]
     },
     "sleep": {

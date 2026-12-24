@@ -23,6 +23,8 @@ Craig limited WorldEdit to a world's operators. It changes blocks without asking
 
 The earlier file had also dropped the limits Flan ships with on what a claim's owner can hand out. Craig asked to close that gap too. Both Flan files now stop a claim's owner from handing out flight, freedom from hunger or potion effects. They leave out Flan's four milder limits.
 
+With graves out of the claims, Universal Graves alone decides who may open one, and by default anyone may after 15 minutes. Craig chose to keep graves private for good, so the adapter now writes that mod's settings file too. The mod's game rule could do the same, but the game saves its rules in the world, so restoring an older archive would bring the 15 minutes back.
+
 ## Amendment for the defaults, 2026-12-23
 
 By December 23 the family had switched on nearly every mod in the catalog, but the manifest still started a world with three or fewer. Craig chose to make the family's choices the defaults. A world now starts with every mod it lists except WorldEdit on `survival`, FallingTree, Healing Campfire and Starter Kit on `creative`, and Chunky on all three. Chunky was on too, but it only builds the map ahead when an operator runs it. A switch the Launcher has stored still wins over the default.

@@ -21,14 +21,17 @@ check_go() {
 		printf 'missing Go toolchain for lambda/ (see docs/development.md)\n' >&2
 		exit 1
 	fi
-	local module unformatted
+	local module toolchain unformatted
 	for module in idlestop launcher; do
 		unformatted="$(cd "$root_dir/lambda/$module" && gofmt -l .)"
 		if [[ -n "$unformatted" ]]; then
 			printf 'gofmt needed:\n%s\n' "$unformatted" >&2
 			exit 1
 		fi
-		(cd "$root_dir/lambda/$module" && go vet ./... && go test -race -count=1 ./...)
+		# GitHub and the Deploy use the Go that go.mod pins. A newer one packs the Launcher's host command smaller, so
+		# the size test would pass here for a command that is too long there.
+		toolchain="$(sed -n 's/^toolchain \(go[0-9.]*\).*$/\1/p' "$root_dir/lambda/$module/go.mod")"
+		(cd "$root_dir/lambda/$module" && export GOTOOLCHAIN="${toolchain:?lambda/$module/go.mod has no toolchain directive}" && go vet ./... && go test -race -count=1 ./...)
 	done
 }
 

@@ -2,14 +2,18 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,6 +28,7 @@ func fakeAdapterFiles(version string) fstest.MapFS {
 	for _, name := range adapterFiles {
 		files[name] = &fstest.MapFile{Data: []byte("# " + name + " " + version + "\n")}
 	}
+	files["server.json"].Data = []byte(`{"version":"` + version + `"}`)
 	return files
 }
 
@@ -79,7 +84,7 @@ func TestTheRepositoryAdapterLoadsAndFitsOneCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	script := adapter.Script()
-	for _, name := range adapterFiles {
+	for i, name := range adapterFiles {
 		path := filepath.Join("..", "..", "scripts", name)
 		if name == "server.json" {
 			path = filepath.Join("..", "..", "runtime", "crafty", name)
@@ -88,9 +93,28 @@ func TestTheRepositoryAdapterLoadsAndFitsOneCommand(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sum := sha256.Sum256(content)
+		unpacked, err := gzip.NewReader(base64.NewDecoder(base64.StdEncoding, strings.NewReader(adapter.encoded[i])))
+		if err != nil {
+			t.Fatal(err)
+		}
+		carried, err := io.ReadAll(unpacked)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(carried)
 		if !strings.Contains(script, "'"+hex.EncodeToString(sum[:])+"  "+name+"'") {
 			t.Fatalf("the script does not pin %s", name)
+		}
+		if name == "server.json" {
+			var want, got any
+			if json.Unmarshal(content, &want) != nil || json.Unmarshal(carried, &got) != nil || !reflect.DeepEqual(want, got) {
+				t.Fatal("the server content must reach the host with the values it has in the checkout")
+			}
+			if bytes.ContainsAny(carried, "\n\t") {
+				t.Fatal("the server content must travel without its indentation")
+			}
+		} else if !bytes.Equal(carried, content) {
+			t.Fatalf("%s must reach the host as it is in the checkout", name)
 		}
 	}
 	// SSM carries the whole script in one Run Command parameter. AWS documents no limit for it; a script of
