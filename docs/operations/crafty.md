@@ -100,7 +100,7 @@ Geyser keeps a server's NetherNet identity in `config/Geyser-Fabric/nethernet/` 
 
 ## Restore drill
 
-**A drill replaces the live world with its newest ordinary archive.** Arrange a quiet time and ask everyone to stay out. Run a drill now for each world, again before the move to Java 26.4, and after each loader change. After a loader change, wait for a clean start and stop on the new loader first.
+**A drill replaces the live world with its newest ordinary archive.** Arrange a quiet time and ask everyone to stay out. Each world passed its first drill on 2026-12-24 ([results](worlds.md#restore-drill-results)). Run a drill for each world again before the move to Java 26.4, and after each loader change. After a loader change, wait for a clean start and stop on the new loader first.
 
 1. In [Server control](cloud-controls.md#the-server-control-workflow), select the world and run `status`. If it is running, wait for everyone to leave and run a normal `stop`.
 2. Run `archives` for the same world. Check that the newest ordinary timestamp matches the last clean stop. Until the Launcher has the [backup checks](launcher.md#how-a-restore-runs) from #128, check for the matching `.sha256` file in S3 too. If a backup is missing or you suspect newer play on disk, investigate before proceeding. The drill never selects a [kept rollback copy](worlds.md#keep-a-rollback-point-before-a-loader-upgrade).
