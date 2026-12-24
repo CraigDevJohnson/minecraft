@@ -23,9 +23,10 @@ Notable changes to the family's Minecraft worlds and the tooling around them, ne
 
 ### Changed
 
+- After the next Deploy, each world runs on a faster host, an `m9g.large` instead of an `m7g.large`. Nothing in the worlds changes. In local tests at each host's estimated speed, the stutters in the first minute after joining a freshly started world fell by about two thirds. Each running hour costs about 1.6 cents more ([host type](docs/operations/infrastructure.md#change-the-host-type)).
 - After the next Launcher deploy, only a world's operators can use WorldEdit. It ignores land claims, so until then any player in Creative can edit land someone else has claimed ([land claims](docs/operations/worlds.md#land-claims)).
 - After the next Launcher deploy, only the player who died can open or break a grave in Survival or Creative, for as long as it stands. By default, Universal Graves lets anyone do so after 15 minutes ([worlds](docs/operations/worlds.md#what-the-pinned-content-holds)).
-- After the next Launcher deploy, the mods the family plays with are each world's defaults, so a world keeps them even if the saved switches are reset. Chunky is off by default, but it is switched on in all three worlds and stays on until someone switches it off.
+- After the next Launcher deploy, the mods the family plays with are each world's defaults, so a world keeps them even if the saved switches are reset. Chunky is off by default, and it was switched off in all three worlds on December 24.
 - Both loaders now pin Geyser 2.12.2 build 1352 for Bedrock 26.71, and 13 other mods and libraries move to their newest builds for Minecraft 26.3. Campfires in villages still keep monsters away, and Flan now keeps copper golems from walking into a claim. Each world picks up the new jars on its first start after Deploy.
 - After the next Launcher deploy, each start applies the world's settings from `server.json` to `server.properties`, including after a restore. The adapter leaves other settings alone (refs #140).
 - Both loaders moved to Geyser 2.12.2 build 1335 for Bedrock 26.70 on December 14 (refs #132).

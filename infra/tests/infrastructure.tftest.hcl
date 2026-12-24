@@ -496,7 +496,7 @@ run "each_manifest_world_gets_its_own_host_without_a_data_disk" {
   }
 
   assert {
-    condition     = alltrue([for id, host in aws_instance.world : host.instance_type == "m7g.large" && host.instance_initiated_shutdown_behavior == "stop" && host.user_data_replace_on_change && host.associate_public_ip_address && host.availability_zone == "us-west-2a" && host.root_block_device[0].encrypted && host.root_block_device[0].volume_type == "gp3" && host.root_block_device[0].volume_size == var.world_root_volume_gib && var.world_root_volume_gib == 20 && host.root_block_device[0].delete_on_termination && host.root_block_device[0].tags == tomap({ Name = "minecraft-test-${id}-root", Purpose = "replaceable-root" })])
+    condition     = alltrue([for id, host in aws_instance.world : host.instance_type == "m9g.large" && host.instance_initiated_shutdown_behavior == "stop" && host.user_data_replace_on_change && host.associate_public_ip_address && host.availability_zone == "us-west-2a" && host.root_block_device[0].encrypted && host.root_block_device[0].volume_type == "gp3" && host.root_block_device[0].volume_size == var.world_root_volume_gib && var.world_root_volume_gib == 20 && host.root_block_device[0].delete_on_termination && host.root_block_device[0].tags == tomap({ Name = "minecraft-test-${id}-root", Purpose = "replaceable-root" })])
     error_message = "A world lives on its host's encrypted root disk, 20 GiB by default, and a host that powers itself off after its setup must stop, not terminate."
   }
 
