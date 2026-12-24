@@ -172,6 +172,8 @@ elif name == os.environ.get("FAILING"):
         # OpenTofu reads "${" and "%{" as its own; the shell around the inputs never uses either.
         self.assertEqual(set(re.findall(r"\$\{([^}]*)\}", template)), {"aws_cli_script_base64", *INPUTS})
         self.assertNotIn("%{", template)
+        # OpenTofu appends a comment line to replace every host (world_host_generation).
+        self.assertTrue(template.endswith("\n"))
         # Nothing from the pinned server content, so changing it never replaces a host.
         code = "\n".join(line for line in template.splitlines() if not line.startswith("#"))
         for absent in ("server.json", "minecraft-storage", "minecraft_storage"):

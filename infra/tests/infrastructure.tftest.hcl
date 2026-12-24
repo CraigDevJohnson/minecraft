@@ -496,8 +496,8 @@ run "each_manifest_world_gets_its_own_host_without_a_data_disk" {
   }
 
   assert {
-    condition     = alltrue([for id, host in aws_instance.world : host.instance_type == "m7g.large" && host.instance_initiated_shutdown_behavior == "stop" && host.user_data_replace_on_change && host.associate_public_ip_address && host.availability_zone == "us-west-2a" && host.root_block_device[0].encrypted && host.root_block_device[0].volume_type == "gp3" && host.root_block_device[0].volume_size == 20 && host.root_block_device[0].delete_on_termination && host.root_block_device[0].tags == tomap({ Name = "minecraft-test-${id}-root", Purpose = "replaceable-root" })])
-    error_message = "A world lives on its host's encrypted 20 GiB root disk, and a host that powers itself off after its setup must stop, not terminate."
+    condition     = alltrue([for id, host in aws_instance.world : host.instance_type == "m7g.large" && host.instance_initiated_shutdown_behavior == "stop" && host.user_data_replace_on_change && host.associate_public_ip_address && host.availability_zone == "us-west-2a" && host.root_block_device[0].encrypted && host.root_block_device[0].volume_type == "gp3" && host.root_block_device[0].volume_size == var.world_root_volume_gib && var.world_root_volume_gib == 20 && host.root_block_device[0].delete_on_termination && host.root_block_device[0].tags == tomap({ Name = "minecraft-test-${id}-root", Purpose = "replaceable-root" })])
+    error_message = "A world lives on its host's encrypted root disk, 20 GiB by default, and a host that powers itself off after its setup must stop, not terminate."
   }
 
   assert {
@@ -511,8 +511,8 @@ run "each_manifest_world_gets_its_own_host_without_a_data_disk" {
       world_id              = id
       backup_bucket         = "minecraft-test-example-backups"
       region                = "us-west-2"
-    })) && length(host.user_data_base64) < 12000])
-    error_message = "A world host's user data must carry only its world, the bucket, the region and the AWS CLI installer, well inside EC2's 16 KiB."
+    })) && length(host.user_data_base64) < 12000]) && var.world_host_generation == 1
+    error_message = "At the default generation a world host's user data must carry only its world, the bucket, the region and the AWS CLI installer, well inside EC2's 16 KiB."
   }
 
   assert {
@@ -524,6 +524,89 @@ run "each_manifest_world_gets_its_own_host_without_a_data_disk" {
     condition     = { for id, world in output.deployment.worlds : id => "${world.hostname} ${world.backup_prefix}" } == { adventure = "adventure.mc.example.com instances/adventure/", creative = "creative.mc.example.com instances/creative/", survival = "survival.mc.example.com instances/survival/" }
     error_message = "The private deployment contract must give each world's address and backup prefix beside its host."
   }
+}
+
+run "a_configured_disk_size_reaches_every_world_host" {
+  command = plan
+  variables {
+    world_root_volume_gib = 32
+  }
+  assert {
+    condition     = length(aws_instance.world) == 3 && alltrue([for host in aws_instance.world : host.root_block_device[0].volume_size == 32])
+    error_message = "Every world host's root disk must take the configured size."
+  }
+}
+
+run "reject_a_world_disk_smaller_than_the_ami_snapshot" {
+  command = plan
+  variables {
+    world_root_volume_gib = 7
+  }
+  expect_failures = [var.world_root_volume_gib]
+}
+
+run "reject_a_world_disk_over_64_gib" {
+  command = plan
+  variables {
+    world_root_volume_gib = 65
+  }
+  expect_failures = [var.world_root_volume_gib]
+}
+
+run "reject_a_fractional_world_disk" {
+  command = plan
+  variables {
+    world_root_volume_gib = 12.5
+  }
+  expect_failures = [var.world_root_volume_gib]
+}
+
+run "a_raised_generation_adds_one_comment_to_every_world_hosts_user_data" {
+  command = plan
+  variables {
+    world_host_generation = 2
+  }
+  assert {
+    condition = length(aws_instance.world) == 3 && alltrue([for id, host in aws_instance.world : host.user_data_replace_on_change && host.user_data_base64 == base64gzip(join("", [templatefile("${path.module}/../scripts/world-bootstrap.sh.tftpl", {
+      aws_cli_script_base64 = filebase64("${path.module}/../scripts/install_aws_cli.sh")
+      world_id              = id
+      backup_bucket         = "minecraft-test-example-backups"
+      region                = "us-west-2"
+    }), "# World host generation 2\n"]))])
+    error_message = "Generation 2 must change every world host's user data, which replaces the host, and add only a comment line."
+  }
+}
+
+run "each_generation_gives_every_world_host_different_user_data" {
+  command = plan
+  variables {
+    world_host_generation = 3
+  }
+  assert {
+    condition = length(aws_instance.world) == 3 && alltrue([for id, host in aws_instance.world : host.user_data_base64 == base64gzip(join("", [templatefile("${path.module}/../scripts/world-bootstrap.sh.tftpl", {
+      aws_cli_script_base64 = filebase64("${path.module}/../scripts/install_aws_cli.sh")
+      world_id              = id
+      backup_bucket         = "minecraft-test-example-backups"
+      region                = "us-west-2"
+    }), "# World host generation 3\n"]))])
+    error_message = "The user data must name the generation itself, or raising it a second time would replace nothing."
+  }
+}
+
+run "reject_a_world_host_generation_below_one" {
+  command = plan
+  variables {
+    world_host_generation = 0
+  }
+  expect_failures = [var.world_host_generation]
+}
+
+run "reject_a_fractional_world_host_generation" {
+  command = plan
+  variables {
+    world_host_generation = 1.5
+  }
+  expect_failures = [var.world_host_generation]
 }
 
 run "launcher_is_absent_unless_configured" {

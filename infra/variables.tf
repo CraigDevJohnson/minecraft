@@ -95,6 +95,29 @@ variable "ami_owner_account_id" {
   }
 }
 
+variable "world_root_volume_gib" {
+  description = "Size in GiB of every world host's root disk, which holds its world. Raising it changes each disk in place. An EBS volume cannot shrink, so a lower size needs new hosts."
+  type        = number
+  default     = 20
+  nullable    = false
+  validation {
+    # The reviewed AMI's root snapshot is 8 GiB, and a volume cannot be smaller than its snapshot.
+    condition     = var.world_root_volume_gib >= 8 && var.world_root_volume_gib <= 64 && floor(var.world_root_volume_gib) == var.world_root_volume_gib
+    error_message = "world_root_volume_gib must be a whole number from 8 to 64."
+  }
+}
+
+variable "world_host_generation" {
+  description = "Raise it by one to replace every world host at the next apply, such as to shrink the root disks. Any later change, up or down, replaces them again."
+  type        = number
+  default     = 1
+  nullable    = false
+  validation {
+    condition     = var.world_host_generation >= 1 && floor(var.world_host_generation) == var.world_host_generation
+    error_message = "world_host_generation must be a whole number of at least 1."
+  }
+}
+
 variable "backup_bucket_name" {
   description = "Globally unique private backup bucket name, separate from the state bucket."
   type        = string

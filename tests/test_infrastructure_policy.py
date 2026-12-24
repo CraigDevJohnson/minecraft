@@ -104,11 +104,11 @@ class ProtectedInfrastructurePolicyTests(unittest.TestCase):
         self.assertNotIn("aws_ebs_volume", (INFRA / "network.tf").read_text())
 
     def test_a_world_host_boots_the_reviewed_ami_and_holds_nothing_of_the_server_content(self):
-        # Its user data carries the world's id, the bucket, the region and the AWS CLI installer only, so a
-        # change to the pinned server content never replaces a host.
+        # Its user data carries the world's id, the bucket, the region, the AWS CLI installer and the host
+        # generation only, so a change to the pinned server content never replaces a host.
         world = resource_blocks(INFRA)["aws_instance.world"]
         self.assertRegex(world, r"ami\s*=\s*data\.aws_ami\.host\.id")
-        self.assertRegex(world, r"user_data_base64\s*=\s*base64gzip\(templatefile\(")
+        self.assertRegex(world, r'user_data_base64\s*=\s*base64gzip\(join\("", \[templatefile\(')
         self.assertIn("../scripts/world-bootstrap.sh.tftpl", world)
         self.assertIn("../scripts/install_aws_cli.sh", world)
         self.assertNotIn("server.json", world)
