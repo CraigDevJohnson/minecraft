@@ -97,18 +97,29 @@ class GoVersionTests(unittest.TestCase):
                 "PATH": f"{fixture / 'bin'}:{os.environ['PATH']}", "CALLS": str(calls), "GOTOOLCHAIN": "local",
             }
 
-            result = subprocess.run(
-                ["bash", str(fixture / "scripts/check.sh")],
-                env=environment,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+            def check() -> subprocess.CompletedProcess[str]:
+                calls.write_text("")
+                return subprocess.run(
+                    ["bash", str(fixture / "scripts/check.sh")],
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+
+            result = check()
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(
                 calls.read_text().splitlines(),
                 ["idlestop go1.25.9 vet", "idlestop go1.25.9 test", "launcher go1.26.4 vet", "launcher go1.26.4 test"],
             )
+
+            # Without a pin, Go would fall back to the installed version without a word.
+            (fixture / "lambda/launcher/go.mod").write_text("module x\n\ngo 1.24\n")
+            result = check()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("lambda/launcher/go.mod has no toolchain directive", result.stderr)
+            self.assertEqual(calls.read_text().splitlines(), ["idlestop go1.25.9 vet", "idlestop go1.25.9 test"])
 
 
 if __name__ == "__main__":
