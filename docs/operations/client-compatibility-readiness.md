@@ -4,9 +4,33 @@ The initial research checked `main@62da016`. Upstream release gates were recheck
 
 Later on October 3, Craig reported four simultaneous joins using Java on a Mac, Bedrock on an iPhone, and two iPads. He accepted iPad play and resolved the outstanding console and family-member testing requirements by owner acceptance. PlayStation and Switch remain untested, with BedrockConnect not configured. The [device runbook](family-device-validation.md) records that acceptance separately from performed tests. No further household testing blocks the current milestone or these issues; upstream releases, server-side protocol checks, deployment and recovery retain their own criteria.
 
+## December 23, 2026: Geyser build 1352 for Bedrock 26.71
+
+The [manifest](../../runtime/crafty/server.json) pins [Geyser 2.12.2 build 1352](https://download.geysermc.org/v2/projects/geyser/versions/2.12.2/builds/1352), commit [`9cab184`](https://github.com/GeyserMC/Geyser/commit/9cab1846fea7f33236b5fc5a64bbf992c1f9fc6f). It was the newest 2.12.2 build on December 23. Like build 1335, it was unpromoted. [GeyserMC lists support for Bedrock 26.40 through 26.71 and Java 26.3](https://geysermc.org/wiki/geyser/supported-versions/). Both downloaded jars matched GeyserMC's SHA-256 values.
+
+| Loader | SHA-256 |
+| --- | --- |
+| Fabric | `dca844d6b952c87908e8ec4bae87d85598cf17e831027a4fa3339f68ac1516de` |
+| NeoForge | `1f9b9b4ee01930368af26642bcfbd74b218dec84a5362d04c8692a9071e968dd` |
+
+Build 1340 added Bedrock 26.71. [It shares protocol 2259 with 26.70](https://github.com/GeyserMC/Geyser/blob/9cab1846fea7f33236b5fc5a64bbf992c1f9fc6f/core/src/main/java/org/geysermc/geyser/network/bedrock/GameProtocol.java#L90). Other changes since build 1335 update the WebRTC library in 1337, restore missing smithing and stonecutter recipes in 1344, aim item use at the clicked point in 1347, and add GeyserMC's new skin conversion service in 1352. That build starts with the old service and switches when GeyserMC turns the new one on, so skins can change without a Deploy. Builds 1339, 1346, 1350 and 1351 fix the position, color and style of floating text. Both loaders keep [configuration version 12](https://github.com/GeyserMC/Geyser/blob/9cab1846fea7f33236b5fc5a64bbf992c1f9fc6f/core/src/main/java/org/geysermc/geyser/Constants.java#L47) with `transport: both` and Floodgate 2.2.7-b69.
+
+On December 23, test servers in Docker with this manifest answered Bedrock 26.71 with protocol 2259 on Fabric and NeoForge, and NetherNet signaling worked. No Bedrock client has joined this build.
+
+Before the Deploy, use a hoe on grass from a tablet, with nothing in the other hand. Players claim land with a golden hoe, and [an open Geyser report](https://github.com/GeyserMC/Geyser/issues/7049) on build 1351 says hoes and shovels do nothing for players on Bedrock 26.71. After an approved Deploy with all worlds stopped, start `creative` through Server control and join it from a tablet. Record the client version and confirm that Minecraft health reports `nethernet_signaling_ok: true`. Then try the hoe again.
+
+If something goes wrong, change Geyser alone, merge, and run Deploy with all worlds stopped:
+
+| What goes wrong | What to do |
+| --- | --- |
+| A tablet cannot join | Return to build 1335, the last one a Bedrock player has joined here. Put back the Geyser values that `server.json`, `scripts/check_pins.py` and `tests/test_check_pins.py` had at [`26c3039`](https://github.com/CraigDevJohnson/minecraft/tree/26c3039cf700df6edee5af543164a5e77e7af8c2). |
+| A hoe or shovel does nothing on a tablet | If it worked before the Deploy, return to build 1335 the same way. If it did not, going back will not help. |
+| Java players see a Bedrock player's skin wrong | Return to build 1351. In `server.json`, change the build, URL and SHA-256 for both loaders. The values are `26ccd4741225eabf671b9b194eb5789d1723856e9cc43dd85a028fd2942f1af5` for Fabric and `616d023e99bef153025fb2ece310309cf239a68d0c403568132151d865f52a05` for NeoForge. Set `GEYSER_BUILD` in `scripts/check_pins.py` to 1351. |
+| A tablet shows a Java player as the default Kai skin | Leave and rejoin on the tablet. [Geyser issue 7044](https://github.com/GeyserMC/Geyser/issues/7044) reports this on builds 1342 to 1345, and build 1351 has no fix for it. |
+
 ## December 14, 2026: Geyser build 1335 for Bedrock 26.70
 
-The [manifest](../../runtime/crafty/server.json) pins [Geyser 2.12.2 build 1335](https://download.geysermc.org/v2/projects/geyser/versions/2.12.2/builds/1335), commit [`fcf0915`](https://github.com/GeyserMC/Geyser/commit/fcf0915c0d9322d71f2c2dcfab168366583132b0). It was the newest 2.12.2 build on December 14. Like build 1288, it was unpromoted. [GeyserMC lists support for Bedrock 26.40 through 26.70 and Java 26.3](https://geysermc.org/wiki/geyser/supported-versions/). Both downloaded jars matched GeyserMC's SHA-256 values.
+On December 14 the [manifest](../../runtime/crafty/server.json) pinned [Geyser 2.12.2 build 1335](https://download.geysermc.org/v2/projects/geyser/versions/2.12.2/builds/1335), commit [`fcf0915`](https://github.com/GeyserMC/Geyser/commit/fcf0915c0d9322d71f2c2dcfab168366583132b0). It was the newest 2.12.2 build on December 14. Like build 1288, it was unpromoted. [GeyserMC lists support for Bedrock 26.40 through 26.70 and Java 26.3](https://geysermc.org/wiki/geyser/supported-versions/). Both downloaded jars matched GeyserMC's SHA-256 values.
 
 | Loader | SHA-256 |
 | --- | --- |
@@ -15,7 +39,7 @@ The [manifest](../../runtime/crafty/server.json) pins [Geyser 2.12.2 build 1335]
 
 Build 1326 added Bedrock 26.70. [The pinned build registers protocol 2259 for that client](https://github.com/GeyserMC/Geyser/blob/fcf0915c0d9322d71f2c2dcfab168366583132b0/core/src/main/java/org/geysermc/geyser/network/bedrock/GameProtocol.java#L86-L90). Other changes since build 1288 restore NetherNet batching in 1318, fix unresponsive trades on touchscreens in 1325, and correct hotbar swaps in 1333. Both loaders keep [configuration version 12](https://github.com/GeyserMC/Geyser/blob/fcf0915c0d9322d71f2c2dcfab168366583132b0/core/src/main/java/org/geysermc/geyser/Constants.java#L46) with `transport: both` and Floodgate 2.2.7-b69.
 
-Live verification for [#132](https://github.com/CraigDevJohnson/minecraft/issues/132) is pending. After an approved Deploy with all worlds stopped, start one world through Server control. Join it from Bedrock 26.70 or the newest version on the device. Record the client version and confirm that Minecraft health reports `nethernet_signaling_ok: true` for that world.
+On December 14 a player on Bedrock 26.70 joined `survival` with this build, and Minecraft health reported `nethernet_signaling_ok: true` ([#132](https://github.com/CraigDevJohnson/minecraft/issues/132#issuecomment-7709904838)).
 
 ## November 5, 2026: Geyser build 1288 and Paper build 242
 

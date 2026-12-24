@@ -29,9 +29,9 @@ MODRINTH_UPDATE = "https://api.modrinth.com/v2/version_files/update"
 MOJANG = "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json"
 GEYSER = "https://download.geysermc.org/v2/projects/geyser"
 GEYSER_SUPPORT = "https://geysermc.org/wiki/geyser/supported-versions/"
-# GeyserMC publishes current support only. The December 14 entry in client-compatibility-readiness.md records this build.
-GEYSER_VERSION, GEYSER_BUILD = "2.12.2", 1335
-PINNED_JAVA, PINNED_BEDROCK = "26.3", "26.70"
+# GeyserMC publishes current support only. The December 23 entry in client-compatibility-readiness.md records this build.
+GEYSER_VERSION, GEYSER_BUILD = "2.12.2", 1352
+PINNED_JAVA, PINNED_BEDROCK = "26.3", "26.71"
 MODRINTH_FILES = "cdn.modrinth.com"
 MODRINTH_VERSION = re.compile(r"[A-Za-z0-9]{8}")
 VERSION = r"[0-9]+(?:\.[0-9]+){1,2}"

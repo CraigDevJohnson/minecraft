@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "revision": "defaults-2026-12-23-live-switches",
+  "revision": "updates-2026-12-23-geyser-1352",
   "crafty": {
     "image": "registry.gitlab.com/crafty-controller/crafty-4@sha256:7b6e87514259549647e15ceeaf73d238792e6d77e2c79fc744d5badc8d6e997c",
     "version": "4.11.0"
@@ -38,18 +38,18 @@
         },
         {
           "name": "fabric-api",
-          "version": "0.166.2+26.3",
+          "version": "0.170.0+26.3",
           "path": "mods/fabric-api.jar",
-          "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/Zns5SSRA/fabric-api-0.166.2%2B26.3.jar",
-          "sha256": "e8acacc7836f39237c83c2a664b039647ee36f93822797acc40cda44666002ea"
+          "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/uim1dISX/fabric-api-0.170.0%2B26.3.jar",
+          "sha256": "b09d2387498d66f1abaf68a88ad7d26e9f59d2a3eb75e6f7c4cd25b4972ce63b"
         },
         {
           "name": "geyser-fabric",
           "version": "2.12.2",
-          "build": 1335,
+          "build": 1352,
           "path": "mods/Geyser-Fabric.jar",
-          "url": "https://download.geysermc.org/v2/projects/geyser/versions/2.12.2/builds/1335/downloads/fabric",
-          "sha256": "23eea9341597ccef0bbc42cab93a263043225c0bb304322e9e1fafcbc0d128c5"
+          "url": "https://download.geysermc.org/v2/projects/geyser/versions/2.12.2/builds/1352/downloads/fabric",
+          "sha256": "dca844d6b952c87908e8ec4bae87d85598cf17e831027a4fa3339f68ac1516de"
         },
         {
           "name": "floodgate-fabric",
@@ -111,10 +111,10 @@
         {
           "name": "geyser-neoforge",
           "version": "2.12.2",
-          "build": 1335,
+          "build": 1352,
           "path": "mods/Geyser-NeoForge.jar",
-          "url": "https://download.geysermc.org/v2/projects/geyser/versions/2.12.2/builds/1335/downloads/neoforge",
-          "sha256": "3225b602141202632fa2c1d3e158e0b0cd21ac75192d021fa938b0f6f2debeab"
+          "url": "https://download.geysermc.org/v2/projects/geyser/versions/2.12.2/builds/1352/downloads/neoforge",
+          "sha256": "1f9b9b4ee01930368af26642bcfbd74b218dec84a5362d04c8692a9071e968dd"
         },
         {
           "name": "floodgate-neoforge",
@@ -159,13 +159,13 @@
   "mods": {
     "flan": {
       "name": "Flan",
-      "version": "1.12.8.b",
+      "version": "1.12.9",
       "loaders": [
         "fabric"
       ],
-      "path": "mods/flan-26.3-1.12.8.b-fabric.jar",
-      "url": "https://cdn.modrinth.com/data/Si383TIH/versions/dAcEMeRZ/flan-26.3-1.12.8.b-fabric.jar",
-      "sha256": "d73838c52457efc5d3d9e87ef8321b8a0e6534f3a0a95c44246e3f179d25c871",
+      "path": "mods/flan-26.3-1.12.9-fabric.jar",
+      "url": "https://cdn.modrinth.com/data/Si383TIH/versions/8PVcH9Li/flan-26.3-1.12.9-fabric.jar",
+      "sha256": "7c7eeedcf9bacdba2ff0a5b707514e1ac7ff88d6ea5ebbf55fa2f57333a28b7b",
       "summary": "Claim land with a golden hoe so only the people you trust can build or break there.",
       "managed_files": [
         {
@@ -188,13 +188,13 @@
     },
     "flan-neoforge": {
       "name": "Flan",
-      "version": "1.12.8",
+      "version": "1.12.9",
       "loaders": [
         "neoforge"
       ],
-      "path": "mods/flan-26.3-1.12.8-neoforge.jar",
-      "url": "https://cdn.modrinth.com/data/Si383TIH/versions/1Bik8U9i/flan-26.3-1.12.8-neoforge.jar",
-      "sha256": "5a181b4230579b3dc80902a93a253349978cd9198bab5af32a513e89ad1a2962",
+      "path": "mods/flan-26.3-1.12.9-neoforge.jar",
+      "url": "https://cdn.modrinth.com/data/Si383TIH/versions/TL00Frpw/flan-26.3-1.12.9-neoforge.jar",
+      "sha256": "0f1363b7330f9c1181643ca5d3063dab71423a536c0a0551a314d0f1377bb2a0",
       "summary": "Claim land with a golden hoe so only the people you trust can build or break there.",
       "managed_files": [
         {
@@ -245,25 +245,25 @@
     },
     "lithium": {
       "name": "Lithium",
-      "version": "0.26.3",
+      "version": "0.26.6",
       "loaders": [
         "fabric"
       ],
       "path": "mods/lithium.jar",
-      "url": "https://cdn.modrinth.com/data/gvQqBUqZ/versions/fWv5bnZk/lithium-fabric-0.26.3%2Bmc26.3.jar",
-      "sha256": "103b6aab3932f119155565254a3f33b1be0da26b9bf7a5eec24851542144fc78",
+      "url": "https://cdn.modrinth.com/data/gvQqBUqZ/versions/W9og9eYF/lithium-fabric-0.26.6%2Bmc26.3.jar",
+      "sha256": "1105ac94bed633f32e5d79de00139dd2425dca322ba6da74550aceaa889695af",
       "summary": "Speeds up the server without changing the game."
     },
     "fallingtree": {
       "name": "FallingTree",
-      "version": "26.3.0.4",
+      "version": "26.3.0.5",
       "loaders": [
         "fabric",
         "neoforge"
       ],
       "path": "mods/fallingtree.jar",
-      "url": "https://cdn.modrinth.com/data/Fb4jn8m6/versions/D0B62UJ5/FallingTree-26.3-25.jar",
-      "sha256": "1ad561a6e8b314f8db113f6c15064d822dd13291b72c7e9363bbafe8e5d6a0d1",
+      "url": "https://cdn.modrinth.com/data/Fb4jn8m6/versions/8f8067Sq/FallingTree-26.3-25.jar",
+      "sha256": "5b72a390877840dbb7fdda9e43181e25278d53e47968c588e64a62e6b73a7406",
       "summary": "Chop one log and the whole tree falls."
     },
     "essential-commands": {
@@ -279,80 +279,80 @@
     },
     "lithium-neoforge": {
       "name": "Lithium",
-      "version": "0.26.3",
+      "version": "0.26.6",
       "loaders": [
         "neoforge"
       ],
       "path": "mods/lithium-neoforge.jar",
-      "url": "https://cdn.modrinth.com/data/gvQqBUqZ/versions/2BP6jqRA/lithium-neoforge-0.26.3%2Bmc26.3.jar",
-      "sha256": "03eae4f0908f1ff9705143e54efbe92b4da4634b0a0f601fa86b7f3bd704dda4",
+      "url": "https://cdn.modrinth.com/data/gvQqBUqZ/versions/30ONJwHt/lithium-neoforge-0.26.6%2Bmc26.3.jar",
+      "sha256": "ce634a4b0d060547ccc451c325d6b0d0f3546beab33915f63ab3b2788f58b4e8",
       "summary": "Speeds up the server without changing the game."
     },
     "spark": {
       "name": "spark",
-      "version": "1.10.187",
+      "version": "1.10.199",
       "loaders": [
         "fabric"
       ],
       "path": "mods/spark.jar",
-      "url": "https://cdn.modrinth.com/data/l6YH9Als/versions/e3hsPc1o/spark-1.10.187-fabric.jar",
-      "sha256": "3fc00663caa542b1e78333730609b4eb2568326628e3666a3938ad58cbc9acc6",
+      "url": "https://cdn.modrinth.com/data/l6YH9Als/versions/9no1HuPN/spark-1.10.199-fabric.jar",
+      "sha256": "01ebefb162b161c0c1b8e5ea482d272e9417125bfa76bb97ee8eb933203f7f47",
       "summary": "Shows what is slowing the server down, with /spark."
     },
     "spark-neoforge": {
       "name": "spark",
-      "version": "1.10.187",
+      "version": "1.10.199",
       "loaders": [
         "neoforge"
       ],
       "path": "mods/spark-neoforge.jar",
-      "url": "https://cdn.modrinth.com/data/l6YH9Als/versions/HwHxykP9/spark-1.10.187-neoforge.jar",
-      "sha256": "88e7cc1a9ecd4c9ad22434fe2f168155baeb0ce2afba0a30269e542602e9d442",
+      "url": "https://cdn.modrinth.com/data/l6YH9Als/versions/u4Ha0T7H/spark-1.10.199-neoforge.jar",
+      "sha256": "306060cd888ee35ba9de72c4daa7a2a31c475a72f4812b3e3c15c7fc2472d35e",
       "summary": "Shows what is slowing the server down, with /spark."
     },
     "chunky": {
       "name": "Chunky",
-      "version": "1.5.66",
+      "version": "1.5.116",
       "loaders": [
         "fabric"
       ],
       "path": "mods/chunky.jar",
-      "url": "https://cdn.modrinth.com/data/fALzjamp/versions/86FKD9qx/Chunky-Fabric-1.5.66.jar",
-      "sha256": "987ade46bebe3ae4191db74dc51bc9af62308c58f6fec06c85a14b23ee551012",
+      "url": "https://cdn.modrinth.com/data/fALzjamp/versions/4TTPJJVn/Chunky-Fabric-1.5.116.jar",
+      "sha256": "defe9b02f3ec5040f5cdc5bb39fb5332564313585073f58e8a81e55b27f20e3e",
       "summary": "Builds the map ahead of time with /chunky, so exploring does not lag."
     },
     "chunky-neoforge": {
       "name": "Chunky",
-      "version": "1.5.66",
+      "version": "1.5.116",
       "loaders": [
         "neoforge"
       ],
       "path": "mods/chunky-neoforge.jar",
-      "url": "https://cdn.modrinth.com/data/fALzjamp/versions/sDFaDSkE/Chunky-NeoForge-1.5.66.jar",
-      "sha256": "9f9303da0185fa0ae0e1d3f10a0f07b8d9e5a21e77931d4fc162dcc718a0ab4f",
+      "url": "https://cdn.modrinth.com/data/fALzjamp/versions/6GAXXUsj/Chunky-NeoForge-1.5.116.jar",
+      "sha256": "a8d95b29a705de534a5e9cd0dd056dd0ef66b210fde3d0924eaa4d85623f9339",
       "summary": "Builds the map ahead of time with /chunky, so exploring does not lag."
     },
     "collective": {
       "name": "Collective",
-      "version": "8.86",
+      "version": "9.8",
       "loaders": [
         "fabric",
         "neoforge"
       ],
       "path": "mods/collective.jar",
-      "url": "https://cdn.modrinth.com/data/e0M1UDsY/versions/jfxbozAD/collective-26.3.0-8.86.jar",
-      "sha256": "6f8ea5dae041f623c905fe3bc9b3008b3d7ec67cafb54e4fff87f4ddb5071a24",
+      "url": "https://cdn.modrinth.com/data/e0M1UDsY/versions/aiBB9gFZ/collective-26.3.0-9.8.jar",
+      "sha256": "f81456b1a1b7c68350666d0a9e1f3813e3aa6d97c7688efb5d4fee9d529a00ab",
       "summary": "Shared code for other mods; on whenever one needs it."
     },
     "polymer": {
       "name": "Polymer",
-      "version": "0.18.7",
+      "version": "0.18.8",
       "loaders": [
         "fabric"
       ],
       "path": "mods/polymer.jar",
-      "url": "https://cdn.modrinth.com/data/xGdtZczs/versions/pA7tHJZE/polymer-bundled-0.18.7%2B26.3.jar",
-      "sha256": "b18b0bb66fc8455fbf43f8a54e226952c630ab0cfee433e6585520c0e591538b",
+      "url": "https://cdn.modrinth.com/data/xGdtZczs/versions/frFCXC9H/polymer-bundled-0.18.8%2B26.3.jar",
+      "sha256": "45ee778591e626209af236f9582d7b46074c1b4c8c7c47192895312e72f5e7fc",
       "summary": "Shared code for other mods; on whenever one needs it."
     },
     "fabric-language-kotlin": {
@@ -408,26 +408,26 @@
     },
     "sleep": {
       "name": "Sleep",
-      "version": "4.4.0.0",
+      "version": "4.5.2",
       "loaders": [
         "fabric",
         "neoforge"
       ],
       "path": "mods/sleep.jar",
-      "url": "https://cdn.modrinth.com/data/WTzuSu8P/versions/qWXoHji5/sleep-v4.4.0.0.jar",
-      "sha256": "dda9e88924ae54f4cb06c36015c15681e40a90153b018d59f0aa292808609182",
+      "url": "https://cdn.modrinth.com/data/WTzuSu8P/versions/vYxwu1CD/sleep-v4.5.2.jar",
+      "sha256": "7798604859a4a9a744fe05aa43196324f4635c47d28a5e77469a65184e70b082",
       "summary": "One player in bed skips the night for everyone."
     },
     "healing-campfire": {
       "name": "Healing Campfire",
-      "version": "7.1",
+      "version": "7.2",
       "loaders": [
         "fabric",
         "neoforge"
       ],
       "path": "mods/healing-campfire.jar",
-      "url": "https://cdn.modrinth.com/data/kOuPUitF/versions/cSdyeAve/healingcampfire-26.3.0-7.1.jar",
-      "sha256": "e132b444dfbf172670ea3833b90c6e67fe85d9c18d389dc07a6f21d03c1e1fb4",
+      "url": "https://cdn.modrinth.com/data/kOuPUitF/versions/MscwX7Cj/healingcampfire-26.3.0-7.2.jar",
+      "sha256": "24719c7d9d366aff66afea0b66f14acc8f4e42033830ad1e6702d8853df77060",
       "summary": "Standing near a campfire heals you.",
       "needs": [
         "collective"
@@ -435,29 +435,39 @@
     },
     "safe-campfire": {
       "name": "No Hostiles Around Campfire",
-      "version": "8.1",
+      "version": "8.4",
       "loaders": [
         "fabric",
         "neoforge"
       ],
       "path": "mods/safe-campfire.jar",
-      "url": "https://cdn.modrinth.com/data/EJqeyaVz/versions/LcElC5he/nohostilesaroundcampfire-26.3.0-8.1.jar",
-      "sha256": "a06ed789aaaa90298339cd6662d5c240c0148b0f896f603bf56cb1a184623263",
+      "url": "https://cdn.modrinth.com/data/EJqeyaVz/versions/IYGVw9kM/nohostilesaroundcampfire-26.3.0-8.4.jar",
+      "sha256": "3bb639b5fa67502f2e1af2354ef4ef0f931a7a8c01df174745d6bacf3a7791e7",
       "summary": "Monsters do not spawn near a lit campfire.",
       "needs": [
         "collective"
+      ],
+      "managed_files": [
+        {
+          "path": "config/serilum/nohostilesaroundcampfire.json",
+          "format": "canonical-json-v1",
+          "content": {
+            "campfiresInStructuresBlockSpawns": true
+          },
+          "sha256": "e32b4b1983e687a403ec1451144e4097647db66e5bb6b9e73430c745209cf714"
+        }
       ]
     },
     "replanting-crops": {
       "name": "Replanting Crops",
-      "version": "5.7",
+      "version": "6.0",
       "loaders": [
         "fabric",
         "neoforge"
       ],
       "path": "mods/replanting-crops.jar",
-      "url": "https://cdn.modrinth.com/data/EXzIPtJo/versions/rTb70pLv/replantingcrops-26.3.0-5.7.jar",
-      "sha256": "ebec91df3b5ca2ae533a297501462af9336f63d810c473a71f5b7dd0298dd560",
+      "url": "https://cdn.modrinth.com/data/EXzIPtJo/versions/NMvu2UE3/replantingcrops-26.3.0-6.0.jar",
+      "sha256": "066ecac5594f8a3c5abfc1c59912e3430f5496fa4306e49c2d28b9d4c49ea5b4",
       "summary": "Harvest a crop with a hoe and it replants itself.",
       "needs": [
         "collective"
@@ -465,14 +475,14 @@
     },
     "starter-kit": {
       "name": "Starter Kit",
-      "version": "9.0",
+      "version": "9.3",
       "loaders": [
         "fabric",
         "neoforge"
       ],
       "path": "mods/starter-kit.jar",
-      "url": "https://cdn.modrinth.com/data/6L3ydNi8/versions/MAMRzlEH/starterkit-26.3.0-9.0.jar",
-      "sha256": "5339ade5884255059a681823b4acc2878be18b8f1ceffd686164510bcfceb228",
+      "url": "https://cdn.modrinth.com/data/6L3ydNi8/versions/9BHjd9HE/starterkit-26.3.0-9.3.jar",
+      "sha256": "3f2513ec5f9da283f0f583f75aa2e973f3e0871108abaa773cb06151a1404a68",
       "summary": "New players get a kit of starting gear when they first join.",
       "needs": [
         "collective"

@@ -107,7 +107,7 @@ class ReadinessTests(unittest.TestCase):
         self.mojang = {"latest": {"release": "26.4", "snapshot": "26.5-rc-1"}}
         self.geyser = {"project_id": "geyser", "versions": ["2.12.9", "2.13.0", "2.12.10", "2.12.3-SNAPSHOT"]}
         self.latest_version = "2.12.10"
-        self.page = "<strong>Geyser currently supports Minecraft Bedrock 26.40-26.70 and Minecraft Java 26.3</strong>."
+        self.page = "<strong>Geyser currently supports Minecraft Bedrock 26.40-26.71 and Minecraft Java 26.3</strong>."
         self.content = self.manifest_with_pinned_bridges()
         self.updates = {loader: {} for loader in self.content["loaders"]}
         fabric = self.content["loaders"]["fabric"]["artifacts"]
@@ -193,7 +193,7 @@ class ReadinessTests(unittest.TestCase):
             self.assertEqual(post["game_versions"], ["26.4"])
             self.assertCountEqual(post["hashes"], self.updates[loader].keys())
         self.assertIn("Minecraft Java 26.4 readiness", text)
-        self.assertIn("Java 26.3 and Bedrock 26.40 through 26.70", text)
+        self.assertIn("Java 26.3 and Bedrock 26.40 through 26.71", text)
         self.assertIn("launcher | required | 0.20 | check upstream", text)
         self.assertIn("fabric | API | required | 1.0 | available | 2.1-fabric | aBCd1234", text)
         self.assertIn("fabric | Sit | catalog | 1.0 | available | 2.1-fabric | aBCd1234", text)
@@ -232,7 +232,7 @@ class ReadinessTests(unittest.TestCase):
         self.geyser["versions"] = [self.latest_version]
         self.latest.update(version=self.latest_version, build=self.pinned["build"])
         original = self.page
-        for old, new, edition in (("26.70", "26.100", "Bedrock"), ("26.3", "26.10", "Java")):
+        for old, new, edition in (("26.71", "26.100", "Bedrock"), ("26.3", "26.10", "Java")):
             with self.subTest(edition=edition):
                 self.page = original.replace(old, new)
                 status, text = self.run_pins("--readiness")
@@ -258,7 +258,7 @@ class ReadinessTests(unittest.TestCase):
                 self.assertIn(f"available | 2.1-neoforge ({kind}) | aBCd1234", text)
 
     def test_patch_zero_does_not_change_support(self):
-        self.page = self.page.replace("26.70", "26.70.0").replace("26.3", "26.3.0")
+        self.page = self.page.replace("26.71", "26.71.0").replace("26.3", "26.3.0")
         status, text = self.run_pins("--readiness")
         self.assertEqual(status, 0, text)
 

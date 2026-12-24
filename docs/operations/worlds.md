@@ -19,7 +19,7 @@ Status: the first Deploy ran on 2026-11-11 (Deploy runs 42983546750 and 42985094
 | `creative` | Fabric | creative, forced | Chunky, FallingTree, Healing Campfire, Starter Kit |
 | `adventure` | NeoForge | survival | Chunky |
 
-Every world lists every mod that has a build for its loader, so a `minecraft-admin` Member can switch any of them on or off. Without a stored switch, a world starts with all of its mods except those in the last column. Chunky is a job to run, so switch it on to build the map ahead of time and off again when it finishes. Keep a player online while it runs, because idle stop counts only players. Flan has a build for each loader, so the catalog holds it twice: `flan` for the Fabric worlds and `flan-neoforge` for `adventure`.
+Every world lists every mod that has a build for its loader, so a `minecraft-admin` Member can switch any of them on or off. Without a stored switch, a world starts with all of its mods except those in the last column. Chunky is a job to run, so switch it on to build the map ahead of time and off again when it finishes. Keep a player online while it runs, because idle stop counts only players. While it is on, the server does not wait for each chunk to reach the disk, so a host that fails can lose the newest ones. Flan has a build for each loader, so the catalog holds it twice: `flan` for the Fabric worlds and `flan-neoforge` for `adventure`.
 
 | Mod | What it does | Worlds |
 | --- | --- | --- |
@@ -34,13 +34,15 @@ Every world lists every mod that has a build for its loader, so a `minecraft-adm
 | Sleep | One player in bed skips the night for everyone | all three |
 | Healing Campfire | Standing near a campfire heals you | all three |
 | No Hostiles Around Campfire | Monsters do not spawn near a lit campfire | all three |
-| Replanting Crops | Harvest a crop with a hoe and it replants itself | all three |
+| Replanting Crops | Harvest a crop with a hoe, or cocoa with an axe, and it replants itself | all three |
 | Starter Kit | New players get a kit of starting gear when they first join | all three |
 | Zombie Proof Doors | Zombies cannot break down doors | all three |
 | Essential Commands | `/home`, `/tpa` and `/spawn` | `survival`, `creative` (it has no NeoForge build) |
 | Universal Graves | When you die, your items wait in a grave where you fell | `survival`, `creative` (it has no NeoForge build; needs Polymer) |
 
 When a mod joins the catalog, list it for every world whose loader it runs on.
+
+From version 8.3, No Hostiles Around Campfire by default ignores campfires that came with a village or another structure, and those a player placed there before that version. Its managed file sets `campfiresInStructuresBlockSpawns` to `true` so they keep monsters away. Each start replaces that file, so any other setting changed in game goes back to its default. Change it in `server.json` instead. Lighting any campfire also sets hostile mobs within 24 blocks on fire, unless they have a name tag.
 
 Healing Campfire, No Hostiles Around Campfire, Replanting Crops, Starter Kit and Zombie Proof Doors need Collective (`collective`). Universal Graves needs Polymer (`polymer`). Ledger needs Fabric Language Kotlin (`fabric-language-kotlin`).
 
@@ -58,6 +60,8 @@ A player claims land with a golden hoe, and Flan then lets only the people they 
 
 - **A player can open their own grave, even in someone else's claim.** Without an exception, Flan would refuse them. The Fabric worlds' `config/flan/flan_config.json` names `universal_graves:grave` in `breakBlockBlacklist` and `interactBlockBlacklist`, the blocks Flan leaves alone. Keep both lists when you change that file, because Flan reads a list the file leaves out as empty and drops the exception it ships with. Universal Graves then decides who may open the grave. Only the player who died can for the first 15 minutes, counted while the world is running. After that anyone can open or break it, inside a claim too. To keep graves private for good, an operator runs `/gamerule universal_graves:protection_time -1` on that world.
 - **WorldEdit is for operators.** It changes blocks without asking Flan, so it works inside anyone's claim. `config/worldedit/worldedit.properties` sets `use-in-creative` to `false`, which leaves it to the world's [operators](launcher.md#operators).
+
+From version 1.12.9, Flan keeps copper golems from walking into a claim, or using a chest inside one, from outside it. This holds between two claims of the same player too. The claim's owner can allow it with the Copper Golem permission in the claim's menu.
 
 On 2026-12-23, test servers built from this manifest let a player open and empty their own grave inside someone else's claim, and refused WorldEdit to a player in Creative who was not an operator. The game rule kept another player out of an expired grave there, also after a restart. None of this has been tried on a live world yet.
 
