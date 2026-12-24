@@ -227,8 +227,8 @@ Record each [live restore drill](crafty.md#restore-drill) here. Use the UTC arch
 
 | World | Date (UTC) | Archive | Restore to ready | Ready to stopped | Total | Result and run |
 | --- | --- | --- | ---: | ---: | ---: | --- |
-| `survival` | | | | | | Pending |
-| `creative` | | | | | | Pending |
+| `survival` | 2026-12-24 | `20261224T211247Z.tar.gz` | 42 | 52 | 94 | Passed: [run](https://github.com/CraigDevJohnson/minecraft/actions/runs/51678725930) |
+| `creative` | 2026-12-24 | `20261224T211247Z.tar.gz` | | | | Failed: the world read `failed` 22 seconds after the restore request. [Run](https://github.com/CraigDevJohnson/minecraft/actions/runs/51679143057). Drill again once the Launcher's reason is read |
 | `adventure` | | | | | | Pending |
 
 ## The move from Paper
