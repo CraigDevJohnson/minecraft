@@ -56,14 +56,23 @@ Only a mod a world lists can be switched on for it. The mods list the Launcher a
 
 ## Land claims
 
-A player claims land with a golden hoe, and Flan then lets only the people they trust build or break there. Two managed files keep other mods in step with that.
+A player claims land with a golden hoe, and Flan then lets only the people they trust build or break there. Two managed files change how that works in three ways.
 
 - **A player can open their own grave, even in someone else's claim.** Without an exception, Flan would refuse them. The Fabric worlds' `config/flan/flan_config.json` names `universal_graves:grave` in `breakBlockBlacklist` and `interactBlockBlacklist`, the blocks Flan leaves alone. Keep both lists when you change that file, because Flan reads a list the file leaves out as empty and drops the exception it ships with. Universal Graves then decides who may open the grave. Only the player who died can for the first 15 minutes, counted while the world is running. After that anyone can open or break it, inside a claim too. To keep graves private for good, an operator runs `/gamerule universal_graves:protection_time -1` on that world.
+- **A claim's owner cannot make players fly, stop their hunger or give them potion effects.** Flan has a setting for each, and the effects can be harmful. `globalDefaultPerms` in every world's `config/flan/flan_config.json` turns the three off, as Flan does by default. Keep them when you change that file, because Flan also drops a limit the file leaves out. Flan's other four default limits are milder and stay out of the file, so an owner can still stop monsters from spawning in their claim.
 - **WorldEdit is for operators.** It changes blocks without asking Flan, so it works inside anyone's claim. `config/worldedit/worldedit.properties` sets `use-in-creative` to `false`, which leaves it to the world's [operators](launcher.md#operators).
+
+In a claim made before these limits:
+
+- Flying and freedom from hunger stop when the world next starts. `/flan permission` still answers "now set to true" for them, but nothing changes.
+- A saved potion effect keeps working. To remove it, an operator stands in the claim, runs `/flan bypass` and then `/flan menu`, and picks **Edit Potioneffects**. They turn on **Remove Mode**, click the effect, and run `/flan bypass` again to end the bypass.
+- The owner can instead run `/flan delete` there and claim the land again. That loses the people they trusted, any sub-claims and the claim's other settings. Players who are standing there keep getting the effect until they walk out.
+
+An effect a player already has wears off by itself, normally within 20 seconds.
 
 From version 1.12.9, Flan keeps copper golems from walking into a claim, or using a chest inside one, from outside it. This holds between two claims of the same player too. The claim's owner can allow it with the Copper Golem permission in the claim's menu.
 
-On 2026-12-23, test servers built from this manifest let a player open and empty their own grave inside someone else's claim, and refused WorldEdit to a player in Creative who was not an operator. The game rule kept another player out of an expired grave there, also after a restart. None of this has been tried on a live world yet.
+On 2026-12-23, test servers built from this manifest let a player open and empty their own grave inside someone else's claim, and refused WorldEdit to a player in Creative who was not an operator. The game rule kept another player out of an expired grave there, also after a restart. On both loaders, a claim's owner could not make a visitor fly, stop their hunger or add an effect, and both ways to remove a saved effect worked. None of this has been tried on a live world yet.
 
 ## Undo one player's damage
 

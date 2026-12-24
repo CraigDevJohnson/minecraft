@@ -32,6 +32,7 @@ Notable changes to the family's Minecraft worlds and the tooling around them, ne
 ### Fixed
 
 - After the next Launcher deploy, a player who dies inside someone else's land claim in Survival or Creative can open their own grave. Our Flan settings had dropped the exception Flan ships for Universal Graves. After 15 minutes of running time anyone can open a grave, inside a claim too ([land claims](docs/operations/worlds.md#land-claims)).
+- After the next Launcher deploy, the owner of a land claim can no longer make players fly there, stop their hunger or give them potion effects. Our Flan settings had dropped the limits Flan ships with. An effect saved in a claim earlier keeps working until someone removes it ([land claims](docs/operations/worlds.md#land-claims)).
 - After the next Launcher deploy, restore choices omit incomplete uploads and the Launcher checks the selected backup again before starting a host. Pasting an S3 key or URI into Server control requires selecting the matching world (#128).
 - After the next Launcher deploy, starting a world as soon as it reads `stopped` no longer makes the previous Stop raise a false alarm (#141).
 
