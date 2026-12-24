@@ -17,6 +17,10 @@ Every world ran Paper, so a mod was a Paper plugin. On November 11, 2026, Craig 
 
 `survival` and `creative` enable Ledger by default so a world's operator can [undo one player's damage](../operations/worlds.md#undo-one-players-damage) in game. Ledger needs Fabric Language Kotlin and runs on the server alone. `adventure` uses NeoForge and keeps whole-world restore. The adapter pins `autoPurgeDays = 30` in `config/ledger.toml` because Ledger would otherwise keep the history indefinitely. The archives of both Fabric worlds include their Ledger databases.
 
+## Amendment for claims, 2026-12-23
+
+Craig limited WorldEdit to a world's operators. It changes blocks without asking Flan, so with `use-in-creative = true` any player on `creative` could edit inside someone else's claim. The Consequences below took Flan to prevent that. The adapter now writes `false`. The Fabric worlds' Flan file also names Universal Graves' block among the blocks claims leave alone. The earlier file left those lists out, Flan read them as empty, and a claim locked other players out of the graves they left in it ([land claims](../operations/worlds.md#land-claims)).
+
 ## Consequences
 
 - A mod that adds blocks, items or creatures needs the same mod in each player's own Minecraft, which Bedrock players cannot have. Such a mod can be pinned, but a world that runs it is for Java players with that mod installed.

@@ -4158,7 +4158,8 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(set(managed), {GEYSER_CONFIG, "config/flan/flan_config.json", "config/ledger.toml",
                                         "config/worldedit/worldedit.properties"})
         self.assertEqual(managed["config/ledger.toml"], b"[database]\nautoPurgeDays = 30\n")
-        self.assertEqual(managed["config/worldedit/worldedit.properties"], b"use-in-creative=true\n")
+        # WorldEdit changes blocks without asking Flan, so false leaves it to the world's operators.
+        self.assertEqual(managed["config/worldedit/worldedit.properties"], b"use-in-creative=false\n")
         self.assertEqual(creative["jar"], "fabric-server-launch.jar")
         self.assertEqual(creative["server_properties"], {**base["server_properties"], "level-name": "creative", "gamemode": "creative",
                                                          "force-gamemode": True, "motd": "Creative"})
@@ -4182,6 +4183,19 @@ class ManifestTests(unittest.TestCase):
             with self.subTest(world=world, mods=mods), self.assertRaises(crafty.CraftyError):
                 crafty.world_content(manifest, world, mods)
         self.assertEqual(manifest, json.loads(MANIFEST.read_text()))  # the manifest itself is left as loaded
+
+    def test_a_world_with_graves_and_claims_leaves_graves_out_of_the_claims(self):
+        # Flan reads a list its file leaves out as empty, and without its own exception a claim locks a player out of
+        # the grave they left in it.
+        manifest = crafty.load_manifest(MANIFEST)
+        worlds = [world["id"] for world in manifest["worlds"] if "graves" in world["mods"]]
+        self.assertEqual(worlds, ["survival", "creative"])
+        for world in worlds:
+            files = crafty.world_content(manifest, world, ["flan", "graves"])["managed_files"]
+            (claims,) = (json.loads(content.verified_managed_file_bytes(item)) for item in files if item["path"] == "config/flan/flan_config.json")
+            for blocks in ("breakBlockBlacklist", "interactBlockBlacklist"):
+                with self.subTest(world=world, blocks=blocks):
+                    self.assertIn("universal_graves:grave", claims.get(blocks, []))
 
     def refused(self, change, message):
         manifest = json.loads(MANIFEST.read_text())
