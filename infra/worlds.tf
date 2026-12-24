@@ -19,7 +19,9 @@ locals {
 
 # A world lives on its host's own root disk: there is no data disk, and the archive stored at every stop is
 # the recovery point. The user data holds nothing from server.json, so a content change never replaces a host;
-# a replaced host sets itself up again and restores the newest archive at its world's next start.
+# a replaced host sets itself up again and restores the newest archive at its world's next start. The provider
+# changes a root disk's size in place and EBS cannot shrink one, so a generation above 1 adds a comment to the
+# user data to replace every host. Generation 1 adds nothing, so the default leaves the hosts alone.
 resource "aws_instance" "world" {
   for_each                             = toset(local.world_ids)
   ami                                  = data.aws_ami.host.id
@@ -33,12 +35,12 @@ resource "aws_instance" "world" {
   hibernation                          = false
   instance_initiated_shutdown_behavior = "stop"
   user_data_replace_on_change          = true
-  user_data_base64 = base64gzip(templatefile("${path.module}/../scripts/world-bootstrap.sh.tftpl", {
+  user_data_base64 = base64gzip(join("", [templatefile("${path.module}/../scripts/world-bootstrap.sh.tftpl", {
     aws_cli_script_base64 = filebase64("${path.module}/../scripts/install_aws_cli.sh")
     world_id              = each.key
     backup_bucket         = var.backup_bucket_name
     region                = var.region
-  }))
+  }), var.world_host_generation > 1 ? "# World host generation ${var.world_host_generation}\n" : ""]))
 
   root_block_device {
     encrypted             = true

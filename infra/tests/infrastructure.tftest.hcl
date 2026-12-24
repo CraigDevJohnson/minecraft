@@ -511,8 +511,8 @@ run "each_manifest_world_gets_its_own_host_without_a_data_disk" {
       world_id              = id
       backup_bucket         = "minecraft-test-example-backups"
       region                = "us-west-2"
-    })) && length(host.user_data_base64) < 12000])
-    error_message = "A world host's user data must carry only its world, the bucket, the region and the AWS CLI installer, well inside EC2's 16 KiB."
+    })) && length(host.user_data_base64) < 12000]) && var.world_host_generation == 1
+    error_message = "At the default generation a world host's user data must carry only its world, the bucket, the region and the AWS CLI installer, well inside EC2's 16 KiB."
   }
 
   assert {
@@ -559,6 +559,54 @@ run "reject_a_fractional_world_disk" {
     world_root_volume_gib = 12.5
   }
   expect_failures = [var.world_root_volume_gib]
+}
+
+run "a_raised_generation_adds_one_comment_to_every_world_hosts_user_data" {
+  command = plan
+  variables {
+    world_host_generation = 2
+  }
+  assert {
+    condition = length(aws_instance.world) == 3 && alltrue([for id, host in aws_instance.world : host.user_data_replace_on_change && host.user_data_base64 == base64gzip(join("", [templatefile("${path.module}/../scripts/world-bootstrap.sh.tftpl", {
+      aws_cli_script_base64 = filebase64("${path.module}/../scripts/install_aws_cli.sh")
+      world_id              = id
+      backup_bucket         = "minecraft-test-example-backups"
+      region                = "us-west-2"
+    }), "# World host generation 2\n"]))])
+    error_message = "Generation 2 must change every world host's user data, which replaces the host, and add only a comment line."
+  }
+}
+
+run "each_generation_gives_every_world_host_different_user_data" {
+  command = plan
+  variables {
+    world_host_generation = 3
+  }
+  assert {
+    condition = length(aws_instance.world) == 3 && alltrue([for id, host in aws_instance.world : host.user_data_base64 == base64gzip(join("", [templatefile("${path.module}/../scripts/world-bootstrap.sh.tftpl", {
+      aws_cli_script_base64 = filebase64("${path.module}/../scripts/install_aws_cli.sh")
+      world_id              = id
+      backup_bucket         = "minecraft-test-example-backups"
+      region                = "us-west-2"
+    }), "# World host generation 3\n"]))])
+    error_message = "The user data must name the generation itself, or raising it a second time would replace nothing."
+  }
+}
+
+run "reject_a_world_host_generation_below_one" {
+  command = plan
+  variables {
+    world_host_generation = 0
+  }
+  expect_failures = [var.world_host_generation]
+}
+
+run "reject_a_fractional_world_host_generation" {
+  command = plan
+  variables {
+    world_host_generation = 1.5
+  }
+  expect_failures = [var.world_host_generation]
 }
 
 run "launcher_is_absent_unless_configured" {

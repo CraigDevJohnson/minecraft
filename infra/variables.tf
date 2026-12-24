@@ -107,6 +107,17 @@ variable "world_root_volume_gib" {
   }
 }
 
+variable "world_host_generation" {
+  description = "Raise it by one to replace every world host at the next apply, such as to shrink the root disks. Any later change, up or down, replaces them again."
+  type        = number
+  default     = 1
+  nullable    = false
+  validation {
+    condition     = var.world_host_generation >= 1 && floor(var.world_host_generation) == var.world_host_generation
+    error_message = "world_host_generation must be a whole number of at least 1."
+  }
+}
+
 variable "backup_bucket_name" {
   description = "Globally unique private backup bucket name, separate from the state bucket."
   type        = string
