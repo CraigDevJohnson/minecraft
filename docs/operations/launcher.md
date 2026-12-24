@@ -55,7 +55,7 @@ A DNS failure never stops the game. The run records it, the page shows no connec
 
 After the Launcher records `ready`, it logs the world ID and the percentage of the host's root disk in use. In CloudWatch Logs, search `/aws/lambda/<resource_prefix>-<environment>-launcher` for `used_percent`. Each reading covers one start, including a start after a restore. A missing or invalid reading appears as `null` and raises no disk warning.
 
-At 80% or higher, the follow-up returns an error such as `disk at 85% on survival` so the existing Launcher alarm can notify you. The world stays `ready`. Check free space before a restore, which needs room for a second copy of the world. Disk use can grow between starts.
+At 80% or higher, the follow-up returns an error such as `disk at 85% on survival` so the existing Launcher alarm can notify you. The world stays `ready`. Check free space before a restore, which needs room for a second copy of the world. Disk use can grow between starts. To change the size of the disks, follow [the resize steps](infrastructure.md#resize-the-world-hosts-root-disks).
 
 ### A world's first start
 

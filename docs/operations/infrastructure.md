@@ -6,7 +6,7 @@ Issue #4 implements the offline contract in the [approved Agent Brief](https://g
 
 | Owner | Resources | Replacement and cost behavior |
 | --- | --- | --- |
-| `infra`: world hosts | One `m7g.large` per world (`aws_instance.world["<world>"]`), each with an encrypted 20 GiB gp3 root disk and no data disk; tagged `Name = <resource_prefix>-<world>`, `World = <world>`, `Purpose = replaceable-host`. They share one AMI, the public subnet, the security group and the instance profile | Compute charges while a world runs. The world lives on the root disk, which persists while stopped and is deleted on termination; the archive in S3 from the world's last stop is the recovery point, and a replaced host restores it at the world's next start. A new host powers itself off after its first boot. |
+| `infra`: world hosts | One `m7g.large` per world (`aws_instance.world["<world>"]`), each with an encrypted gp3 root disk, 20 GiB by default ([resize](#resize-the-world-hosts-root-disks)), and no data disk; tagged `Name = <resource_prefix>-<world>`, `World = <world>`, `Purpose = replaceable-host`. They share one AMI, the public subnet, the security group and the instance profile | Compute charges while a world runs. The world lives on the root disk, which persists while stopped and is deleted on termination; the archive in S3 from the world's last stop is the recovery point, and a replaced host restores it at the world's next start. A new host powers itself off after its first boot. |
 | `infra`: retained backups | Private AES256 encrypted, versioned S3 bucket, ownership/public/TLS controls and lifecycle | Separate from host and state; `prevent_destroy`, no forced emptying; storage and requests continue while compute stops. |
 | `infra`: network | VPC, public subnet, Internet gateway, route table/association, security group/rules; each host takes an auto-assigned public IPv4 address | The address is assigned at launch and on every start, billed only while the host runs, and released on stop. It changes on every start; the launcher points the world's existing A record, `<world>.<public_hostname>`, at it and parks the record while the host is stopped. No Elastic IP. Java TCP 25565, RakNet UDP 19132, built-in signaling TCP 19132 and WebRTC UDP 19133 for game ingress; no SSH or RCON ingress. No NAT gateway or paid VPC endpoints. |
 | `infra`: budget | Monthly account cost budget, actual-cost email notice | Default $25; required private recipient from Craig. Account-wide, including unrelated account costs; a notification, never a spending cap or automatic stop. |
@@ -53,9 +53,10 @@ Then redirect `tofu output -json deployment` to a mode-600 private file. Do not 
 
 ## Normal replacement and explicit destructive workflow
 
-A world host is replaced without ceremony, because nothing on it is the only copy once its world has been stopped: stop the world, which stores its archive, then apply. The new host sets itself up and the world's next start restores the newest archive ([Crafty host](crafty.md#how-a-world-host-sets-itself-up)). Three things decide when a world host is replaced:
+A world host is replaced without ceremony, because nothing on it is the only copy once its world has been stopped: stop the world, which stores its archive, then apply. The new host sets itself up and the world's next start restores the newest archive ([Crafty host](crafty.md#how-a-world-host-sets-itself-up)). Four things decide when a world host is replaced:
 
-- **Any edit to `scripts/world-bootstrap.sh.tftpl` or `scripts/install_aws_cli.sh` replaces every world host**, because both are rendered into `user_data` with `user_data_replace_on_change = true`. The first-boot script takes only the world's id, the backup bucket and the region from OpenTofu, so a change to `runtime/crafty/server.json` replaces nothing.
+- **Any edit to `scripts/world-bootstrap.sh.tftpl` or `scripts/install_aws_cli.sh` replaces every world host**, because both are rendered into `user_data` with `user_data_replace_on_change = true`. The template takes only the world's id, the backup bucket, the region and that installer from OpenTofu, so a change to `runtime/crafty/server.json` replaces nothing.
+- **A change to `world_host_generation` replaces every world host**, because a number above 1 adds a comment line to the first-boot script. A smaller root disk needs it ([resize](#resize-the-world-hosts-root-disks)). A change to `world_root_volume_gib` alone replaces nothing.
 - **A stopped world host must not plan as a replacement.** EC2 releases the auto-assigned address on stop, and the provider then reads `associate_public_ip_address` as `false`. `ignore_changes` on that attribute keeps a plan taken while the host is stopped at no changes. A replacement still takes `true` from the configuration.
 - **A world added to or removed from `server.json`** adds or destroys that world's host, parameters and idle-stop target ([worlds](worlds.md#add-a-world)).
 
@@ -63,9 +64,72 @@ Every Deploy runs with all worlds stopped, so a plan that replaces a world host 
 
 `prevent_destroy` and nonempty-bucket refusal block ordinary destroy/replacement plans for retained storage. They are not an IAM denial against a trusted operator deliberately removing code or using AWS directly. There is no repository `destroy` task. For any intentional deletion, reformatting, AZ migration, protection removal, state overwrite, or permanent version deletion: stop all writers, inventory exact resources and dependencies, verify an independent recoverable copy, prepare a separate change that names each protection being removed, produce a concrete destructive plan and rollback/recovery steps, and obtain Craig's explicit approval for those exact resources/actions before execution. Preserve state long enough to finish and verify the teardown; never remove it as part of routine compute replacement.
 
+## Resize the world hosts' root disks
+
+Two inputs decide the size of the root disks. Both apply to every world host.
+
+| Input | Default | What a change does |
+| --- | --- | --- |
+| `world_root_volume_gib` | 20 | A higher number grows each disk in place. A lower number needs new hosts. Whole numbers from 8 to 64. |
+| `world_host_generation` | 1 | Any change, up or down, replaces every world host. |
+
+Set them in the private `deployment.tfvars`, the way every input changes ([one-time setup](cloud-controls.md#one-time-setup), step 5). Leave the defaults in `infra/variables.tf` alone, because a value in the private file overrides them. Neither the shrink nor the growth below has been run in AWS yet.
+
+### Decide the size
+
+1. Search each Launcher's log group in CloudWatch Logs for `start disk usage` ([disk warnings](launcher.md#disk-warnings)). The group keeps 30 days. Note the highest `used_percent` for each world. A world with no line has not started in that time, so start it once.
+2. Turn each percentage into GiB: `used_percent` ÷ 100 × the current size in GiB.
+3. Add the size of one more copy of the world, because a restore unpacks beside the current one. In a [shell on the host](crafty.md#open-a-shell-on-the-host), `sudo du -sh /srv/minecraft/crafty/servers` prints it. The sizes that `archives` lists are compressed, so they are too low for this.
+4. Take the world with the largest total. Lower the size only if that total is under 70% of the new size, so the new size must be more than the total ÷ 0.70.
+
+For example, with made-up figures, 40% of 20 GiB is 8 GiB. A 2 GiB copy makes 10 GiB, and 10 ÷ 0.70 is 14.3, so 15 GiB is the smallest size that passes. The filesystem is a little smaller than its disk, so the real percentage can differ by a few points.
+
+Each GiB costs $0.08 a month on each host, or $0.24 for three worlds ([cost review](#cost-review)).
+
+### Shrink the disks
+
+A smaller disk means a new host, and one apply replaces all of them. Each world comes back from its newest archive.
+
+1. **Stop every world** with the [Server control workflow](cloud-controls.md#the-server-control-workflow), and wait for `stopped`. Then run `archives` for each world and check that the newest ordinary timestamp matches its last stop. Do not go on without that archive. An `unarchived-…` folder that a restore left on a host goes with the host, so first save any play you still need from it ([recover from an archive](crafty.md#recover-from-an-archive)).
+2. **Change both inputs together** in `deployment.tfvars`, and push the file with Craig's go-ahead. Set the generation to one more than its current value, which is 1 if the file does not name it:
+
+   ```hcl
+   world_root_volume_gib = <the new size>
+   world_host_generation = 2
+   ```
+
+   Check the size before the push. The Deploy summary leaves out attribute values, so it does not show the size.
+3. **Run the [Deploy workflow](cloud-controls.md#deploys)** with `mode` set to `plan`, and read its summary. Expect:
+   - every `aws_instance.world["<world>"]` with `must be replaced`;
+   - each Launcher function, the idle-stop function and their role policies with `will be updated in-place`, because they name the hosts' ids;
+   - `Plan: 3 to add, 6 to change, 3 to destroy.` with three worlds, two Launcher sites and the idle stop on.
+
+   Stop and report if the plan names anything else, such as a bucket or the network, or replaces only some of the hosts.
+4. **Apply** with that plan's digest. Each new host boots once, sets itself up and powers off.
+5. **Start each world.** Its first start sets the server up and restores the newest archive, so it can take longer than the Launcher waits ([launcher](launcher.md#a-worlds-first-start)). Check that it is the world from its last stop, and follow the [proof run](worlds.md#the-proof-run-for-a-world). The start's `start disk usage` line shows the percentage of the new disk.
+
+Keep both lines in `deployment.tfvars` afterwards. Removing `world_host_generation`, or pushing an older copy of the file, puts the generation back to 1 and replaces every host again.
+
+### If only the size was lowered
+
+The plan then shows each `aws_instance.world["<world>"]` with `will be updated in-place`, not `must be replaced`. Do not apply it. The apply is expected to fail, because [an EBS volume cannot shrink](https://docs.aws.amazon.com/ebs/latest/userguide/ebs-modify-volume.html). That is AWS's documented behaviour and has not been tried in this project.
+
+To recover, before or after a failed apply, raise `world_host_generation` by one, push the file and plan again. Go on from step 3 above.
+
+### Grow the disks
+
+**Grow a nearly full disk in place, and never replace its host to make room.** The last stop may have failed to store its archive, and then the disk holds the only copy of that play.
+
+1. Stop every world, because Deploy refuses to apply while one runs.
+2. Raise `world_root_volume_gib` in `deployment.tfvars` and push it with Craig's go-ahead. Leave `world_host_generation` as it is.
+3. Run the Deploy plan. Expect every `aws_instance.world["<world>"]` with `will be updated in-place`, and `0 to destroy`. Stop if a host shows `must be replaced`.
+4. Apply with the digest, then start each world and read its new `start disk usage` line. The percentage should fall.
+
+Step 4 is the proof that the space can be used. AWS grows only the volume, and nothing in this repository grows the filesystem on it. Ubuntu's cloud-init normally grows the root partition and its filesystem at boot, but that has not been tried here. If the percentage does not fall, [extend the filesystem](https://docs.aws.amazon.com/ebs/latest/userguide/recognize-expanded-volume-linux.html) in a [shell on the host](crafty.md#open-a-shell-on-the-host).
+
 ## Cost review
 
-The design's Oregon planning inputs remain estimates to revalidate in #7: `m7g.large` $0.0816/running hour, gp3 $0.08/GB-month, public IPv4 $0.005/hour, and an illustrative 10 GB average backup footprint. For a 730-hour month, each world host's 20 GiB root disk is about $1.60 whether or not the world is played, $4.80 for three worlds, and each running world adds its own compute and public IPv4 by the hour. The public IPv4 address bills only while a host runs: with compute, that adds $3.46–$8.66 for 40–100 running hours of one host. With the disks above, a month of 40–100 world-hours in all is approximately $8.26–$13.46, **before S3 storage/versions/requests, traffic, taxes, monitoring, and temporary recovery resources**. An Elastic IP would instead bill about $3.65 every month, running or not. The hostnames' Cloudflare DNS is on the free plan. Retained resources continue billing when EC2 is stopped. Long-lived current recovery points and noncurrent versions count toward S3 usage; actual storage can exceed the example.
+The design's Oregon planning inputs remain estimates to revalidate in #7: `m7g.large` $0.0816/running hour, gp3 $0.08/GB-month, public IPv4 $0.005/hour, and an illustrative 10 GB average backup footprint. For a 730-hour month, each world host's root disk at the default 20 GiB is about $1.60 whether or not the world is played, $4.80 for three worlds. Each GiB more or less changes that by $0.08 a host, $0.24 for three ([resize](#resize-the-world-hosts-root-disks)). On top of the disks, each running world adds its own compute and public IPv4 by the hour. The public IPv4 address bills only while a host runs: with compute, that adds $3.46–$8.66 for 40–100 running hours of one host. With the disks above, a month of 40–100 world-hours in all is approximately $8.26–$13.46, **before S3 storage/versions/requests, traffic, taxes, monitoring, and temporary recovery resources**. An Elastic IP would instead bill about $3.65 every month, running or not. The hostnames' Cloudflare DNS is on the free plan. Retained resources continue billing when EC2 is stopped. Long-lived current recovery points and noncurrent versions count toward S3 usage; actual storage can exceed the example.
 
 Reprice the exact region, instance/AMI, storage, public IPv4, AWS Budgets notification configuration, account allowances, and recovery test resources at deployment using [EC2 pricing](https://aws.amazon.com/ec2/pricing/on-demand/), [EBS pricing](https://aws.amazon.com/ebs/pricing/), [VPC pricing](https://aws.amazon.com/vpc/pricing/), and [S3 pricing](https://aws.amazon.com/s3/pricing/). Rates here are review inputs, not a bill forecast. The budget recipient remains a required private input; budget notifications can be delayed and do not cap spending.
 

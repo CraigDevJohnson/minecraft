@@ -14,6 +14,12 @@ backup_bucket_name        = "replace-with-reviewed-unique-private-backup-name"
 monthly_budget_usd        = 25
 budget_notification_email = "operator@example.invalid"
 
+# Optional: the size in GiB of every world host's root disk, and the number that
+# replaces every world host when it changes. A smaller disk needs both changed
+# together. See docs/operations/infrastructure.md before setting either.
+# world_root_volume_gib = 20
+# world_host_generation = 1
+
 # Optional: drain and stop an idle world host. See docs/operations/idle-stop.md before
 # enabling it. It parks DNS with the launcher's Cloudflare token SecureString. The
 # Deploy workflow builds the package and names it through package_dir, so its copy
