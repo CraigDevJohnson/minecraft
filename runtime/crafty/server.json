@@ -568,7 +568,8 @@
         "level-name": "creative",
         "gamemode": "creative",
         "force-gamemode": true,
-        "motd": "Creative"
+        "motd": "Creative",
+        "view-distance": 9
       },
       "mods": {
         "flan": true,

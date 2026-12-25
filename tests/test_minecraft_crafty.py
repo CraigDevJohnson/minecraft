@@ -4180,7 +4180,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(managed["config/worldedit/worldedit.properties"], b"use-in-creative=false\n")
         self.assertEqual(creative["jar"], "fabric-server-launch.jar")
         self.assertEqual(creative["server_properties"], {**base["server_properties"], "level-name": "creative", "gamemode": "creative",
-                                                         "force-gamemode": True, "motd": "Creative"})
+                                                         "force-gamemode": True, "motd": "Creative", "view-distance": 9})
         self.assertEqual(creative["crafty"], manifest["crafty"])
         # The mods named replace the defaults, and none leaves the base alone.
         only_flan = crafty.world_content(manifest, "creative", ["flan"])
