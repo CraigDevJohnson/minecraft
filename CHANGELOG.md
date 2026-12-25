@@ -23,6 +23,7 @@ Notable changes to the family's Minecraft worlds and the tooling around them, ne
 
 ### Changed
 
+- After the next Launcher deploy, Creative sends players 9 chunks of the world in each direction instead of 10. This is the first setting changed since starts began applying `server.json`, so it also proves that step on a live world (refs #140).
 - After the next Deploy, each world runs on a faster host, an `m9g.large` instead of an `m7g.large`. Nothing in the worlds changes. In local tests at each host's estimated speed, the stutters in the first minute after joining a freshly started world fell by about two thirds. Each running hour costs about 1.6 cents more ([host type](docs/operations/infrastructure.md#change-the-host-type)).
 - After the next Launcher deploy, only a world's operators can use WorldEdit. It ignores land claims, so until then any player in Creative can edit land someone else has claimed ([land claims](docs/operations/worlds.md#land-claims)).
 - After the next Launcher deploy, only the player who died can open or break a grave in Survival or Creative, for as long as it stands. By default, Universal Graves lets anyone do so after 15 minutes ([worlds](docs/operations/worlds.md#what-the-pinned-content-holds)).
