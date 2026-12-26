@@ -5,7 +5,7 @@
 *.swo
 *~
 
-# Local environment files and SSH private keys
+# Local environment files and private keys
 .env
 .env.*
 !.env.example
@@ -15,6 +15,10 @@ id_rsa
 id_dsa
 id_ecdsa
 id_ed25519
+*.pem
+*.key
+*.p12
+*.pfx
 
 # Local Terraform data and plans
 .terraform/

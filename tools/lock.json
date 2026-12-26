@@ -1,6 +1,15 @@
 {
   "schema_version": 1,
   "tools": {
+    "gitleaks": {
+      "version": "8.30.1",
+      "platforms": {
+        "darwin-amd64": {"url": "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_darwin_x64.tar.gz", "sha256": "dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709", "archive_kind": "tar.gz", "member": "gitleaks"},
+        "darwin-arm64": {"url": "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_darwin_arm64.tar.gz", "sha256": "b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5", "archive_kind": "tar.gz", "member": "gitleaks"},
+        "linux-amd64": {"url": "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz", "sha256": "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb", "archive_kind": "tar.gz", "member": "gitleaks"},
+        "linux-arm64": {"url": "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_arm64.tar.gz", "sha256": "e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080", "archive_kind": "tar.gz", "member": "gitleaks"}
+      }
+    },
     "shellcheck": {
       "version": "0.11.0",
       "platforms": {
@@ -28,6 +37,20 @@
         "linux-arm64": {"url": "https://github.com/go-task/task/releases/download/v3.53.1/task_linux_arm64.tar.gz", "sha256": "e3ad19101493a0112e1f22ae8ccc54bf03e533b1076a0ca1e6c782a09ad2e588", "archive_kind": "tar.gz", "member": "task"}
       }
     },
+    "tflint": {
+      "version": "0.66.0",
+      "ci_only": true,
+      "platforms": {
+        "linux-amd64": {"url": "https://github.com/terraform-linters/tflint/releases/download/v0.66.0/tflint_linux_amd64.zip", "sha256": "22be11cadc25cd02401e94c0ccc91aa63467debb8485c2a755d98f4c0a9d1e2e", "archive_kind": "zip", "member": "tflint"}
+      }
+    },
+    "tflint-ruleset-aws": {
+      "version": "0.50.0",
+      "ci_only": true,
+      "platforms": {
+        "linux-amd64": {"url": "https://github.com/terraform-linters/tflint-ruleset-aws/releases/download/v0.50.0/tflint-ruleset-aws_linux_amd64.zip", "sha256": "cdd433fdbc0929e7b9f9709dd9e72237fdfe1fc235674445c284b1e4b94a5c26", "archive_kind": "zip", "member": "tflint-ruleset-aws"}
+      }
+    },
     "tofu": {
       "version": "1.12.6",
       "platforms": {
@@ -35,6 +58,13 @@
         "darwin-arm64": {"url": "https://github.com/opentofu/opentofu/releases/download/v1.12.6/tofu_1.12.6_darwin_arm64.zip", "sha256": "e083ee43790ab9e19ad66d9933e24a7244a1412e1d5728f37999ae2163fdac95", "archive_kind": "zip", "member": "tofu"},
         "linux-amd64": {"url": "https://github.com/opentofu/opentofu/releases/download/v1.12.6/tofu_1.12.6_linux_amd64.zip", "sha256": "5dc43da4f750f33873dc25e94587128709e819e544b7be9016b255316153c3a8", "archive_kind": "zip", "member": "tofu"},
         "linux-arm64": {"url": "https://github.com/opentofu/opentofu/releases/download/v1.12.6/tofu_1.12.6_linux_arm64.zip", "sha256": "e573979ba68a17fe7b881752051a694a7efcd970e39521f6a25775197861ed4d", "archive_kind": "zip", "member": "tofu"}
+      }
+    },
+    "trivy": {
+      "version": "0.77.0",
+      "ci_only": true,
+      "platforms": {
+        "linux-amd64": {"url": "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz", "sha256": "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6", "archive_kind": "tar.gz", "member": "trivy"}
       }
     }
   }

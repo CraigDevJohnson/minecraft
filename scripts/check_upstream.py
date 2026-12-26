@@ -17,10 +17,13 @@ LOCKED = {
     "task": "go-task/task",
     "shellcheck": "koalaman/shellcheck",
     "shfmt": "mvdan/sh",
+    "gitleaks": "gitleaks/gitleaks",
+    "tflint": "terraform-linters/tflint",
+    "tflint-ruleset-aws": "terraform-linters/tflint-ruleset-aws",
+    "trivy": "aquasecurity/trivy",
 }
 WORKFLOW = {
     "actionlint": "rhysd/actionlint",
-    "gitleaks": "gitleaks/gitleaks",
     "zizmor": "zizmorcore/zizmor",
 }
 CRAFTY = "https://gitlab.com/api/v4/projects/crafty-controller%2Fcrafty-4/releases"
@@ -96,7 +99,7 @@ def pinned(name: str) -> Version:
     if not url.startswith(base):
         raise ValueError
     tag, asset = url.removeprefix(base).split("/")
-    # The zizmor archive omits its version. The other two downloads repeat the tag in the filename.
+    # The zizmor archive omits its version.
     start = "zizmor-" if name == "zizmor" else f"{name}_{tag}_"
     if not asset.startswith(start) or not asset.endswith(".tar.gz"):
         raise ReleaseError("the release tag and asset name disagree")

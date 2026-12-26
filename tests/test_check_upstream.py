@@ -18,7 +18,8 @@ import check_upstream
 WORKFLOW = ".github/workflows/security.yml"
 TOFU_RELEASES = "https://api.github.com/repos/opentofu/opentofu/releases"
 CRAFTY_RELEASES = "https://gitlab.com/api/v4/projects/crafty-controller%2Fcrafty-4/releases"
-TOOLS = ["tofu", "task", "shellcheck", "shfmt", "actionlint", "gitleaks", "zizmor", "crafty", "aws-cli", "govulncheck"]
+LOCKED = ["tofu", "task", "shellcheck", "shfmt", "gitleaks", "tflint", "tflint-ruleset-aws", "trivy"]
+TOOLS = [*LOCKED, "actionlint", "zizmor", "crafty", "aws-cli", "govulncheck"]
 MODULES = ["lambda/launcher/go.mod", "lambda/idlestop/go.mod"]
 
 
@@ -94,8 +95,8 @@ class UpstreamTests(unittest.TestCase):
             self.assertIn(f"OK {name} pinned 2.9.8, latest on this line 2.9.8", output)
         for name in MODULES:
             self.assertIn(f"OK {name} pinned go2.9.8, latest on this line 2.9.8", output)
-        self.assertEqual(len(set(self.calls)), 11)
-        self.assertEqual(len(self.calls), 11)
+        self.assertEqual(len(set(self.calls)), len(TOOLS) + 1)
+        self.assertEqual(len(self.calls), len(TOOLS) + 1)
 
     def test_all_outdated_by_numeric_patch_even_with_a_newer_minor(self):
         self.versions = ["2.10.0", "2.9.10", "2.9.9"]
@@ -177,24 +178,37 @@ class UpstreamTests(unittest.TestCase):
     def test_local_errors_leave_other_results_visible(self):
         workflow = self.root / WORKFLOW
         text = workflow.read_text().replace("actionlint_2.9.8_", "actionlint_1.2.3_")
-        workflow.write_text(text + text[text.index("          curl"):text.index("          printf")])
+        workflow.write_text(text + "          curl --output zizmor.tar.gz https://example.invalid/duplicate\n")
         (self.root / "lambda/launcher/go.mod").write_text("go 1.23.4\n")
         (self.root / "scripts/install_aws_cli.sh").write_text("version=bad\n")
         output = self.report(status=1)
         self.assertIn("ERROR actionlint the release tag and asset name disagree", output)
-        for name in ["gitleaks", "lambda/launcher/go.mod", "aws-cli"]:
+        for name in ["zizmor", "lambda/launcher/go.mod", "aws-cli"]:
             self.assertIn(f"ERROR {name} missing, ambiguous or malformed local pin", output)
         self.assertIn("OK lambda/idlestop", output)
 
     def test_only_active_workflow_downloads_supply_pins(self):
         workflow = self.root / WORKFLOW
-        old = "# https://github.com/gitleaks/gitleaks/releases/download/v0.1.0/old.tar.gz"
+        old = "# https://github.com/rhysd/actionlint/releases/download/v0.1.0/old.tar.gz"
         workflow.write_text(workflow.read_text() + "\n" + old + "\n")
         installer = self.root / "scripts/install_aws_cli.sh"
         installer.write_text('version="2.9.8"  # CLI pin\n')
         output = self.report("--tools-only")
-        self.assertIn("OK gitleaks pinned 2.9.8", output)
+        self.assertIn("OK actionlint pinned 2.9.8", output)
         self.assertIn("OK aws-cli pinned 2.9.8", output)
+
+    def test_the_lock_supplies_the_pin_of_every_locked_tool(self):
+        path = self.root / "tools/lock.json"
+        lock = json.loads(path.read_text())
+        self.assertEqual(sorted(lock["tools"]), sorted(LOCKED))
+        for tool in lock["tools"].values():
+            tool["version"] = "2.9.7"
+        path.write_text(json.dumps(lock))
+        (self.root / ".opentofu-version").write_text("2.9.7\n")
+        output = self.report("--tools-only", status=1)
+        for name in LOCKED:
+            self.assertIn(f"UPDATE {name} pinned 2.9.7, latest on this line 2.9.8", output)
+        self.assertEqual(output.count("UPDATE "), len(LOCKED))
 
     def test_an_aws_cli_major_outside_the_v2_feed_needs_review(self):
         (self.root / "scripts/install_aws_cli.sh").write_text("version=3.0.0\n")
