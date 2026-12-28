@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import io
 import json
@@ -132,15 +133,28 @@ def _download_and_install(tool: str, entry: dict[str, Any], destination: Path) -
     )
 
 
-def main() -> None:
+def main(arguments: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "tools",
+        nargs="*",
+        metavar="tool",
+        help="install only the named tools (default: every tool the lock does not mark ci_only)",
+    )
+    named = parser.parse_args(arguments).tools
     if sys.version_info < (3, 11):
         raise RuntimeError("Python 3.11 or newer is required")
     manifest = json.loads(LOCK_PATH.read_text(encoding="utf-8"))
     if manifest.get("schema_version") != 1 or not isinstance(manifest.get("tools"), dict):
         raise ValueError("unsupported tool lock manifest")
 
+    tools = manifest["tools"]
+    if unknown := [tool for tool in named if tool not in tools]:
+        raise ValueError(f"not in the tool lock: {', '.join(unknown)}")
+
     platform_key = _platform_key()
-    for tool, configuration in manifest["tools"].items():
+    for tool in named or [name for name in tools if not tools[name].get("ci_only")]:
+        configuration = tools[tool]
         try:
             entry = configuration["platforms"][platform_key]
             version = configuration["version"]

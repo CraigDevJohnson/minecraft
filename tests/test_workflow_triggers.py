@@ -1,4 +1,8 @@
+import os
 import re
+import subprocess
+import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -102,6 +106,13 @@ def oidc_requests(text):
     return requests
 
 
+def security_job(name):
+    job = re.search(rf"(?ms)^  {name}:\n(.*?)(?=^  \S|\Z)", (WORKFLOWS / "security.yml").read_text())
+    if not job:
+        raise AssertionError(f"Missing job in security.yml: {name}")
+    return job[1]
+
+
 class WorkflowTriggerTests(unittest.TestCase):
     def test_the_known_workflows_are_checked(self):
         names = {workflow.name for workflow in workflows()}
@@ -137,15 +148,72 @@ class WorkflowTriggerTests(unittest.TestCase):
                               ("go-toolchains", "python3 scripts/check_upstream.py --go-only"),
                               ("govulncheck", "scripts/scan_go.sh")]:
             with self.subTest(job=name):
-                job = re.search(rf"(?ms)^  {name}:\n(.*?)(?=^  \S|\Z)", security)
-                self.assertIsNotNone(job)
-                body = job[1]
+                body = security_job(name)
                 self.assertNotRegex(body, r"(?i)permissions:|github\.token|GH_TOKEN|GITHUB_TOKEN|secrets\.")
                 self.assertIn("persist-credentials: false", body)
                 self.assertIn("github.event_name == 'schedule'", body)
                 self.assertIn("github.event_name == 'workflow_dispatch'", body)
                 self.assertEqual("github.event_name == 'pull_request'" in body, name != "upstream-drift")
                 self.assertIn(command, body)
+
+    def test_the_secret_scan_reads_all_history_with_the_locked_gitleaks(self):
+        body = security_job("secrets")
+        self.assertIn("name: Secret scan\n", body)
+        self.assertNotRegex(body, r"(?m)^    if:")
+        self.assertIn("fetch-depth: 0\n", body)
+        self.assertIn("run: python3 scripts/bootstrap_tools.py gitleaks\n", body)
+        self.assertRegex(body, r"\.tools/bin/gitleaks git --redact .*--log-opts=\"--all --full-history\" \.\n")
+        self.assertRegex(body, r"\.tools/bin/gitleaks dir --redact .*\.\n")
+        self.assertNotIn("gitleaks/releases/download", (WORKFLOWS / "security.yml").read_text())
+
+    def report(self, tool, status=0):
+        step = textwrap.dedent(security_job(tool).rsplit("        run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            stand_in = root / ".tools/bin" / tool
+            stand_in.parent.mkdir(parents=True)
+            stand_in.write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "$TFLINT_PLUGIN_DIR $*" >>calls\nexit {status}\n')
+            stand_in.chmod(0o755)
+            done = subprocess.run(["bash", "-eo", "pipefail", "-c", step], cwd=root, env={"PATH": os.environ["PATH"]},
+                                  capture_output=True, timeout=30)
+            calls = (root / "calls").read_text().replace(str(root), "ROOT")
+        return done.returncode, [line.split() for line in calls.splitlines()]
+
+    def test_the_tofu_reports_run_on_pull_requests_only_and_need_no_credentials(self):
+        for name, title in [("tflint", "OpenTofu lint"), ("trivy", "OpenTofu configuration scan")]:
+            with self.subTest(job=name):
+                body = security_job(name)
+                self.assertIn(f"name: {title}\n", body)
+                self.assertIn("    if: github.event_name == 'pull_request'\n", body)
+                self.assertIn("persist-credentials: false", body)
+                self.assertNotRegex(body, r"(?i)permissions:|github\.token|GH_TOKEN|GITHUB_TOKEN|secrets\.|continue-on-error")
+                self.assertRegex(body, rf"run: python3 scripts/bootstrap_tools\.py {name}\b")
+
+    def test_the_lint_report_covers_both_roots_with_the_pinned_ruleset(self):
+        self.assertIn("bootstrap_tools.py tflint tflint-ruleset-aws\n", security_job("tflint"))
+        self.assertRegex((ROOT / ".tflint.hcl").read_text(), r'plugin "aws" \{\n  enabled = true\n\}')
+        code, calls = self.report("tflint")
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [["ROOT/.tools/bin", "--force", "--config", "ROOT/.tflint.hcl", "--chdir", root]
+                                 for root in ("infra", "infra/state-bootstrap")])
+
+    def test_the_configuration_report_covers_both_roots_once(self):
+        code, calls = self.report("trivy")
+        self.assertEqual(code, 0)
+        self.assertEqual([call[-1] for call in calls], ["infra", "infra/state-bootstrap"])
+        for call in calls:
+            self.assertEqual(call[0], "config")
+            self.assertIn("--exit-code 0", " ".join(call))
+            self.assertIn("--misconfig-scanners terraform", " ".join(call))
+            self.assertLessEqual({"--skip-check-update", "--skip-version-check", "--disable-telemetry"}, set(call))
+        # Trivy exits successfully with zero files if --skip-dirs excludes the scan root.
+        self.assertIn("--skip-dirs infra/state-bootstrap", " ".join(calls[0]))
+        self.assertNotIn("--skip-dirs", calls[1])
+
+    def test_a_tool_error_fails_its_report(self):
+        for tool in ("tflint", "trivy"):
+            with self.subTest(tool=tool):
+                self.assertNotEqual(self.report(tool, status=1)[0], 0)
 
     def test_the_parsers_catch_what_they_guard_against(self):
         self.assertEqual(triggers("on: [push, pull_request_target]\njobs:\n"), {"push", "pull_request_target"})

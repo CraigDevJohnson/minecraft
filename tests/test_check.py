@@ -88,6 +88,7 @@ class GoVersionTests(unittest.TestCase):
             for tool in (".tools/bin/tofu", ".tools/bin/shellcheck", ".tools/bin/shfmt", "bin/gofmt"):
                 (fixture / tool).write_text("#!/usr/bin/env bash\n")
                 (fixture / tool).chmod(0o755)
+            (fixture / ".tools/bin/gitleaks").symlink_to(ROOT / ".tools/bin/gitleaks")
             calls = fixture / "calls"
             (fixture / "bin/go").write_text(
                 '#!/usr/bin/env bash\nprintf "%s %s %s\\n" "${PWD##*/}" "$GOTOOLCHAIN" "$1" >>"$CALLS"\n'
@@ -120,6 +121,53 @@ class GoVersionTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("lambda/launcher/go.mod has no toolchain directive", result.stderr)
             self.assertEqual(calls.read_text().splitlines(), ["idlestop go1.25.9 vet", "idlestop go1.25.9 test"])
+
+
+class SecretScanTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        (self.root / "scripts").mkdir()
+        (self.root / ".tools/bin").mkdir(parents=True)
+        for name in ("Taskfile.yml", "scripts/check.sh"):
+            shutil.copy2(ROOT / name, self.root / name)
+        (self.root / ".tools/bin/gitleaks").symlink_to(ROOT / ".tools/bin/gitleaks")
+        for tool in ("tofu", "shellcheck", "shfmt"):
+            executable = self.root / ".tools/bin" / tool
+            executable.write_text("#!/bin/sh\ntouch continued\n")
+            executable.chmod(0o755)
+
+    def check(self) -> str:
+        result = subprocess.run(
+            [str(ROOT / ".tools/bin/task"), "check"], cwd=self.root,
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "continued").exists(), "another check ran after the secret scan")
+        return result.stdout + result.stderr
+
+    def test_secrets_stop_the_check_without_exposing_their_values(self) -> None:
+        # Python folds literal concatenation into a scannable key in the .pyc file.
+        key = "".join(("AKIA", "Q2W3E4R5T6Y7UIOP"))
+        body = "c3ludGhldGljdGVzdG1hdGVyaWFs" * 5
+        block = "-----BEGIN " + f"PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----"
+        for rule, content, value in (
+            ("aws-access-token", f"aws_access_key_id = {key}", key),
+            ("private-key", block, body),
+        ):
+            with self.subTest(rule=rule):
+                (self.root / "notes.txt").write_text(content + "\n")
+                output = self.check()
+                self.assertFalse(any(part in output for part in (value[:10], value[-10:])),
+                                 "the scan printed part of the synthetic secret")
+                self.assertIn("REDACTED", output)
+                self.assertIn(rule, output)
+                self.assertIn("notes.txt", output)
+
+    def test_a_missing_scanner_stops_the_check(self) -> None:
+        (self.root / ".tools/bin/gitleaks").unlink()
+        self.assertIn("missing project tool: gitleaks", self.check())
 
 
 if __name__ == "__main__":

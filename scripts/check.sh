@@ -40,8 +40,10 @@ python3 -c 'import sys; assert sys.version_info >= (3, 11), "Python 3.11 or newe
 
 case "$mode" in
 check)
+	require_tool gitleaks
 	require_tool shellcheck
 	require_tool shfmt
+	"$tools_dir/gitleaks" dir --redact --verbose --no-banner "$root_dir"
 	for script in "$root_dir"/scripts/*.sh "$root_dir"/scripts/*.sh.tftpl; do
 		[[ -f "$script" ]] || continue
 		bash -n "$script"
