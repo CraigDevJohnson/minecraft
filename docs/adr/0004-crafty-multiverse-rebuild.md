@@ -54,4 +54,4 @@ A loader change can make a world unreadable by the previous version. Weekly rete
 
 The adapter copies the archive and checksum within S3 to `instances/<world>/crafty/keep/` under the same filenames. A copy failure blocks the upgrade. Pruning and automatic recovery consider only top-level archives. A host that finds only kept objects refuses to start a fresh world. An explicit restore still checks the SHA-256 before swapping folders.
 
-Each extra pair incurs copy requests and storage until the [maintainer releases it](../operations/worlds.md#keep-a-rollback-point-before-a-loader-upgrade). The bucket's existing noncurrent version policy still applies after deletion.
+Each extra pair incurs copy requests and storage until someone [releases it](../operations/worlds.md#keep-a-rollback-point-before-a-loader-upgrade). A Member with Minecraft Admin or an operator asks the Launcher, which requires a newer complete archive first ([ADR 0011](0011-minecraft-admin-keeps-players-and-archives.md#amendment-for-releases-2026-12-27)). The maintainer can also delete the pair in the S3 console. The bucket's existing noncurrent version policy still applies after deletion.
