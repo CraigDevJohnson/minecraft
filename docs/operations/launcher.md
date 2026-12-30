@@ -12,11 +12,12 @@ A ready world can report `idle_stop_at`, an RFC 3339 estimate of when the [idle 
 
 The field is absent when someone is playing, the record belongs to another launch, a drain is active or blocked, or the setting is absent, or the timestamp is missing or invalid. If set, `IDLE_MINUTES` must be a whole number from 10 to 240. A repeated Start on a ready world preserves its estimate. A player joining clears the estimate on the next status check, even before the idle stop updates its record. No player name or count is included.
 
-`POST /server/start`, `POST /server/stop` and `POST /server/restore` take the world in their body, `{"world": "creative"}`, beside their own fields. No body, or no `world`, means the first world. A world the pinned content does not have answers `409` with `unknown_world`, and a body that is not JSON answers `400` with `bad_request`.
+`POST /server/start`, `POST /server/stop`, `POST /server/restore` and `POST /server/archives/release` take an optional `world` in their JSON body. Omitting `world` selects the first world. Start and stop also accept an empty body. Restore and release require an `archive`. An unknown world returns `409 unknown_world` and invalid JSON returns `400 bad_request`.
 
 - `POST /server/start` starts a `stopped` or `failed` world and answers that world's status, `202` when it started something and `200` when nothing changed.
 - `POST /server/stop` stops a `ready` world the same way: `202` with `stopping` when the stop began, `200` unchanged when the host is already off or a stop is under way, and `409` with a reason when it is refused: `starting` while a start is under way, `players_online` with the count, or `players_unknown` when the game does not answer, or when a failed restore's record stands (below). A body with `"force": true` stops over the last two, and only an operator may send it: from a site's role it answers `403` with `forbidden`.
 - `GET /server/archives?world=creative` lists that world's ordinary and kept archives ([below](#archives)).
+- `POST /server/archives/release` with `{"world": "creative", "archive": "keep/20261213T110000Z.tar.gz"}` deletes that kept archive and its checksum ([below](#release-a-kept-archive)).
 - `GET /server/restore?world=creative` returns the [latest restore receipt](#check-a-world-before-a-restore). Add `&check=1` for eligibility.
 - `POST /server/restore` with `{"world": "creative", "archive": "20261016T031500Z.tar.gz"}` restores that archive and starts the game. It returns `202 starting` when accepted, `400 bad_request` for an invalid name, or `409 not_stopped` with the state when the world is in use. See [how a restore runs](#how-a-restore-runs) for the backup checks.
 - `GET /server/allowlist` lists the family's one allowlist, and `POST /server/allowlist` with `{operation, edition, name}` adds or removes one player on it ([below](#allowlist-changes)). Neither takes a world.
@@ -38,7 +39,7 @@ A world's connection is its own hostname, `<world>.<the public hostname>`, for J
 | `failed` | A start or restore of this function failed, or has not finished after 15 or 45 minutes. Start is offered again, and on a running host it retries only the game. A restore that failed once its follow-up saw this run of the host reads `failed` even while a game started by hand answers (a restore of a stopped server that failed before its follow-up saw the host running, as when AWS could not be read, follows the usual rules; a restore of a running host is tied to that run from its request): Start then reads that game `ready`, while an unforced stop answers `players_unknown` and a restore `not_stopped` until a start or a forced stop replaces the record. |
 | `unknown` | AWS could not be read. `last_known` is the last state this warm function answered, when it has one. |
 
-The Member named in `X-Lobby-Member` is logged with every start, stop, restore and allowlist request that carries one, beside the world; the workflow sends none, and neither does Minecraft Admin. The mods and operators routes read no such header: a switch is logged as its world, mod and new setting only, and an operator change as its world, edition, operation and result.
+The Launcher logs the Member in `X-Lobby-Member` when a start, stop, restore, release or allowlist request includes it. A release also logs the world and archive name. Server control sends no Member header. The mods and operators routes ignore the header. The logs record the world, mod and new setting for a switch, or the world, edition, operation and result for an operator change.
 
 ## How a start runs
 
@@ -165,6 +166,31 @@ The Launcher matches each archive with its `.tar.gz.sha256` file across all page
 Each entry also has `size` in bytes and `modified`, the time S3 stored that object in UTC. The listing omits checksum files. [Pruning](../adr/0004-crafty-multiverse-rebuild.md#weekly-recovery-points) normally leaves up to 18 ordinary recovery points per world. Incomplete uploads and failed cleanups can leave extras. No `world` means the first world. An unknown world returns `409` with `unknown_world`. A failed S3 listing returns `502` with `archives_unconfirmed`.
 
 The function lists the bucket with `s3:ListBucket` on those prefixes only, which its role and the launcher boundary allow ([deploy](#deploy)); it never reads an archive. The bucket comes from `BACKUP_BUCKET`, OpenTofu's `backup_bucket_name`.
+
+### Release a kept archive
+
+`POST /server/archives/release` deletes one kept archive, then its `.sha256` file. A site's role and an operator may both call it ([ADR 0011](../adr/0011-minecraft-admin-keeps-players-and-archives.md#amendment-for-releases-2026-12-27)). The [worlds runbook](worlds.md#keep-a-rollback-point-before-a-loader-upgrade) says when to release a copy and how to bring one back.
+
+The Launcher checks the whole archive listing, including entries beyond the 50 shown. All of these conditions must hold.
+
+- The world must have an ordinary archive with its `.sha256` file. The timestamp in its name must be later than the kept copy's timestamp.
+- If the world's last accepted restore was of this copy, that ordinary archive must also be later than the time the restore was accepted. This applies whatever the restore's outcome was.
+- The world must not be restoring this copy now.
+
+| Answer | When |
+| --- | --- |
+| `200` with `{"world": "creative", "released": "keep/20261213T110000Z.tar.gz"}` | Both files are deleted. If only the checksum remains after a failed delete, a retry removes just that file. |
+| `400 bad_request` | The body is unreadable or larger than 1 KiB, or `archive` isn't `keep/<timestamp>.tar.gz`. |
+| `404 archive_not_found` | Neither file is under that world's `keep/` prefix. |
+| `409 unknown_world` | The pinned content has no such world. |
+| `409 no_newer_archive` | The world has no ordinary archive that meets the checks above. |
+| `409 restore_in_progress` | The world is restoring this copy. |
+| `502 archives_unconfirmed` | The Launcher couldn't read the whole list of archives. |
+| `502 release_unconfirmed` | The Launcher couldn't read the world's record or a delete failed. Send the same request again to finish. |
+
+Avoid restoring and releasing the same copy at once. The Launcher reads the world's record after listing S3. A restore accepted between that read and the delete can lose access to the copy before the host downloads it.
+
+The Launcher uses `s3:DeleteObject` without a version ID. Its role and boundary limit this action to `instances/<world>/crafty/keep/*`. Neither grants `s3:DeleteObjectVersion`. [Update the boundary](cloud-controls.md#one-time-setup) with `ReleaseKeptArchives` before Deploy. [#187](https://github.com/CraigDevJohnson/minecraft/issues/187) tracks both steps and the first live release.
 
 ## Family goals
 

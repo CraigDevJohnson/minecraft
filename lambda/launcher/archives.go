@@ -21,6 +21,9 @@ var (
 	ErrArchiveNotFound     = errors.New("archive not found")
 	ErrArchiveIncomplete   = errors.New("archive has no checksum")
 	ErrArchivesUnconfirmed = errors.New("could not confirm the archives")
+	ErrBadReleaseRequest   = errors.New("bad release request")
+	ErrNoNewerArchive      = errors.New("no newer ordinary archive")
+	ErrRestoreInProgress   = errors.New("the archive is being restored")
 )
 
 // ArchiveList is the answer to GET /server/archives: one world's archives in the backup bucket, regular before kept.
@@ -120,4 +123,75 @@ func (w *Worlds) Archives(ctx context.Context, world string) (ArchiveList, error
 		return -1
 	})
 	return ArchiveList{World: world, Archives: archives[:min(len(archives), maxArchives)]}, nil
+}
+
+// Release removes one kept archive and its checksum. A retry after a partial release removes only what remains.
+func (w *Worlds) Release(ctx context.Context, world, archive string) error {
+	keptAt, ok := archiveStamp(archive)
+	if !ok || !strings.HasPrefix(archive, "keep/") {
+		return ErrBadReleaseRequest
+	}
+	launcher, ok := w.Launchers[world]
+	if !ok {
+		return ErrUnknownWorld
+	}
+	pairs, err := w.listArchives(ctx, launcher.restoreKey(""), "")
+	if err != nil {
+		return err
+	}
+	kept, ok := pairs[archive]
+	if !ok {
+		return ErrArchiveNotFound
+	}
+	if err := launcher.checkReleaseAfterListing(ctx, archive, keptAt, pairs); err != nil {
+		return err
+	}
+
+	key := launcher.restoreKey(archive)
+	var keys []string
+	if kept.archive.Name != "" {
+		keys = append(keys, key)
+	}
+	if kept.checksum {
+		keys = append(keys, key+".sha256")
+	}
+	for _, key := range keys {
+		if _, err := w.S3.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(w.BackupBucket), Key: aws.String(key)}); err != nil {
+			return fmt.Errorf("delete a kept object: %w", err)
+		}
+	}
+	return nil
+}
+
+func (l *Launcher) checkReleaseAfterListing(ctx context.Context, archive string, cutoff time.Time, pairs map[string]archivePair) error {
+	session, err := l.loadSession(ctx)
+	if err != nil {
+		return err
+	}
+	if session.Phase == Restoring && session.RestoreKey == l.restoreKey(archive) {
+		return ErrRestoreInProgress
+	}
+	receipt, err := l.validatedReceipt(session)
+	if err != nil {
+		return err
+	}
+	if receipt != nil && receipt.Archive == archive {
+		accepted, err := time.Parse(time.RFC3339Nano, receipt.AcceptedAt)
+		if err != nil {
+			return err
+		}
+		if accepted.After(cutoff) {
+			cutoff = accepted
+		}
+	}
+	for name, pair := range pairs {
+		// S3 listings cannot confirm a legacy archive's metadata checksum.
+		if pair.archive.Kept || !pair.checksum || pair.check() != nil {
+			continue
+		}
+		if stamp, ok := archiveStamp(name); ok && stamp.After(cutoff) {
+			return nil
+		}
+	}
+	return ErrNoNewerArchive
 }

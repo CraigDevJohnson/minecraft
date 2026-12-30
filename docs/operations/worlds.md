@@ -143,9 +143,28 @@ A new loader can upgrade the world in place on its first start. Once the Launche
 3. Check the start log for `kept_archive`. If the host result is still pending, run **Server control** with `status` for the same world. In S3, confirm that the archive and its `.sha256` file are both under that world's `keep/` prefix.
 4. If the first start times out after installing the loader, a retry uses the new jar and prints no new key. Check `keep/` for the pair with the timestamp of the stop or restore before the upgrade. Run the [world checks](#the-proof-run-for-a-world) before releasing the copy.
 
-**To roll back**, stop the worlds and deploy the previous compatible pins with a Launcher that supports kept archives. [Restore the affected world](crafty.md#recover-from-an-archive) through **Server control**. Pass the name with its prefix, for example `keep/20261213T110000Z.tar.gz`. Dropping `keep/` selects the ordinary archive, which may have expired. The hub's Backups panel lists ordinary archives only.
+**To roll back**, stop the worlds and deploy the previous compatible pins with a Launcher that supports kept archives. [Restore the affected world](crafty.md#recover-from-an-archive) through **Server control**. Pass the name with its prefix, for example `keep/20261213T110000Z.tar.gz`. Dropping `keep/` selects the ordinary archive, which may have expired. The hub's Backups panel can't restore a kept copy.
 
-**To release a copy**, first confirm that the upgraded world works and has a new verified stop archive. Sign in to the workloads account as **WorkloadsAdmin**. In the S3 console, open the backup bucket and check the world and timestamp under `instances/<world>/crafty/keep/`. Select just the matching archive and its `.sha256` file, then choose **Delete**. Leave the regular archives and older object versions alone. Until release, the pair adds storage and stays outside [automatic pruning](../adr/0004-crafty-multiverse-rebuild.md#pre-upgrade-archives).
+**To release a copy**, confirm that the family has played on the upgraded world and that it works. Stop the world and verify the new archive and checksum. Then choose one of these options.
+
+- Once [The Lobby #472](https://github.com/CraigDevJohnson/the-lobby/issues/472) ships, select the kept copy on Minecraft Admin's **Backups** panel and confirm the release.
+- In [Server control](cloud-controls.md#the-server-control-workflow), choose `release`, select the world and enter the full kept name, such as `keep/20261213T110000Z.tar.gz`.
+
+The Launcher [checks that the world has a newer complete archive](launcher.md#release-a-kept-archive), then deletes the copy and its `.sha256` file. This works once the live steps in [#187](https://github.com/CraigDevJohnson/minecraft/issues/187) are done.
+
+If the Launcher is unavailable, use the S3 console only after checking the [release conditions](launcher.md#release-a-kept-archive) yourself. Never bypass a refusal. Check that no restore is in progress and that a newer ordinary pair exists after any restore of this copy. If you can't confirm those checks, keep the copy.
+
+Sign in as **WorkloadsAdmin**. Open the backup bucket with **List versions** off. Under `instances/<world>/crafty/keep/`, select only the matching archive and its `.sha256` file and choose **Delete**. Leave ordinary archives and older versions alone.
+
+Until release, the pair adds storage and stays outside [automatic pruning](../adr/0004-crafty-multiverse-rebuild.md#pre-upgrade-archives).
+
+**To bring a released copy back**, act within 14 days. After that, S3 removes both files for good. A release hides each file behind a [delete marker](https://docs.aws.amazon.com/AmazonS3/latest/userguide/ManagingDelMarkers.html), and removing the markers shows the files again.
+
+1. Sign in to the workloads account as **WorkloadsAdmin**. In the S3 console, open the backup bucket and go to `instances/<world>/crafty/keep/`.
+2. Turn on **List versions**.
+3. Find the archive and its `.sha256` file. For each key, select only the **Delete marker** created by the release. Selecting a data version permanently deletes that version.
+4. Choose **Delete**, enter `permanently delete`, and choose **Delete objects**.
+5. Turn off **List versions** and confirm that both files are back. If another delete marker still hides either file, repeat for that marker. A restore needs both files.
 
 ## Add a mod
 

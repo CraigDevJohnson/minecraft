@@ -175,6 +175,21 @@ class OperatorRoleExampleTests(unittest.TestCase):
                        "readings/other.json", "readings/20261221T010000Z.json.sha256"):
             self.assertFalse(covers(reads[0], "s3:GetObject", prefix + suffix), suffix)
 
+    def test_launcher_boundary_deletes_only_kept_archives_in_its_account(self):
+        boundary = statements("launcher-boundary")
+        deletes = [s for s in boundary if s["Effect"] == "Allow" and any(covers(s, a) for a in (
+            "s3:DeleteObject", "s3:DeleteObjectVersion"))]
+        self.assertEqual([as_list(s["Action"]) for s in deletes], [["s3:DeleteObject"]])
+        self.assertEqual(deletes[0]["Resource"], "arn:aws:s3:::example-prefix-*/instances/*/crafty/keep/*")
+        self.assertEqual(deletes[0]["Condition"], {"StringEquals": {"s3:ResourceAccount": ACCOUNT}})
+        prefix = "arn:aws:s3:::example-prefix-backups/instances/survival/"
+        for name in ("20261221T010000Z.tar.gz", "20261221T010000Z.tar.gz.sha256"):
+            self.assertTrue(covers(deletes[0], "s3:DeleteObject", prefix + "crafty/keep/" + name))
+            self.assertFalse(covers(deletes[0], "s3:DeleteObject", prefix + "crafty/" + name))
+        for other in (prefix + "readings/20261221T010000Z.json", "arn:aws:s3:::example-prefix-backups/inputs/keep/x",
+                      "arn:aws:s3:::other-backups/instances/survival/crafty/keep/20261221T010000Z.tar.gz"):
+            self.assertFalse(covers(deletes[0], "s3:DeleteObject", other), other)
+
     def test_boundary_bucket_access_stays_in_the_deployment_account(self):
         bucket_statements = [s for s in self.boundary if any(a.startswith("s3:") for a in as_list(s["Action"]))]
         self.assertGreaterEqual(len(bucket_statements), 2)

@@ -5,18 +5,20 @@
 #        launcher_call.sh restore --archive NAME [--world ID]
 #        launcher_call.sh archives --world ID
 #        launcher_call.sh drill --world ID
+#        launcher_call.sh release --world ID --archive keep/NAME
 #        launcher_call.sh mods
 #        launcher_call.sh mods-save|mods-preview --world ID --file PATH
 #        launcher_call.sh mods-apply --world ID --file PATH --confirm
 #        launcher_call.sh mod-on|mod-off --world ID --mod ID
 #        launcher_call.sh allowlist-add|allowlist-remove --edition java|bedrock --player NAME
 #
-# Each world has its own host. The archives and drill actions require --world.
+# Each world has its own host. The archives, drill and release actions require --world.
 # Without it, status lists every world and start, stop and restore use the first.
 # A mod switch applies at the next start. The allowlist covers every world.
 #
 # A restore takes 20261016T031500Z.tar.gz or keep/20261016T031500Z.tar.gz.
 # An S3 key or URI requires --world matching the world in the key.
+# A release takes keep/20261016T031500Z.tar.gz only.
 #
 # LAUNCHER_URL names the Function URL. Credentials come from the environment
 # (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN) or, when they
@@ -25,7 +27,7 @@
 set -euo pipefail
 
 usage() {
-	printf 'usage: %s status [--world ID] | start [--world ID] | stop [--world ID] [--force] | restore --archive NAME [--world ID] | archives --world ID | drill --world ID | mods | mods-save|mods-preview --world ID --file PATH | mods-apply --world ID --file PATH --confirm | mod-on|mod-off --world ID --mod ID | allowlist-add|allowlist-remove --edition java|bedrock --player NAME\n' "${0##*/}" >&2
+	printf 'usage: %s status [--world ID] | start [--world ID] | stop [--world ID] [--force] | restore --archive NAME [--world ID] | archives --world ID | drill --world ID | release --world ID --archive keep/NAME | mods | mods-save|mods-preview --world ID --file PATH | mods-apply --world ID --file PATH --confirm | mod-on|mod-off --world ID --mod ID | allowlist-add|allowlist-remove --edition java|bedrock --player NAME\n' "${0##*/}" >&2
 	exit 2
 }
 
@@ -38,6 +40,13 @@ mods-save | mods-preview | mods-apply) profile_action=true ;;
 archives | drill)
 	if [[ $# != 2 || "$1" != --world || -z "$2" || "$2" == none ]]; then
 		printf '%s requires exactly one --world ID. Select a world.\n' "$action" >&2
+		exit 2
+	fi
+	;;
+release)
+	if [[ $# != 4 || "$1" != --world || -z "$2" || "$2" == none || "$3" != --archive ||
+		! "$4" =~ ^keep/[0-9]{8}T[0-9]{6}Z\.tar\.gz$ ]]; then
+		printf 'release requires --world ID --archive keep/NAME. Select a world and a kept archive.\n' >&2
 		exit 2
 	fi
 	;;
@@ -432,6 +441,32 @@ check_archive_error() {
 	esac
 }
 
+release() {
+	local body code
+	body="$(object world "$world" archive "$archive")" || fail "Could not prepare the release request."
+	backup_request POST /server/archives/release "$body"
+	if [[ "$status" == 200 ]] && printf '%s' "$answer" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    confirmed = data["world"] == sys.argv[1] and data["released"] == sys.argv[2] and "code" not in data
+except (KeyError, TypeError, ValueError, RecursionError):
+    confirmed = False
+sys.exit(0 if confirmed else 1)' "$world" "$archive"; then
+		printf 'Released: %s\n' "$archive"
+		return 0
+	fi
+	code="$(field code)"
+	check_archive_error "$code"
+	case "$status:$code" in
+	400:bad_request) fail "Release refused. Enter a kept archive name, such as keep/20261016T031500Z.tar.gz." ;;
+	409:unknown_world) fail "Release refused. The launcher does not know this world." ;;
+	409:no_newer_archive) fail "Release refused. The world needs a newer ordinary archive first. The next normal stop makes one." ;;
+	409:restore_in_progress) fail "Release refused. This archive is being restored. Try again when the restore ends." ;;
+	*) fail "The release was not confirmed. Repeat the same release with the same world and archive." ;;
+	esac
+}
+
 drill() {
 	local started ready stopped body state code overall=$deadline
 	backup_request GET "$server"
@@ -479,10 +514,12 @@ case "$action" in
 mods-save | mods-preview | mods-apply)
 	python3 "$script_dir/mod_profiles.py" "$action" "$world" "$file" "$credentials" "$region" "$confirm" <<<"$validated_profile_snapshot"
 	;;
-archives | drill)
+archives | drill | release)
 	readonly workflow_minutes=90 setup_and_reporting_minutes=5
 	deadline=$((SECONDS + (workflow_minutes - setup_and_reporting_minutes) * 60))
-	printf 'World: %s\n' "$world"
+	if [[ "$action" != release ]]; then
+		printf 'World: %s\n' "$world"
+	fi
 	"$action"
 	;;
 status)

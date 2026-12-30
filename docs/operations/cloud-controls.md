@@ -5,8 +5,8 @@ Nothing about operating the family's worlds runs on a workstation ([ADR 0006](..
 | Entry point | What it does | Who |
 | --- | --- | --- |
 | The `/minecraft` page in The Lobby | each world's status, Start and Stop; on Minecraft Admin, the mods switches, the allowlist, each world's archives with a restore, and each world's operators | Members with the `minecraft` grant; the switches, the allowlist, the archives and the operators on Minecraft Admin need `minecraft-admin` |
-| The **Server control** workflow (GitHub Actions) | status, start, stop (forced if asked), list archives, restore an archive, run a restore drill, list and switch mods, allowlist add or remove | Craig: the job runs only for runs his own account started, through the `server` environment |
-| `task server:status`, `server:start`, `server:stop`, `server:archives`, `server:restore`, `server:drill`, `server:mods`, `server:mod-on`, `server:mod-off`, `server:allowlist` | The same requests from any terminal | Anyone with an AWS profile that may invoke the launcher (`workloads-admin` may) |
+| The **Server control** workflow (GitHub Actions) | status, start, stop (forced if asked), list archives, restore an archive, run a restore drill, release a kept archive, list and switch mods, allowlist add or remove | Craig: the job runs only for runs his own account started, through the `server` environment |
+| `task server:status`, `server:start`, `server:stop`, `server:archives`, `server:restore`, `server:drill`, `server:mods`, `server:mod-on`, `server:mod-off`, `server:allowlist` | Server control requests except release, which uses the script below | Anyone with an AWS profile that may invoke the launcher (`workloads-admin` may) |
 | `task server:mods-save`, `server:mods-preview`, `server:mods-apply` | [Save and reapply a world's mod settings](#save-and-reapply-a-worlds-mod-settings) using a local file | An operator with the same Launcher access |
 
 Each entry point sends SigV4-signed requests to the launcher's Function URL. The launcher does the work in AWS with the same host adapter actions the workstation runbook used. It reads who signed each request: a site's role may do everything but force a stop, which answers it `403` with `forbidden`. The Lobby's Minecraft Admin page, shown only to Members with `minecraft-admin`, lists and changes the allowlist, lists each world's archives and restores one, and makes players operators of a world ([ADR 0011](../adr/0011-minecraft-admin-keeps-players-and-archives.md)).
@@ -70,14 +70,16 @@ Open the repository's **Actions** tab (or the GitHub mobile app), choose **Serve
 
 | Input | Values |
 | --- | --- |
-| `action` | `status`, `start`, `stop`, `archives`, `restore`, `drill`, `mods`, `mod-on`, `mod-off`, `allowlist-add`, `allowlist-remove` |
-| `world` | `none`, `survival`, `creative` or `adventure`. With `none`, `status` lists every world and `start`, `stop` and `restore` act on the first world. `archives`, `drill`, `mod-on` and `mod-off` require an explicit world. `mods` and the allowlist actions take none. |
+| `action` | `status`, `start`, `stop`, `archives`, `restore`, `drill`, `release`, `mods`, `mod-on`, `mod-off`, `allowlist-add`, `allowlist-remove` |
+| `world` | `none`, `survival`, `creative` or `adventure`. With `none`, `status` lists every world and `start`, `stop` and `restore` act on the first world. `archives`, `drill`, `release`, `mod-on` and `mod-off` require an explicit world. `mods` and the allowlist actions take none. |
 | `nobody_playing` | For `stop`. Unticked, the stop is refused while anyone is online or while the game does not answer and the count is unknown. Ticked, the stop goes ahead (the launcher's `force`). |
 | `mod` | For `mod-on` and `mod-off`: the mod's id as `mods` lists it, such as `worldedit`. The switch applies at that world's next start. |
-| `archive` | For `restore`, enter the [archive name](crafty.md#recover-from-an-archive), such as `20261016T031500Z.tar.gz` or `keep/20261213T110000Z.tar.gz`. A full S3 key or URI requires an explicit matching `world`. |
+| `archive` | For `restore`, enter the [archive name](crafty.md#recover-from-an-archive), such as `20261016T031500Z.tar.gz` or `keep/20261213T110000Z.tar.gz`. A full S3 key or URI requires an explicit matching `world`. For `release`, enter the `keep/` name only. |
 | `edition`, `player` | For the allowlist actions: `java` with the account name, or `bedrock` with the gamertag. One change covers every world, running or not. |
 
 Use `archives` to list archive names and sizes in bytes without starting the host. A [restore drill](crafty.md#restore-drill) replaces a stopped world from its newest ordinary archive, waits for `ready`, then stops the world without force. The summary names the archive and reports seconds from the restore request to `ready`, from `ready` to `stopped`, and in total. The drill waits up to 60 minutes for the restore and up to 80 minutes for the stop. Both phases share an 85-minute limit inside the 90-minute job. If the drill fails, check `status` before you retry.
+
+Use `release` to delete a [kept copy](worlds.md#keep-a-rollback-point-before-a-loader-upgrade) that the world no longer needs. It doesn't start the host. The summary shows the released name, or says why the Launcher [refused](launcher.md#release-a-kept-archive). If it says that the release was not confirmed, run it again with the same inputs.
 
 For `start` and `stop` the workflow polls that world's status every ten seconds and ends green when the world reads `ready` or `stopped`, red when it settles anywhere else (`failed`, `maintenance`, or a stop refused with `players_online`, `players_unknown` or `starting`). When the launcher changed nothing because someone else's start or stop is already under way, the run follows that one to the same end; when it changed nothing because the server is already there, the run is green at once; any other unchanged answer is red. A `restore` is followed the same way, through `starting` until the server reads `ready`, for up to an hour; it is red if the Launcher [cannot confirm the backup](launcher.md#how-a-restore-runs), the world is in use (`not_stopped`), or the restore fails. The launcher reads `ready` only once the archive is in place, so a game started by hand meanwhile keeps the run on `starting` and then ends it `failed`; in practice only a Member's Start landing within seconds of the restore's own failure, or of its request, can end it green on the old world ([rare overlaps](launcher.md#rare-overlaps)). A start of a world that has run before took about a minute on the family host; a world's first start on a new or replaced host sets the server up first and may end red on `failed` after the launcher's 15 minutes, and a second `start` carries on ([launcher](launcher.md#a-worlds-first-start)). A stop takes the drain's own time, and the run allows the launcher's 75-minute deadline. A second run for the same world waits for the first to finish rather than running beside it; runs for different worlds go side by side, because each world has its own host.
 
@@ -103,6 +105,12 @@ task server:allowlist OP=remove EDITION=bedrock PLAYER="Sample Player"
 ```
 
 They run [`scripts/launcher_call.sh`](../../scripts/launcher_call.sh), which the workflow runs too. The credentials reach curl through a private file, never its arguments. `server:status` prints the launcher's answer; `server:start`, `server:stop` and `server:restore` follow the server the way the workflow does and exit non-zero when it settles elsewhere; `server:mods`, `server:mod-on` and `server:mod-off` print the launcher's list of mods; `server:allowlist` prints the launcher's answer, `updated` or `unchanged` with the running worlds the change reached.
+
+To [release a kept copy](worlds.md#keep-a-rollback-point-before-a-loader-upgrade) from a terminal, use the same environment and call the script directly.
+
+```sh
+scripts/launcher_call.sh release --world creative --archive keep/20261213T110000Z.tar.gz
+```
 
 ### Save and reapply a world's mod settings
 
@@ -160,7 +168,7 @@ These are the IAM pieces aws-setup's `aws-design.md` keeps with an administrator
      --policy-document file:///tmp/launcher-boundary.json --set-as-default
    ```
 
-   This prints the new version with `"IsDefaultVersion": true`. (A managed policy keeps five versions; delete the oldest with `aws iam delete-policy-version` if a later change hits that limit.) The same command publishes each later version of the example, such as the one that adds `s3:ListBucket` on the backup bucket's `instances/` prefix for the archives list ([ADR 0011](../adr/0011-minecraft-admin-keeps-players-and-archives.md)).
+   This prints the new version with `"IsDefaultVersion": true`. (A managed policy keeps five versions; delete the oldest with `aws iam delete-policy-version` if a later change hits that limit.) The same command publishes each later version of the example, such as the one that adds `s3:ListBucket` on the backup bucket's `instances/` prefix for the archives list ([ADR 0011](../adr/0011-minecraft-admin-keeps-players-and-archives.md)), or the one that adds `s3:DeleteObject` on its `keep/` prefixes for a [release](launcher.md#release-a-kept-archive).
 
 2. **Let the Deploy workflow assume the operator role.** Add the GitHub statement to the role's existing trust policy without touching the SSO statement:
 

@@ -9,10 +9,10 @@ on:
       action:
         description: What to do
         type: choice
-        options: [status, start, stop, restore, archives, drill, mods, mod-on, mod-off, allowlist-add, allowlist-remove]
+        options: [status, start, stop, restore, archives, drill, release, mods, mod-on, mod-off, allowlist-add, allowlist-remove]
         default: status
       world:
-        description: Select a world for archives, drill, mod-on or mod-off. With none, status lists every world and start, stop and restore use the first world. The mods list and the allowlist actions take none
+        description: Select a world for archives, drill, release, mod-on or mod-off. With none, status lists every world and start, stop and restore use the first world. The mods list and the allowlist actions take none
         type: choice
         options: [none, survival, creative, adventure]
         default: none
@@ -21,7 +21,7 @@ on:
         type: boolean
         default: false
       archive:
-        description: For restore, select the world and enter 20261016T031500Z.tar.gz or keep/20261016T031500Z.tar.gz for a kept copy
+        description: For restore, select the world and enter 20261016T031500Z.tar.gz or keep/20261016T031500Z.tar.gz for a kept copy. For release, which deletes a kept copy, select the world and enter the keep/ name
         type: string
         default: ''
       mod:
@@ -131,6 +131,9 @@ jobs:
           archives | drill)
             args+=(--world "$WORLD")
             ;;
+          release)
+            args+=(--world "$WORLD" --archive "$ARCHIVE")
+            ;;
           mod-on | mod-off)
             args+=(--world "$WORLD" --mod "$MOD")
             ;;
@@ -141,7 +144,7 @@ jobs:
           {
             printf '### Server %s\n\n```text\n' "$ACTION"
             result=0
-            if [[ "$ACTION" == archives || "$ACTION" == drill ]]; then
+            if [[ "$ACTION" == archives || "$ACTION" == drill || "$ACTION" == release ]]; then
               exec 2>&1
             fi
             bash scripts/launcher_call.sh "${args[@]}" || result=$?

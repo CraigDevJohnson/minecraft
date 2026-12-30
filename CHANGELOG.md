@@ -6,6 +6,7 @@ Notable changes to the family's Minecraft worlds and the tooling around them, ne
 
 ### Added
 
+- After the [boundary update](docs/operations/launcher.md#release-a-kept-archive) and next Launcher deploy, Server control can release the archive kept before a loader upgrade. The Launcher refuses until the world has a newer complete archive. For 14 days the maintainer can [bring a released copy back](docs/operations/worlds.md#keep-a-rollback-point-before-a-loader-upgrade) (refs #186).
 - `task check` now catches secrets before a push and redacts the values. Pull requests get [TFLint and Trivy reports](docs/development.md#review-the-opentofu-reports) for both OpenTofu roots.
 - After both Launchers deploy, Minecraft Admin can check restore eligibility and show the latest restore receipt across visits. The [receipt](docs/operations/launcher.md#check-a-world-before-a-restore) includes the backup name, request time and last known outcome. It grants no access to the player controls.
 - After the next Launcher deploy and a Creative stop, a Creative goal can count blocks players place by hand. The host counts Ledger's placement records from a private copy, so purging old history never changes a score ([ADR 0013](docs/adr/0013-creative-hand-placements-from-ledger.md)).

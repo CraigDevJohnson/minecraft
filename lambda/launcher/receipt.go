@@ -48,8 +48,13 @@ func acceptedRestore(archive string, at time.Time) RestoreReceipt {
 }
 
 func validRestoreArchive(name string) bool {
+	_, ok := archiveStamp(name)
+	return ok
+}
+
+func archiveStamp(name string) (time.Time, bool) {
 	stamp, err := time.Parse(stampLayout+".tar.gz", strings.TrimPrefix(name, "keep/"))
-	return err == nil && stamp.Year() > 0 && archiveName.MatchString(name)
+	return stamp, err == nil && stamp.Year() > 0 && archiveName.MatchString(name)
 }
 
 // RestoreReport answers the world's last accepted restore and, with check, whether Restore would take one now. It

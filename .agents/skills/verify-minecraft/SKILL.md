@@ -65,8 +65,8 @@ three-step proof structure:
 
 1. Assert the change has NOT landed yet with `expect --control` (exits `0` only
    when every assertion fails; `UNEXPECTED PASS` fails).
-2. Perform the action (`request`, `invoke`, `invoke-idlestop`, `state`, `cli`,
-   followed by `wait --settled` for async lifecycle transitions).
+2. Perform the action (`request`, `invoke`, `launcher-call`, `invoke-idlestop`,
+   `state`, `cli`, followed by `wait --settled` for async lifecycle transitions).
 3. Assert the new state holds with `expect` (exits `0` only when all assertions
    pass).
 
@@ -125,19 +125,24 @@ before launching a new one.
   (`Online`, `ConnectionLost`, `absent`), adapter `command` mode, `game` fields,
   `ping` (`up`, `down`, `hang`, `bad-json`, `--players`), `archive`, `idle`,
   `dns`, or external service faults (`mojang`, `geyser`, `cloudflare`, `s3`,
-  including `s3 --fault reading-denied`).
+  including `s3 --fault reading-denied` and `s3 --fault checksum-delete-denied`).
 - `control-minecraft request METHOD PATH [...]` — Direct HTTP call to
   `launcher-local`.
 - `control-minecraft invoke METHOD PATH [--caller site|operator] [...]` —
   API Gateway v2 Function URL invocation against `launcher-lambda` (async
   tasks execute on `launcher-lambda-async`).
+- `control-minecraft launcher-call [--expect-exit N] [--expect-output TEXT] ACTION [...]` —
+  Run the real `scripts/launcher_call.sh` against `launcher-local`. A `curl`
+  placed first in its `PATH` accepts only a made-up Function URL and sends it to
+  `127.0.0.1`. The script inherits the search path for tools and uses synthetic
+  credentials.
 - `control-minecraft invoke-idlestop WORLD [...]` — Invoke `idlestop` for
   `survival`, `creative`, or `adventure`.
 - `control-minecraft wait --world WORLD [...]` — Poll until launcher/stand-in
   converges (`--status`, `--ec2`, `--dns`, `--application`, `--settled`).
 - `control-minecraft expect [--control] [...]` — Verify expected state (`--status-world`,
   `--ec2`, `--dns`, `--mod`, `--allowlist`, `--operator`, `--ping-mode`,
-  `--restored`, `--request-seen`).
+  `--restored`, `--object`, `--object-absent`, `--request-seen`).
 - `control-minecraft cli <check-pins|access|content> [...]` — Run repository
   offline helper checks (`check-pins` drives `scripts/check_pins.py` over TLS
   verified by the run CA against the local `PinsServer`; `content` and `access`
