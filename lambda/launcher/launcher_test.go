@@ -82,7 +82,7 @@ func (f *fakeEC2) describe() (ec2types.Instance, error) {
 		f.states = f.states[1:]
 	}
 	instance := ec2types.Instance{InstanceId: aws.String(f.host), State: &ec2types.InstanceState{Name: state}}
-	if state == ec2types.InstanceStateNameRunning || state == ec2types.InstanceStateNamePending {
+	if state == ec2types.InstanceStateNameRunning || state == ec2types.InstanceStateNamePending || state == ec2types.InstanceStateNameStopped {
 		instance.LaunchTime = aws.Time(f.launch)
 	}
 	if state == ec2types.InstanceStateNameRunning {
@@ -320,6 +320,13 @@ func TestStatusFollowsTheHost(t *testing.T) {
 	}
 }
 
+func (r *rig) warmAfterStop(t *testing.T) {
+	t.Helper()
+	r.setSession(t, Session{RequestedAt: now.Add(-time.Minute), LaunchTime: now.Add(-time.Hour), Phase: Stopped, DNS: "current"})
+	r.launcher.Warm(t.Context())
+	r.ssm.reads = nil
+}
+
 func TestStatusConfirmsTheRecordWhenItChangesDuringTheHostRead(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -340,6 +347,29 @@ func TestStatusConfirmsTheRecordWhenItChangesDuringTheHostRead(t *testing.T) {
 			name: "a stop still owes DNS parking", host: ec2types.InstanceStateNameStopped,
 			before: Session{RequestedAt: now, Phase: Stopping},
 			after:  Session{RequestedAt: now, Phase: Stopping, DNS: "pending"},
+			want:   Stopped, hidden: true,
+		},
+		{
+			name: "a ready game stopped before DNS parking", host: ec2types.InstanceStateNameStopped,
+			before: Session{RequestedAt: now, LaunchTime: now, Phase: Ready, DNS: "current"},
+			after:  Session{RequestedAt: now, LaunchTime: now, Phase: Stopping, DNS: "pending"},
+			want:   Stopped, hidden: true,
+		},
+		{
+			name: "a ready game stopped and parking failed", host: ec2types.InstanceStateNameStopped,
+			before: Session{RequestedAt: now, LaunchTime: now, Phase: Ready, DNS: "current"},
+			after:  Session{RequestedAt: now, LaunchTime: now, Phase: Stopped, DNS: "failed"},
+			want:   Stopped, hidden: true,
+		},
+		{
+			name: "the first stop of a manual start is waiting for parking", host: ec2types.InstanceStateNameStopped,
+			after: Session{RequestedAt: now, LaunchTime: now, Phase: Stopping, DNS: "pending"},
+			want:  Stopped, hidden: true,
+		},
+		{
+			name: "an earlier launch was parked but this one was not", host: ec2types.InstanceStateNameStopped,
+			before: Session{RequestedAt: now.Add(-time.Hour), LaunchTime: now.Add(-time.Hour), Phase: Stopped, DNS: "current"},
+			after:  Session{RequestedAt: now, LaunchTime: now, Phase: Stopped, DNS: "failed"},
 			want:   Stopped, hidden: true,
 		},
 		{
@@ -380,6 +410,7 @@ func TestStatusConfirmsTheRecordWhenItChangesDuringTheHostRead(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRig(tc.host, 0)
+			r.warmAfterStop(t)
 			r.ec2.err = tc.hostErr
 			r.gameUp = true
 			r.setSession(t, tc.before)
@@ -403,12 +434,22 @@ func TestStatusConfirmsTheRecordWhenItChangesDuringTheHostRead(t *testing.T) {
 			if !errors.Is(err, tc.hostErr) || status.State != tc.want || (status.Connection.Java == nil) != tc.hidden || (status.Connection.Bedrock == nil) != tc.hidden {
 				t.Fatalf("status %+v, err=%v", status, err)
 			}
+			if len(r.ssm.reads) != 2 {
+				t.Fatalf("missed the confirmation read: %v", r.ssm.reads)
+			}
+			r.ec2.onDescribe = nil
+			r.ssm.reads = nil
+			_, _ = r.launcher.Status(t.Context())
+			if len(r.ssm.reads) != 1 {
+				t.Fatalf("kept guessing after the record changed: %v", r.ssm.reads)
+			}
 		})
 	}
 }
 
 func TestStatusHidesTheAddressIfItCannotConfirmDNSParking(t *testing.T) {
 	r := newRig(ec2types.InstanceStateNameStopped, 0)
+	r.warmAfterStop(t)
 	r.setSession(t, Session{RequestedAt: now, Phase: Stopping})
 	unavailable := errors.New("cannot read the parking record")
 	r.ssm.onGet = func() error {
@@ -500,7 +541,7 @@ func TestWorldIdleStopTime(t *testing.T) {
 				}
 			}
 			check(tc.state, tc.want)
-			wantReads := []string{stateName, stateName, idleStateName}
+			wantReads := []string{stateName, idleStateName}
 			if describes != 1 || !slices.Equal(r.ssm.reads, wantReads) || tc.state == Ready && len(r.pinged) != 1 {
 				t.Fatalf("describes=%d parameter reads=%v pings=%d", describes, r.ssm.reads, len(r.pinged))
 			}

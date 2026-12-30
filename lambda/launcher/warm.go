@@ -26,8 +26,8 @@ func (l *Launcher) Warm(ctx context.Context) {
 		l.logWarm("ec2", err)
 	})
 	reads.Go(func() {
-		_, err := l.SSM.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(l.Config.StateParameter)},
-			func(o *ssm.Options) { o.Retryer = aws.NopRetryer{} })
+		session, err := l.loadSession(ctx, func(o *ssm.Options) { o.Retryer = aws.NopRetryer{} })
+		l.tryParallelStatus.Store(err == nil && session.parked())
 		l.logWarm("ssm", err)
 	})
 	reads.Wait()

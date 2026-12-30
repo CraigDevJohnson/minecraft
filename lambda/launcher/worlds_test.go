@@ -397,6 +397,12 @@ func TestAStatusReadsHostsAndRecordsTogether(t *testing.T) {
 	for path, reads := range map[string]int32{"/server": 3, "/server?world=survival": 2} {
 		t.Run(path, func(t *testing.T) {
 			w := newWorlds(t)
+			for _, r := range []*rig{w.survival, w.creative} {
+				r.setSession(t, Session{RequestedAt: now, LaunchTime: r.ec2.launch, Phase: Stopped, DNS: "current"})
+			}
+			log, _ := quiet()
+			server := &Server{Launcher: w.worlds, Log: log}
+			checkServer(t, server, reachable("survival", "Survival", Stopped), reachable("creative", "Creative", Stopped))
 			var under atomic.Int32
 			all := make(chan struct{})
 			meet := func() error {
@@ -412,8 +418,7 @@ func TestAStatusReadsHostsAndRecordsTogether(t *testing.T) {
 			}
 			w.survival.ec2.onDescribe = func() { _ = meet() }
 			w.survival.ssm.onGet, w.creative.ssm.onGet = meet, meet
-			log, _ := quiet()
-			if code, body := serve(t, &Server{Launcher: w.worlds, Log: log}, "GET", path); code != 200 || body["state"] != Stopped {
+			if code, body := serve(t, server, "GET", path); code != 200 || body["state"] != Stopped {
 				t.Fatalf("%d %v", code, body)
 			}
 			if under.Load() != reads {
@@ -432,12 +437,11 @@ func TestStatusReadFailuresKeepHostErrorPrecedenceAndHideUnconfirmedDNS(t *testi
 		dns          string
 		want         Status
 		err          error
-		reads        int
 	}{
-		{"host", noHost, nil, "current", addressed, noHost, 2},
-		{"host after a DNS failure", noHost, nil, "failed", hidden, noHost, 2},
-		{"record", nil, noRecord, "current", hidden, noRecord, 1},
-		{"both", noHost, noRecord, "current", hidden, noHost, 1},
+		{"host", noHost, nil, "current", addressed, noHost},
+		{"host after a DNS failure", noHost, nil, "failed", hidden, noHost},
+		{"record", nil, noRecord, "current", hidden, noRecord},
+		{"both", noHost, noRecord, "current", hidden, noHost},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newWorlds(t)
@@ -446,12 +450,12 @@ func TestStatusReadFailuresKeepHostErrorPrecedenceAndHideUnconfirmedDNS(t *testi
 			reads := 0
 			w.survival.ssm.onGet = func() error { reads++; return tc.record }
 			alone, aloneErr := w.worlds.Status(context.Background(), "survival")
-			if !reflect.DeepEqual(alone, tc.want) || !errors.Is(aloneErr, tc.err) || reads != tc.reads {
+			if !reflect.DeepEqual(alone, tc.want) || !errors.Is(aloneErr, tc.err) || reads != 1 {
 				t.Fatalf("alone: %+v err=%v after %d reads of the record", alone, aloneErr, reads)
 			}
 			reads = 0
 			together := w.worlds.Statuses(t.Context(), "")
-			if !reflect.DeepEqual(together[0].status, tc.want) || !errors.Is(together[0].err, tc.err) || reads != tc.reads {
+			if !reflect.DeepEqual(together[0].status, tc.want) || !errors.Is(together[0].err, tc.err) || reads != 1 {
 				t.Fatalf("together: %+v after %d reads of the record", together[0], reads)
 			}
 			if together[1].status.State != Stopped || together[1].err != nil {
