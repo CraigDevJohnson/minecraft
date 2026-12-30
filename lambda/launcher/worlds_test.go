@@ -4,16 +4,24 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/aws/smithy-go"
 )
 
 const (
@@ -41,9 +49,49 @@ func content(text string) fstest.MapFS {
 	return fstest.MapFS{"server.json": &fstest.MapFile{Data: []byte(text)}}
 }
 
+// fakeFleet describes several hosts in one call, as EC2 does: in no promised order, here the last one asked for
+// first, each in a reservation of its own, and not at all when it cannot describe one of them.
+type fakeFleet struct {
+	mu      sync.Mutex
+	hosts   []*fakeEC2
+	err     error
+	asked   [][]string
+	replies map[string][]ec2types.Instance
+}
+
+func (f *fakeFleet) DescribeInstances(_ context.Context, input *ec2.DescribeInstancesInput, _ ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.asked = append(f.asked, input.InstanceIds)
+	if f.err != nil {
+		return nil, f.err
+	}
+	var found []ec2types.Reservation
+	for _, id := range slices.Backward(input.InstanceIds) {
+		i := slices.IndexFunc(f.hosts, func(host *fakeEC2) bool { return host.host == id })
+		if i < 0 {
+			return nil, &smithy.GenericAPIError{Code: "InvalidInstanceID.NotFound"}
+		}
+		host := f.hosts[i]
+		host.mu.Lock()
+		instance, err := host.describe()
+		host.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		instances, overridden := f.replies[id]
+		if !overridden {
+			instances = []ec2types.Instance{instance}
+		}
+		found = append(found, ec2types.Reservation{Instances: instances})
+	}
+	return &ec2.DescribeInstancesOutput{Reservations: found}, nil
+}
+
 // worldsRig is the two worlds of testContent, each on a rig of its own, with the parameters the worlds share.
 type worldsRig struct {
 	worlds   *Worlds
+	fleet    *fakeFleet
 	survival *rig
 	creative *rig
 	shared   *fakeSSM
@@ -66,9 +114,11 @@ func newWorlds(t *testing.T) *worldsRig {
 		shared:   &fakeSSM{writable: []string{modsName, allowlistName, operatorsName}, params: map[string]string{modsName: "{}", allowlistName: "[]", operatorsName: "{}"}},
 		bucket:   &fakeS3{},
 	}
+	w.fleet = &fakeFleet{hosts: []*fakeEC2{w.survival.ec2, w.creative.ec2}, replies: map[string][]ec2types.Instance{}}
 	w.worlds = &Worlds{
 		Manifest:           manifest,
 		Launchers:          map[string]*Launcher{},
+		EC2:                w.fleet,
 		SSM:                w.shared,
 		ModsParameter:      modsName,
 		AllowlistParameter: allowlistName,
@@ -248,6 +298,214 @@ func TestTwoWorldsStartingAtOnceShareNothing(t *testing.T) {
 	}
 	if status, err := w.worlds.Status(ctx, "creative"); err != nil || status.State != Stopping || status.Name != "Creative" || status.Connection.Java.Address != "creative.mc.example.com" {
 		t.Fatalf("creative: status=%+v err=%v", status, err)
+	}
+}
+
+func checkServer(t *testing.T, server *Server, survival, creative Status) {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	server.Handler().ServeHTTP(recorder, httptest.NewRequest("GET", "/server", nil))
+	var got ServerStatus
+	err := json.Unmarshal(recorder.Body.Bytes(), &got)
+	want := ServerStatus{Status: survival, Worlds: []WorldStatus{{ID: "survival", Status: survival}, {ID: "creative", Status: creative}}}
+	if err != nil || recorder.Code != 200 || !reflect.DeepEqual(got, want) {
+		t.Fatalf("%d %s, want survival %+v and creative %+v", recorder.Code, recorder.Body, survival, creative)
+	}
+}
+
+func TestGetServerDescribesEveryHostInOneCall(t *testing.T) {
+	w := newWorlds(t)
+	w.creative.ec2.states = []ec2types.InstanceStateName{ec2types.InstanceStateNameRunning}
+	w.creative.ec2.launch, w.creative.ec2.ip, w.creative.gameUp = now.Add(-time.Hour), "203.0.113.20", true
+	log, _ := quiet()
+	server := &Server{Launcher: w.worlds, Log: log}
+	checkServer(t, server, reachable("survival", "Survival", Stopped), reachable("creative", "Creative", Ready))
+	if !slices.Equal(w.creative.pinged, []string{"203.0.113.20:25565"}) {
+		t.Fatalf("pinged %v", w.creative.pinged)
+	}
+	w.survival.ec2.states = []ec2types.InstanceStateName{ec2types.InstanceStateNameStopping}
+	checkServer(t, server, reachable("survival", "Survival", Stopping), reachable("creative", "Creative", Ready))
+	checkDescribed := func(creativeCalls int) {
+		t.Helper()
+		both := []string{hostID, creativeHostID}
+		if len(w.fleet.asked) != 2 || !slices.Equal(w.fleet.asked[0], both) || !slices.Equal(w.fleet.asked[1], both) || w.survival.ec2.singleHostCalls != 0 || w.creative.ec2.singleHostCalls != creativeCalls {
+			t.Fatalf("described %v together, then survival %d and creative %d times alone", w.fleet.asked, w.survival.ec2.singleHostCalls, w.creative.ec2.singleHostCalls)
+		}
+	}
+	checkDescribed(0)
+	if code, body := serve(t, server, "GET", "/server?world=creative"); code != 200 || body["state"] != Ready {
+		t.Fatalf("%d %v", code, body)
+	}
+	checkDescribed(1)
+}
+
+func TestAHostEC2CannotDescribeLeavesTheOtherWorldsAlone(t *testing.T) {
+	survival, ready := reachable("survival", "Survival", Stopped), reachable("creative", "Creative", Ready)
+	unknown := reachable("creative", "Creative", Unknown)
+	unknown.LastKnown = Ready
+	for _, tc := range []struct {
+		name            string
+		fail            func(*worldsRig)
+		singleHostCalls int
+		want            Status
+	}{
+		{"one host refuses the call for all", func(w *worldsRig) { w.creative.ec2.err = errors.New("no such host") }, 1, unknown},
+		{"the call fails and each host still answers", func(w *worldsRig) { w.fleet.err = errors.New("throttled") }, 1, ready},
+		{"the answer lacks one host", func(w *worldsRig) {
+			w.fleet.replies[creativeHostID] = nil
+		}, 0, unknown},
+		{"the answer holds one host twice", func(w *worldsRig) {
+			host := ec2types.Instance{InstanceId: aws.String(creativeHostID), State: &ec2types.InstanceState{Name: ec2types.InstanceStateNameStopped}}
+			w.fleet.replies[creativeHostID] = []ec2types.Instance{host, host}
+		}, 0, unknown},
+		{"one host has no state", func(w *worldsRig) {
+			w.fleet.replies[creativeHostID] = []ec2types.Instance{{InstanceId: aws.String(creativeHostID)}}
+		}, 0, unknown},
+		{"one running host has no launch time", func(w *worldsRig) {
+			w.fleet.replies[creativeHostID] = []ec2types.Instance{{
+				InstanceId: aws.String(creativeHostID),
+				State:      &ec2types.InstanceState{Name: ec2types.InstanceStateNameRunning},
+			}}
+		}, 0, unknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorlds(t)
+			w.creative.ec2.states = []ec2types.InstanceStateName{ec2types.InstanceStateNameRunning}
+			w.creative.ec2.launch, w.creative.gameUp = now.Add(-time.Hour), true
+			log, logged := quiet()
+			server := &Server{Launcher: w.worlds, Log: log}
+			checkServer(t, server, survival, ready)
+			tc.fail(w)
+			checkServer(t, server, survival, tc.want)
+			if w.survival.ec2.singleHostCalls != tc.singleHostCalls || w.creative.ec2.singleHostCalls != tc.singleHostCalls {
+				t.Fatalf("described survival %d and creative %d times alone", w.survival.ec2.singleHostCalls, w.creative.ec2.singleHostCalls)
+			}
+			if failed := strings.Contains(logged.String(), `"world":"creative"`); failed != (tc.want.State == Unknown) || strings.Contains(logged.String(), `"world":"survival"`) {
+				t.Fatalf("log %s", logged)
+			}
+			w.creative.setSession(t, Session{RequestedAt: now, Phase: Starting, DNS: "failed"})
+			hidden := tc.want
+			if hidden.State == Unknown {
+				hidden.Connection = Connection{}
+			}
+			checkServer(t, server, survival, hidden)
+		})
+	}
+}
+
+func TestAStatusReadsHostsAndRecordsTogether(t *testing.T) {
+	for path, reads := range map[string]int32{"/server": 3, "/server?world=survival": 2} {
+		t.Run(path, func(t *testing.T) {
+			w := newWorlds(t)
+			var under atomic.Int32
+			all := make(chan struct{})
+			meet := func() error {
+				if under.Add(1) == reads {
+					close(all)
+				}
+				select {
+				case <-all:
+				case <-time.After(5 * time.Second):
+					t.Error("a read waited for another to end")
+				}
+				return nil
+			}
+			w.survival.ec2.onDescribe = func() { _ = meet() }
+			w.survival.ssm.onGet, w.creative.ssm.onGet = meet, meet
+			log, _ := quiet()
+			if code, body := serve(t, &Server{Launcher: w.worlds, Log: log}, "GET", path); code != 200 || body["state"] != Stopped {
+				t.Fatalf("%d %v", code, body)
+			}
+			if under.Load() != reads {
+				t.Fatalf("made %d reads, want %d", under.Load(), reads)
+			}
+		})
+	}
+}
+
+func TestAFailedReadIsUnknownWithoutAnotherReadOfTheRecord(t *testing.T) {
+	noHost, noRecord := errors.New("no host"), errors.New("no record")
+	hidden, addressed := Status{Name: "Survival", State: Unknown}, reachable("survival", "Survival", Unknown)
+	for _, tc := range []struct {
+		name         string
+		host, record error
+		dns          string
+		want         Status
+		err          error
+	}{
+		{"host", noHost, nil, "current", addressed, noHost},
+		{"host after a DNS failure", noHost, nil, "failed", hidden, noHost},
+		{"record", nil, noRecord, "current", hidden, noRecord},
+		{"both", noHost, noRecord, "current", hidden, noHost},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorlds(t)
+			w.survival.setSession(t, Session{RequestedAt: now, Phase: Starting, DNS: tc.dns})
+			w.survival.ec2.err = tc.host
+			reads := 0
+			w.survival.ssm.onGet = func() error { reads++; return tc.record }
+			alone, aloneErr := w.worlds.Status(context.Background(), "survival")
+			if !reflect.DeepEqual(alone, tc.want) || !errors.Is(aloneErr, tc.err) || reads != 1 {
+				t.Fatalf("alone: %+v err=%v after %d reads of the record", alone, aloneErr, reads)
+			}
+			together := w.worlds.Statuses(t.Context(), "")
+			if !reflect.DeepEqual(together[0].status, tc.want) || !errors.Is(together[0].err, tc.err) || reads != 2 {
+				t.Fatalf("together: %+v after %d reads of the record", together[0], reads-1)
+			}
+			if together[1].status.State != Stopped || together[1].err != nil {
+				t.Fatalf("creative: %+v", together[1])
+			}
+		})
+	}
+}
+
+func TestARefusedCallForEveryHostIsMadeOnce(t *testing.T) {
+	w := newWorlds(t)
+	var calls atomic.Int32
+	// The SDK would try a 500 three times, with waits between, before the worlds read their own hosts.
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer api.Close()
+	w.worlds.EC2 = ec2.New(ec2.Options{Region: "us-west-2", BaseEndpoint: aws.String(api.URL), Credentials: aws.AnonymousCredentials{}})
+	log, _ := quiet()
+	checkServer(t, &Server{Launcher: w.worlds, Log: log}, reachable("survival", "Survival", Stopped), reachable("creative", "Creative", Stopped))
+	if calls.Load() != 1 {
+		t.Fatalf("%d calls", calls.Load())
+	}
+}
+
+func TestGetServerReadsTheWorldsSideBySide(t *testing.T) {
+	w := newWorlds(t)
+	pinging, release := make(chan string), make(chan struct{})
+	for world, r := range map[string]*rig{"survival": w.survival, "creative": w.creative} {
+		r.ec2.states = []ec2types.InstanceStateName{ec2types.InstanceStateNameRunning}
+		r.launcher.Ping = func(context.Context, string) (int, error) {
+			pinging <- world
+			<-release
+			return 0, nil
+		}
+	}
+	log, _ := quiet()
+	answered := make(chan int)
+	go func() {
+		recorder := httptest.NewRecorder()
+		(&Server{Launcher: w.worlds, Log: log}).Handler().ServeHTTP(recorder, httptest.NewRequest("GET", "/server", nil))
+		answered <- recorder.Code
+	}()
+	var asked []string
+	for range w.worlds.Worlds() {
+		select {
+		case world := <-pinging:
+			asked = append(asked, world)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %v was asked while the first game had not answered", asked)
+		}
+	}
+	close(release)
+	if code := <-answered; code != 200 {
+		t.Fatalf("answered %d", code)
 	}
 }
 

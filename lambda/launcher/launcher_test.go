@@ -40,17 +40,18 @@ var now = time.Date(2026, 10, 11, 16, 0, 0, 0, time.UTC)
 func init() { pollEvery = time.Millisecond }
 
 type fakeEC2 struct {
-	mu       sync.Mutex
-	host     string                       // the one host it describes, starts and stops
-	states   []ec2types.InstanceStateName // successive DescribeInstances answers; the last repeats
-	launch   time.Time
-	ip       string
-	err      error
-	startErr error
-	stopErr  error
-	starts   int
-	stops    int
-	// onDescribe runs at each DescribeInstances, before its answer.
+	mu              sync.Mutex
+	host            string                       // the one host it describes, starts and stops
+	states          []ec2types.InstanceStateName // successive DescribeInstances answers; the last repeats
+	launch          time.Time
+	ip              string
+	err             error
+	startErr        error
+	stopErr         error
+	starts          int
+	stops           int
+	singleHostCalls int
+	// onDescribe runs each time the host is described, before the answer.
 	onDescribe func()
 	// onStop runs at each StopInstances.
 	onStop func()
@@ -61,11 +62,20 @@ type fakeEC2 struct {
 func (f *fakeEC2) DescribeInstances(context.Context, *ec2.DescribeInstancesInput, ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.singleHostCalls++
+	instance, err := f.describe()
+	if err != nil {
+		return nil, err
+	}
+	return &ec2.DescribeInstancesOutput{Reservations: []ec2types.Reservation{{Instances: []ec2types.Instance{instance}}}}, nil
+}
+
+func (f *fakeEC2) describe() (ec2types.Instance, error) {
 	if f.onDescribe != nil {
 		f.onDescribe()
 	}
 	if f.err != nil {
-		return nil, f.err
+		return ec2types.Instance{}, f.err
 	}
 	state := f.states[0]
 	if len(f.states) > 1 {
@@ -78,7 +88,7 @@ func (f *fakeEC2) DescribeInstances(context.Context, *ec2.DescribeInstancesInput
 	if state == ec2types.InstanceStateNameRunning {
 		instance.PublicIpAddress = aws.String(f.ip)
 	}
-	return &ec2.DescribeInstancesOutput{Reservations: []ec2types.Reservation{{Instances: []ec2types.Instance{instance}}}}, nil
+	return instance, nil
 }
 
 func (f *fakeEC2) StartInstances(_ context.Context, input *ec2.StartInstancesInput, _ ...func(*ec2.Options)) (*ec2.StartInstancesOutput, error) {
@@ -305,6 +315,69 @@ func TestStatusFollowsTheHost(t *testing.T) {
 		if len(r.pinged) != 0 {
 			t.Fatalf("%s: pinged a host that is not running", tc.host)
 		}
+	}
+}
+
+func TestStatusConfirmsTheRecordWhenTheHostChangesDuringARead(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		host   ec2types.InstanceStateName
+		before Session
+		after  Session
+		want   string
+		hidden bool
+	}{
+		{
+			name: "a retried start has reached EC2", host: ec2types.InstanceStateNamePending,
+			before: Session{RequestedAt: now.Add(-3 * time.Minute), Phase: Failed},
+			after:  Session{RequestedAt: now, Phase: Starting},
+			want:   Starting,
+		},
+		{
+			name: "a stop still owes DNS parking", host: ec2types.InstanceStateNameStopped,
+			before: Session{RequestedAt: now, Phase: Stopping},
+			after:  Session{RequestedAt: now, Phase: Stopping, DNS: "pending"},
+			want:   Stopped, hidden: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(tc.host, 0)
+			r.setSession(t, tc.before)
+			read := make(chan struct{})
+			r.ssm.onGet = func() error {
+				r.ssm.onGet = nil
+				close(read)
+				return nil
+			}
+			r.ec2.onDescribe = func() {
+				select {
+				case <-read:
+				case <-time.After(5 * time.Second):
+					t.Fatal("the record read did not start")
+				}
+				r.ssm.mu.Lock()
+				defer r.ssm.mu.Unlock()
+				r.setSession(t, tc.after)
+			}
+			status, err := r.launcher.Status(t.Context())
+			if err != nil || status.State != tc.want || (status.Connection.Java == nil) != tc.hidden {
+				t.Fatalf("status %+v, err=%v", status, err)
+			}
+		})
+	}
+}
+
+func TestStatusHidesTheAddressIfItCannotConfirmDNSParking(t *testing.T) {
+	r := newRig(ec2types.InstanceStateNameStopped, 0)
+	r.setSession(t, Session{RequestedAt: now, Phase: Stopping})
+	unavailable := errors.New("cannot read the parking record")
+	r.ssm.onGet = func() error {
+		r.ssm.onGet = func() error { return unavailable }
+		return nil
+	}
+	status, err := r.launcher.Status(t.Context())
+	if !errors.Is(err, unavailable) || status.State != Unknown || status.Connection != (Connection{}) {
+		t.Fatalf("status %+v, err=%v", status, err)
 	}
 }
 

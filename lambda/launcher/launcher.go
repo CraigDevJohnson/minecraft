@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -184,16 +185,30 @@ var ErrNoServer = errors.New("no server is configured")
 
 // Status reports the server as players see it. AWS errors become unknown, never a guess.
 func (l *Launcher) Status(ctx context.Context) (Status, error) {
+	return l.statusOf(ctx, l.describeHost)
+}
+
+func (l *Launcher) statusOf(ctx context.Context, describe func(context.Context) (host, error)) (Status, error) {
 	if l.Config.HostID == "" {
 		return Status{}, ErrNoServer
 	}
-	h, err := l.describeHost(ctx)
+	var session Session
+	var sessionErr error
+	var reading sync.WaitGroup
+	reading.Go(func() { session, sessionErr = l.loadSession(ctx) })
+	h, err := describe(ctx)
+	reading.Wait()
 	if err != nil {
-		return l.unknown(ctx), err
+		if sessionErr != nil {
+			session = unreadable
+		}
+		return l.answer(Unknown, session), err
 	}
-	session, err := l.loadSession(ctx)
-	if err != nil {
-		return l.answer(Unknown, unreadable), err
+	if sessionErr == nil && l.sessionMayPredateHostChange(h, session) {
+		session, sessionErr = l.loadSession(ctx)
+	}
+	if sessionErr != nil {
+		return l.answer(Unknown, unreadable), sessionErr
 	}
 	game, err := l.classify(ctx, h, session)
 	if err != nil {
@@ -207,6 +222,17 @@ func (l *Launcher) Status(ctx context.Context) (Status, error) {
 		status.KeptArchive = current.KeptArchive
 	}
 	return status, nil
+}
+
+func (l *Launcher) sessionMayPredateHostChange(h host, session Session) bool {
+	switch h.state {
+	case ec2types.InstanceStateNameStopped:
+		return session.Phase == Stopping
+	case ec2types.InstanceStateNamePending, ec2types.InstanceStateNameRunning:
+		_, current := l.sessionFor(h, session)
+		return current && (session.Phase == Failed || overdue(session, l.Now()))
+	}
+	return false
 }
 
 // Start starts a stopped or failed server and answers its status. Repeating it while a start is under way,
@@ -887,6 +913,10 @@ func (l *Launcher) describeHost(ctx context.Context) (host, error) {
 	for _, reservation := range output.Reservations {
 		found = append(found, reservation.Instances...)
 	}
+	return l.hostIn(found)
+}
+
+func (l *Launcher) hostIn(found []ec2types.Instance) (host, error) {
 	if len(found) != 1 || aws.ToString(found[0].InstanceId) != l.Config.HostID || found[0].State == nil {
 		return host{}, errors.New("describe host: AWS returned an unexpected host")
 	}

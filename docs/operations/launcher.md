@@ -4,9 +4,21 @@ The Lobby's Minecraft Launcher page (`/minecraft` in [the-lobby](https://github.
 
 The site has one environment per hostname (dev, then production), and each site may call only backends named after its environment. `launcher.sites` therefore names the Lobby environments to serve, each with its site's role, and the plan makes one function per environment, `<prefix>-<environment>-launcher`, that only that site's role may call. The functions are twins: they run the same package, start the same world hosts, and share each world's record, the mods switches, the allowlist, the operators and one token parameter, so a start from one site shows as `starting` on the other. There are no dev worlds: a start or a mod switch from the dev site is real. Each function has its own logs, alarm and alert topic.
 
+## When the function starts
+
+Before it accepts the first request, the Lambda function makes two read-only calls in parallel for the first world. It asks EC2 for the host with `DescribeInstances` and SSM for the Launcher record with `GetParameter`. The AWS SDK resolves credentials to sign the calls and opens TLS connections that the first request can reuse.
+
+Both calls share a one-second limit. The Launcher logs any failure or timeout and serves requests as usual. It discards both answers. Each status request reads the current state, even the first one. The local HTTP server skips these startup calls.
+
 ## What it answers
 
-`GET /server` answers every world: `{name, state, last_known?, connection, idle_stop_at?, worlds}`, where `worlds` lists each world in display order as `{id, name, state, last_known?, connection, idle_stop_at?}` and the top-level fields repeat the first world, so a page that reads no `worlds` keeps working. The worlds are read side by side, so the slowest one decides how long the answer takes. `GET /server?world=creative` answers that one world in the shape a start answers.
+`GET /server` answers every world: `{name, state, last_known?, connection, idle_stop_at?, worlds}`, where `worlds` lists each world in display order as `{id, name, state, last_known?, connection, idle_stop_at?}` and the top-level fields repeat the first world, so a page that reads no `worlds` keeps working. `GET /server?world=creative` answers that one world in the shape a start answers.
+
+The Launcher reads each world's SSM record while it asks EC2 for the hosts. For all worlds, it sends one `DescribeInstances` request and matches the hosts by instance ID. If that call fails, it asks for each host separately so a problem with one world need not hide the others.
+
+The Launcher checks the record again if a pending or running host has a failed or overdue request for that launch. It also rechecks a stopped host whose record still says `stopping`. That extra SSM read catches a retry or a pending DNS change that the first read could miss.
+
+The Launcher checks the worlds in parallel. A game that does not answer can take four seconds across two ping attempts of two seconds each.
 
 A ready world can report `idle_stop_at`, an RFC 3339 estimate of when the [idle stop](idle-stop.md) can begin draining it. The Launcher adds `IDLE_MINUTES` to the first empty observation (`idle_since`) for the current host launch. It uses the same state read and game ping as the status check. With a 30-minute setting, an empty observation at `19:10:00Z` gives `19:40:00Z`. The check runs every five minutes, and draining takes time.
 
@@ -334,7 +346,7 @@ The [Deploy workflow](cloud-controls.md#deploys) builds the package and runs the
 
 ## Cost
 
-Each status request makes, for each world, one EC2 describe, one or two SSM parameter reads and a status ping. The page polls every 30 seconds while it is visible, or every 5 seconds during a start or stop, which stays well inside Lambda's free tier; a stop adds a few runs of the function while it follows the drain. A standard SecureString costs nothing. Each environment's alarm watches four metrics, about $0.40 a month per environment. Each world's host costs its compute only while it runs ([infrastructure](infrastructure.md#cost-review)).
+A status request normally makes one EC2 call and reads one Launcher record per world from SSM. For a running host, the Launcher also checks the idle-stop record if configured and pings the game when needed. The page polls every 30 seconds while it is visible, or every 5 seconds during a start or stop, which stays well inside Lambda's free tier; a stop adds a few runs of the function while it follows the drain. A standard SecureString costs nothing. Each environment's alarm watches four metrics, about $0.40 a month per environment. Each world's host costs its compute only while it runs ([infrastructure](infrastructure.md#cost-review)).
 
 ## Evidence limits
 

@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"io/fs"
 	"regexp"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/smithy-go"
@@ -126,6 +129,7 @@ type Worlds struct {
 	Manifest *Manifest
 	// Launchers holds each world's Launcher under the world's id.
 	Launchers map[string]*Launcher
+	EC2       ec2.DescribeInstancesAPIClient
 	SSM       SSMAPI
 	// ModsParameter holds the Members' switches, AllowlistParameter the allowlist of record and
 	// OperatorsParameter each world's operators.
@@ -180,6 +184,57 @@ func (w *Worlds) Status(ctx context.Context, world string) (Status, error) {
 		return Status{}, ErrUnknownWorld
 	}
 	return launcher.Status(ctx)
+}
+
+type statusResult struct {
+	world  string
+	status Status
+	err    error
+}
+
+func (w *Worlds) Statuses(ctx context.Context, one string) []statusResult {
+	if one != "" {
+		status, err := w.Status(ctx, one)
+		return []statusResult{{one, status, err}}
+	}
+	hosts := sync.OnceValues(func() (map[string][]ec2types.Instance, error) { return w.describeHosts(ctx) })
+	results := make([]statusResult, len(w.Manifest.Worlds))
+	var reads sync.WaitGroup
+	for i, world := range w.Manifest.Worlds {
+		launcher := w.Launchers[world.ID]
+		reads.Go(func() {
+			status, err := launcher.statusOf(ctx, func(ctx context.Context) (host, error) {
+				found, err := hosts()
+				if err != nil {
+					// One host EC2 cannot describe fails the call for all, so each world reads its own.
+					return launcher.describeHost(ctx)
+				}
+				return launcher.hostIn(found[launcher.Config.HostID])
+			})
+			results[i] = statusResult{world.ID, status, err}
+		})
+	}
+	reads.Wait()
+	return results
+}
+
+func (w *Worlds) describeHosts(ctx context.Context) (map[string][]ec2types.Instance, error) {
+	input := &ec2.DescribeInstancesInput{}
+	for _, world := range w.Manifest.Worlds {
+		input.InstanceIds = append(input.InstanceIds, w.Launchers[world.ID].Config.HostID)
+	}
+	output, err := w.EC2.DescribeInstances(ctx, input, func(o *ec2.Options) { o.Retryer = aws.NopRetryer{} })
+	if err != nil {
+		return nil, err
+	}
+	found := map[string][]ec2types.Instance{}
+	for _, reservation := range output.Reservations {
+		for _, instance := range reservation.Instances {
+			id := aws.ToString(instance.InstanceId)
+			found[id] = append(found[id], instance)
+		}
+	}
+	return found, nil
 }
 
 // Start starts one world's host and game.
