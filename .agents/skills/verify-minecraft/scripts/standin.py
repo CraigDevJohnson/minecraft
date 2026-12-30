@@ -313,6 +313,15 @@ class WorldState:
     ec2_fault: str | None = None
     ssm_fault: str | None = None
     restored_key: str | None = None
+    delete_markers: set[str] = field(default_factory=set)
+
+    def objects(self) -> list[dict]:
+        found = []
+        for arch in self.archives:
+            found.append({"key": arch["key"], "size": arch["size"], "last_modified": arch["last_modified"]})
+            if arch.get("sha256"):
+                found.append({"key": arch["key"] + ".sha256", "size": 65, "last_modified": arch["last_modified"]})
+        return [o for o in found if o["key"] not in self.delete_markers]
 
     def snapshot(self) -> dict:
         return {
@@ -341,6 +350,8 @@ class WorldState:
             "ec2_fault": self.ec2_fault,
             "ssm_fault": self.ssm_fault,
             "restored_key": self.restored_key,
+            "objects": [o["key"] for o in self.objects()],
+            "delete_markers": sorted(self.delete_markers),
         }
 
 
@@ -830,7 +841,7 @@ class StandinState:
                 for idx, tok in enumerate(tokens):
                     if tok == "--key" and idx + 1 < len(tokens):
                         key = tokens[idx + 1]
-                exists = any(a["key"] == key for a in w.archives)
+                exists = any(o["key"] == key for o in w.objects())
                 if not exists or w.draining or not w.provisioned:
                     code = 1
                     status = "Failed"
@@ -987,6 +998,9 @@ def make_aws_handler(state: StandinState):
                 self._handle_external("api.cloudflare.com", "GET", parsed, b"")
                 return
             self._handle_s3("GET", parsed, b"")
+
+        def do_DELETE(self) -> None:
+            self._handle_s3("DELETE", urllib.parse.urlparse(self.path), b"")
 
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
@@ -1413,12 +1427,7 @@ def make_aws_handler(state: StandinState):
                     token = (qs.get("continuation-token") or [""])[0]
                     all_objs = []
                     for w in state.worlds.values():
-                        for arch in w.archives:
-                            if arch["key"].startswith(prefix):
-                                all_objs.append(arch)
-                            sha_key = arch["key"] + ".sha256"
-                            if arch.get("sha256") and sha_key.startswith(prefix):
-                                all_objs.append({"key": sha_key, "size": 65, "last_modified": arch["last_modified"]})
+                        all_objs.extend(o for o in w.objects() if o["key"].startswith(prefix))
                     for name, payload in state.readings.items():
                         if name.startswith(prefix):
                             all_objs.append({"key": name, "size": len(payload), "last_modified": iso_z(utc_now())})
@@ -1453,6 +1462,8 @@ def make_aws_handler(state: StandinState):
                         self.end_headers()
                         return
                     for w in state.worlds.values():
+                        if key in w.delete_markers:
+                            continue
                         for arch in w.archives:
                             if arch["key"] == key:
                                 state.record("s3", "HeadObject", key, 200)
@@ -1500,6 +1511,24 @@ def make_aws_handler(state: StandinState):
                     self.send_header("Connection", "close")
                     self.end_headers()
                     self.wfile.write(stored)
+                    return
+
+                if method == "DELETE" and key:
+                    key = urllib.parse.unquote(key)
+                    versioned = "versionId" in urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                    op = "DeleteObjectVersion" if versioned else "DeleteObject"
+                    kept = re.fullmatch(r"instances/([a-z0-9-]+)/crafty/keep/.+", key)
+                    outside_launcher_role = versioned or kept is None or kept[1] not in state.worlds
+                    if outside_launcher_role or (state.faults.get("s3") == "checksum-delete-denied" and key.endswith(".sha256")):
+                        state.record("s3", op, key, 403, {"refused": True} if outside_launcher_role else None)
+                        send_xml(self, 403, "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>")
+                        return
+                    state.worlds[kept[1]].delete_markers.add(key)
+                    state.record("s3", op, key, 204)
+                    self.send_response(204)
+                    self.send_header("x-amz-delete-marker", "true")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
                     return
 
                 send_xml(self, 400, "<Error><Code>InvalidRequest</Code><Message>Unsupported S3 request</Message></Error>")
@@ -1690,7 +1719,10 @@ def make_control_handler(state: StandinState):
                             w = state.worlds[ar["world"]]
                             if ar.get("clear"):
                                 w.archives = []
+                                w.delete_markers = set()
                             else:
+                                w.delete_markers -= {ar["key"], ar["key"] + ".sha256"}
+                                w.archives = [a for a in w.archives if a["key"] != ar["key"]]
                                 w.archives.append({
                                     "key": ar["key"],
                                     "size": int(ar.get("size", 1048576)),

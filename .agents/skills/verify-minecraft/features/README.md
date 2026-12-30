@@ -11,7 +11,8 @@ stand-in edge cases.
   `force: true` stop enforcement.
 - [mods-and-archives.md](mods-and-archives.md) — Reading and toggling pinned
   per-world mods in SSM, delivering enabled mods on next start, listing S3
-  Crafty backups, and restoring a backup archive.
+  Crafty backups, restoring a backup archive, and releasing a kept archive over
+  HTTP and through `scripts/launcher_call.sh`.
 - [allowlist-and-operators.md](allowlist-and-operators.md) — Adding/removing
   Java and Bedrock players on the family allowlist via Mojang/GeyserMC lookup
   and live SSM delivery, and managing per-world operators.

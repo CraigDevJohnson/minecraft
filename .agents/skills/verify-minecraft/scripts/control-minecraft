@@ -27,6 +27,15 @@ import urllib.request
 MINECRAFT_PORT = 25565
 VALID_WORLD_STATES = ("stopped", "starting", "ready", "stopping", "maintenance", "failed", "unknown")
 SETTLED_WORLD_STATES = ("stopped", "ready", "maintenance", "failed")
+FUNCTION_URL = "https://verifyminecraft.lambda-url.us-west-2.on.aws"
+LOCAL_LAUNCHER_CURL = """#!/usr/bin/env bash
+url="${!#}"
+if [[ "$url" != "$VERIFY_FUNCTION_URL"/* ]]; then
+	printf 'verify-minecraft refuses this address\\n' >&2
+	exit 2
+fi
+exec "$VERIFY_CURL" "${@:1:$#-1}" --noproxy '*' "$VERIFY_LOCAL_URL${url#"$VERIFY_FUNCTION_URL"}"
+"""
 
 
 def repo_root() -> Path:
@@ -414,6 +423,9 @@ def check_expectations(status: int, body: object, args: argparse.Namespace) -> l
     for substr in args.expect_contains or []:
         if substr not in raw_text:
             failures.append(f"response missing substring {substr!r}")
+    for substr in args.expect_not_contains or []:
+        if substr in raw_text:
+            failures.append(f"response has substring {substr!r}")
     for kv in args.expect_json or []:
         path, _, expected = kv.partition("=")
         try:
@@ -473,6 +485,45 @@ def cmd_invoke(args: argparse.Namespace) -> int:
     rec = {"ts": time.time(), "step": args.step or f"invoke {args.caller} {args.method} {args.path}", "status": fn_status, "failures": failures}
     append_jsonl(rdir / "steps.jsonl", rec)
     print(json.dumps({"caller": args.caller, "status": fn_status, "body": parsed_body, "failures": failures}, indent=2))
+    return 1 if failures else 0
+
+
+def cmd_launcher_call(args: argparse.Namespace) -> int:
+    repo = repo_root()
+    rdir, meta = load_run(repo, args.run)
+    curl = shutil.which("curl")
+    if curl is None or not args.call:
+        print("ERROR: launcher-call needs curl and an action", file=sys.stderr)
+        return 1
+    home = Path(meta["scratch_dir"]) / "launcher-call"
+    home.mkdir(exist_ok=True)
+    shim = home / "curl"
+    shim.write_text(LOCAL_LAUNCHER_CURL, encoding="utf-8")
+    shim.chmod(0o755)
+    env = {
+        "PATH": f"{home}{os.pathsep}{os.environ['PATH']}",
+        "HOME": str(home),
+        "TMPDIR": str(home),
+        "LAUNCHER_URL": FUNCTION_URL,
+        "AWS_ACCESS_KEY_ID": "verify-minecraft",
+        "AWS_SECRET_ACCESS_KEY": "verify-minecraft",
+        "VERIFY_CURL": curl,
+        "VERIFY_FUNCTION_URL": FUNCTION_URL,
+        "VERIFY_LOCAL_URL": f"http://127.0.0.1:{meta['ports']['local']}",
+    }
+    res = subprocess.run(
+        ["bash", str(repo / "scripts" / "launcher_call.sh"), *args.call],
+        cwd=str(repo), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+    )
+    failures = []
+    if res.returncode != args.expect_exit:
+        failures.append(f"expected exit {args.expect_exit}, got {res.returncode}")
+    for text in args.expect_output or []:
+        if text not in res.stdout + res.stderr:
+            failures.append(f"output missing {text!r}")
+    rec = {"call": args.call, "exit": res.returncode, "stdout": res.stdout, "stderr": res.stderr, "failures": failures}
+    append_jsonl(rdir / "steps.jsonl", {"ts": time.time(), "step": args.step or f"launcher-call {args.call[0]}", **rec})
+    print(json.dumps(rec, indent=2))
     return 1 if failures else 0
 
 
@@ -923,6 +974,16 @@ def cmd_expect(args: argparse.Namespace) -> int:
             continue
         got = str(w_ctrl.get("restored_key") or "")
         check(cname, substr in got, {"got": got})
+
+    for specs, want in ((args.object, True), (args.object_absent, False)):
+        for spec in specs or []:
+            w, _, name = spec.partition("=")
+            cname = f"object:{w}{'+' if want else '-'}={name}"
+            w_ctrl = require_ctrl_world(w, cname)
+            if w_ctrl is None:
+                check(cname, False, {"error": "control state read failed", "status": st_ctrl})
+                continue
+            check(cname, (f"instances/{w}/crafty/{name}" in w_ctrl["objects"]) == want, {"objects": w_ctrl["objects"]})
 
     for spec in args.request_seen or []:
         parts = spec.split(":", 2)
@@ -1400,7 +1461,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("mojang", ["none", "503", "429"]),
         ("geyser", ["none", "503", "429"]),
         ("cloudflare", ["none", "500", "429"]),
-        ("s3", ["none", "500", "head-missing", "reading-denied"]),
+        ("s3", ["none", "500", "head-missing", "reading-denied", "checksum-delete-denied"]),
     ]:
         pf = ps_sub.add_parser(svc)
         pf.add_argument("--fault", choices=choices, default="none")
@@ -1414,6 +1475,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--header", action="append")
     pr.add_argument("--expect-status", type=int)
     pr.add_argument("--expect-contains", action="append")
+    pr.add_argument("--expect-not-contains", action="append")
     pr.add_argument("--expect-json", action="append")
     pr.add_argument("--step")
 
@@ -1425,8 +1487,15 @@ def build_parser() -> argparse.ArgumentParser:
     pi.add_argument("--header", action="append")
     pi.add_argument("--expect-status", type=int)
     pi.add_argument("--expect-contains", action="append")
+    pi.add_argument("--expect-not-contains", action="append")
     pi.add_argument("--expect-json", action="append")
     pi.add_argument("--step")
+
+    pcall = sub.add_parser("launcher-call", help="Run scripts/launcher_call.sh against the local Launcher")
+    pcall.add_argument("--expect-exit", type=int, default=0)
+    pcall.add_argument("--expect-output", action="append")
+    pcall.add_argument("--step")
+    pcall.add_argument("call", nargs=argparse.REMAINDER, metavar="ACTION ...")
 
     pidle = sub.add_parser("invoke-idlestop", help="Invoke idlestop Lambda for a world")
     pidle.add_argument("world", choices=["survival", "creative", "adventure"])
@@ -1457,6 +1526,8 @@ def build_parser() -> argparse.ArgumentParser:
     pe.add_argument("--operator-absent", action="append")
     pe.add_argument("--ping-mode")
     pe.add_argument("--restored", action="append")
+    pe.add_argument("--object", action="append", metavar="WORLD=NAME", help="An archive or .sha256 is in the stand-in bucket")
+    pe.add_argument("--object-absent", action="append", metavar="WORLD=NAME")
     pe.add_argument("--request-seen", action="append")
 
     prd = sub.add_parser("reading", help="Store a confirmed stop's goal reading (real adapter code, synthetic statistics) and its archive in the stand-in S3")
@@ -1491,6 +1562,7 @@ def main(argv: list[str] | None = None) -> int:
         "doctor": cmd_doctor,
         "request": cmd_request,
         "invoke": cmd_invoke,
+        "launcher-call": cmd_launcher_call,
         "invoke-idlestop": cmd_invoke_idlestop,
         "reading": cmd_reading,
         "state": cmd_state,
