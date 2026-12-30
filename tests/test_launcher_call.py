@@ -54,6 +54,9 @@ ARCHIVES = "GET /server/archives?world=creative"
 STOPPED = (200, {"state": "stopped", "connection": {"address": "private"}})
 READY = (200, {"state": "ready", "start_pending": False, "name": "private"})
 NEWEST_ORDINARY = "20261212T123456Z.tar.gz"
+KEPT = "keep/20261210T123456Z.tar.gz"
+RELEASE = ["release", "--world", "creative", "--archive", KEPT]
+RELEASED = (200, {"world": "creative", "released": KEPT, "detail": "private"})
 ROWS = [
     {"name": "20261211T123456Z.tar.gz", "size": 123, "modified": "2026-12-15T12:35:00Z"},
     {"name": "keep/20261214T123456Z.tar.gz", "size": 789, "kept": True, "modified": "2026-12-14T12:35:00Z"},
@@ -89,7 +92,8 @@ class LauncherCallTests(unittest.TestCase):
         sleep.write_text("#!/usr/bin/env bash\nexit 0\n")
         sleep.chmod(sleep.stat().st_mode | stat.S_IXUSR)
 
-    def call(self, action, answers, *, use_profile=False, workflow=False, sleep_seconds=None, task=False):
+    def call(self, action, answers, *, use_profile=False, workflow=False, sleep_seconds=None, task=False,
+             archive="private"):
         scenario = self.tmp / "scenario"
         scenario.write_text("".join(f"{status}\t{json.dumps(body)}\n" for status, body in answers))
         log = self.tmp / "requests"
@@ -125,7 +129,7 @@ class LauncherCallTests(unittest.TestCase):
             step = textwrap.dedent(source.rsplit("        run: |\n", 1)[1])
             self.summary = self.tmp / "summary"
             self.summary.write_text("")
-            env.update(ACTION=action[0], WORLD=action[-1], NOBODY_PLAYING="true", ARCHIVE="private",
+            env.update(ACTION=action[0], WORLD=action[-1], NOBODY_PLAYING="true", ARCHIVE=archive,
                        GITHUB_STEP_SUMMARY=str(self.summary))
             command = ["bash", "-eo", "pipefail", "-c", step]
         completed = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, env=env, check=False)
@@ -369,6 +373,65 @@ class LauncherCallTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 1)
                     self.assertNotIn("private", result.stdout + result.stderr)
                     self.assertNotIn(NEWEST_ORDINARY, result.stdout + result.stderr)
+
+    def test_release_sends_one_named_archive_and_prints_only_its_name(self):
+        result, calls = self.call(RELEASE, [RELEASED])
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, f"Released: {KEPT}\n", ""))
+        self.assertEqual(calls, ["POST /server/archives/release"])
+        self.assertEqual(self.sent(), [{"world": "creative", "archive": KEPT}])
+
+    def test_release_needs_a_world_and_a_kept_name_before_credentials(self):
+        world, name = RELEASE[1:3], RELEASE[3:]
+        for args in ([], world, name, ["--world", "none", *name], ["--world", "", *name], ["--world", "bad/id", *name],
+                     [*world, *name, "--force"], [*world, *world], [*name, *world], [*world, "--archive"],
+                     *[[*world, "--archive", bad] for bad in (
+                         "", NEWEST_ORDINARY, KEPT + ".sha256", KEPT + "\n", "x\n" + KEPT, "keep/" + KEPT, "keep/../" + KEPT,
+                         "instances/creative/crafty/" + KEPT, "s3://backups/instances/creative/crafty/" + KEPT)]):
+            with self.subTest(args=args):
+                result, calls = self.call(["release", *args], [], use_profile=True)
+                self.assertEqual((result.returncode, result.stdout, calls), (2, "", []))
+                self.assertIn("--world ID", result.stderr)
+
+    def test_release_explains_each_refusal_after_one_request(self):
+        for status, code, reason in ((400, "bad_request", "Enter a kept archive name"),
+                                     (409, "unknown_world", "does not know this world"),
+                                     (404, "archive_not_found", "archive was not found"),
+                                     (409, "no_newer_archive", "needs a newer ordinary archive"),
+                                     (409, "restore_in_progress", "is being restored"),
+                                     (502, "archives_unconfirmed", "could not check the archive"),
+                                     (502, "release_unconfirmed", "Repeat the same release")):
+            with self.subTest(code=code):
+                result, calls = self.call(RELEASE, [(status, {"code": code, "detail": "private"})])
+                self.assertEqual((result.returncode, result.stdout, calls), (1, "", ["POST /server/archives/release"]))
+                self.assertIn(reason, result.stderr)
+                self.assertNotIn("private", result.stderr)
+
+    def test_release_never_claims_a_release_the_launcher_did_not_confirm(self):
+        for answer in ((200, {"world": "survival", "released": KEPT}), (200, {"world": "creative", "released": NEWEST_ORDINARY}),
+                       (200, {"world": "creative", "released": KEPT + "\n"}), (200, {"world": "creative\n", "released": KEPT}),
+                       (200, {**RELEASED[1], "code": "release_unconfirmed"}),
+                       (200, {"world": "creative"}), (200, ["private"]), (202, RELEASED[1]), (500, {"detail": "private"}),
+                       ("invalid_json", {}), ("curl_error", "private")):
+            with self.subTest(answer=answer):
+                result, calls = self.call(RELEASE, [answer])
+                self.assertEqual((result.returncode, result.stdout, calls), (1, "", ["POST /server/archives/release"]))
+                self.assertIn("not confirmed. Repeat the same release", result.stderr)
+                self.assertNotIn("private", result.stderr)
+
+    def test_workflow_releases_the_entered_archive_and_shows_a_refusal_in_its_summary(self):
+        for answer, code, text in ((RELEASED, 0, f"Released: {KEPT}"),
+                                   ((409, {"code": "no_newer_archive", "detail": "private"}), 1, "needs a newer ordinary archive")):
+            result, calls = self.call(["release", "creative"], [answer], workflow=True, archive=KEPT)
+            self.assertEqual((result.returncode, calls), (code, ["POST /server/archives/release"]), result.stderr)
+            self.assertEqual(self.sent(), [{"world": "creative", "archive": KEPT}])
+            summary = self.summary.read_text()
+            self.assertIn(text, summary)
+            self.assertTrue(summary.endswith("```\n"))
+            self.assertNotIn("private", summary + result.stdout + result.stderr)
+        for world, archive in (("none", KEPT), ("creative", "")):
+            result, calls = self.call(["release", world], [], workflow=True, archive=archive)
+            self.assertEqual((result.returncode, calls), (2, []))
+            self.assertIn("release requires --world ID --archive keep/NAME", self.summary.read_text())
 
     def test_drill_requires_a_confirmed_stopped_world_and_an_ordinary_archive(self):
         for response in [(200, {"state": state}) for state in
@@ -637,7 +700,7 @@ class LauncherCallTests(unittest.TestCase):
                 result, calls = self.call(["status", option, flag], [], use_profile=True)
                 self.assertEqual((result.returncode, calls), (2, []), (option, flag))
         for action in (["status"], ["start"], ["stop"], ["restore", "--archive", NEWEST_ORDINARY],
-                       ["archives", *args[:2]], ["drill", *args[:2]], ["mods"],
+                       ["archives", *args[:2]], ["drill", *args[:2]], RELEASE, ["mods"],
                        ["mod-on", *args[:2], "--mod", "sit"], ["mod-off", *args[:2], "--mod", "sit"],
                        ["allowlist-add", "--edition", "java", "--player", "AlexTest"],
                        ["allowlist-remove", "--edition", "java", "--player", "AlexTest"]):
