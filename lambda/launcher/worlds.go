@@ -108,10 +108,11 @@ func (m *Manifest) world(id string) (World, bool) {
 	return World{}, false
 }
 
-// BackupS3 lists backup metadata and retrieves goal readings.
+// BackupS3 lists backup metadata, retrieves goal readings and deletes a kept archive on its release.
 type BackupS3 interface {
 	s3.ListObjectsV2APIClient
 	GetObject(ctx context.Context, input *s3.GetObjectInput, options ...func(*s3.Options)) (*s3.GetObjectOutput, error)
+	DeleteObject(ctx context.Context, input *s3.DeleteObjectInput, options ...func(*s3.Options)) (*s3.DeleteObjectOutput, error)
 }
 
 // ErrUnknownWorld means the request names a world the pinned server content does not have.

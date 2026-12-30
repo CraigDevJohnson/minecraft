@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aws/smithy-go"
 )
 
 // fakeLauncher answers for two worlds. Each answers status, unless statuses holds a status of its own for it,
@@ -37,6 +40,7 @@ type fakeLauncher struct {
 	players     []PlayerName
 	archives    ArchiveList
 	listed      []string // the world of each archives read
+	released    []string
 	totals      Totals
 	goal        Contributions
 	goalAsked   []ContributionQuery
@@ -111,6 +115,11 @@ func (f *fakeLauncher) AllowlistPlayers(context.Context) ([]PlayerName, error) {
 func (f *fakeLauncher) Archives(_ context.Context, world string) (ArchiveList, error) {
 	f.listed = append(f.listed, world)
 	return f.archives, f.err
+}
+
+func (f *fakeLauncher) Release(_ context.Context, world, archive string) error {
+	f.released = append(f.released, world+" "+archive)
+	return f.err
 }
 
 func (f *fakeLauncher) Totals(_ context.Context, world string) (Totals, error) {
@@ -337,7 +346,7 @@ func TestStartAnswers(t *testing.T) {
 func TestOnlyTheContractRoutes(t *testing.T) {
 	log, _ := quiet()
 	server := &Server{Launcher: &fakeLauncher{}, Log: log}
-	for _, route := range [][2]string{{"POST", "/server"}, {"GET", "/server/start"}, {"GET", "/server/stop"}, {"PUT", "/server/allowlist"}, {"PUT", "/server/restore"}, {"POST", "/server/archives"}, {"DELETE", "/server/operators"}, {"GET", "/"}, {"DELETE", "/server"}, {"PUT", "/mods"}, {"DELETE", "/mods"}, {"GET", "/mods/creative"}, {"POST", "/mods/creative"}} {
+	for _, route := range [][2]string{{"POST", "/server"}, {"GET", "/server/start"}, {"GET", "/server/stop"}, {"PUT", "/server/allowlist"}, {"PUT", "/server/restore"}, {"POST", "/server/archives"}, {"GET", "/server/archives/release"}, {"DELETE", "/server/archives/release"}, {"DELETE", "/server/operators"}, {"GET", "/"}, {"DELETE", "/server"}, {"PUT", "/mods"}, {"DELETE", "/mods"}, {"GET", "/mods/creative"}, {"POST", "/mods/creative"}} {
 		recorder := httptest.NewRecorder()
 		server.Handler().ServeHTTP(recorder, httptest.NewRequest(route[0], route[1], io.NopCloser(strings.NewReader(""))))
 		if recorder.Code != http.StatusNotFound && recorder.Code != http.StatusMethodNotAllowed {
@@ -581,6 +590,57 @@ func TestArchivesAnswers(t *testing.T) {
 	}
 	if code, body := serve(t, &Server{Launcher: &fakeLauncher{err: errors.New("list the archives: AccessDenied")}, Log: log}, "GET", "/server/archives?world=creative"); code != 502 || body["code"] != "archives_unconfirmed" {
 		t.Fatalf("%d %v", code, body)
+	}
+}
+
+func TestReleaseAnswers(t *testing.T) {
+	const archive = "keep/20261213T110000Z.tar.gz"
+	denied := &smithy.GenericAPIError{Code: "AccessDenied", Message: "arn:aws:sts::123456789012:assumed-role/private"}
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status int
+		code   string
+	}{
+		{"released", nil, 200, ""},
+		{"refused by the launcher's own check", ErrBadReleaseRequest, 400, "bad_request"},
+		{"no such world", ErrUnknownWorld, 409, "unknown_world"},
+		{"no such archive", ErrArchiveNotFound, 404, "archive_not_found"},
+		{"no newer archive", ErrNoNewerArchive, 409, "no_newer_archive"},
+		{"being restored", ErrRestoreInProgress, 409, "restore_in_progress"},
+		{"failed listing", fmt.Errorf("%w: %w", ErrArchivesUnconfirmed, denied), 502, "archives_unconfirmed"},
+		{"failed delete", fmt.Errorf("delete: %w", denied), 502, "release_unconfirmed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log, logged := quiet()
+			launcher := &fakeLauncher{err: tc.err}
+			status, answer := serveBody(t, &Server{Launcher: launcher, Log: log}, "POST", "/server/archives/release", `{"world":"creative","archive":"`+archive+`"}`)
+			if status != tc.status || !slices.Equal(launcher.released, []string{"creative " + archive}) {
+				t.Fatalf("%d %v, released %v", status, answer, launcher.released)
+			}
+			want := map[string]any{"code": tc.code}
+			if tc.status == 200 {
+				want = map[string]any{"world": "creative", "released": archive}
+			}
+			if !maps.Equal(answer, want) {
+				t.Fatalf("%v, want %v", answer, want)
+			}
+			line := logged.String()
+			if tc.status == 400 {
+				if line != "" {
+					t.Fatalf("an unreadable request was logged: %s", line)
+				}
+				return
+			}
+			for _, want := range []string{"member@example.com", `"world":"creative"`, archive, tc.code} {
+				if !strings.Contains(line, want) {
+					t.Fatalf("%s was not logged: %s", want, line)
+				}
+			}
+			if tc.status == 502 && (!strings.Contains(line, "AccessDenied") || strings.Contains(line, "private")) {
+				t.Fatalf("a failure must log AWS's code and not its message: %s", line)
+			}
+		})
 	}
 }
 

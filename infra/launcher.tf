@@ -154,6 +154,13 @@ resource "aws_iam_role_policy" "launcher" {
         Resource = [for key in local.goal_reading_keys : "${local.backup_bucket_arn}/${key}"]
       },
       {
+        # Without s3:DeleteObjectVersion a release only adds a delete marker, so it can be undone for 14 days (ADR 0011).
+        Sid      = "ReleaseKeptArchivesOnly"
+        Effect   = "Allow"
+        Action   = ["s3:DeleteObject"]
+        Resource = [for id in local.world_ids : "${local.backup_bucket_arn}/instances/${id}/crafty/keep/*"]
+      },
+      {
         Sid      = "ReadOnlyCloudflareToken"
         Effect   = "Allow"
         Action   = ["ssm:GetParameter"]

@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 )
 
 func object(key string, size int64, modified time.Time) s3types.Object {
@@ -340,5 +343,277 @@ func checkArchiveRestore(t *testing.T, w *worldsRig, name string, want int, code
 	wantTasks := []task{{Task: finishStartTask, World: "survival"}}
 	if body["state"] != Starting || r.ec2.starts != starts || !slices.Equal(w.sent, wantTasks) || r.session(t).RestoreKey != key || r.ssm.puts != 1 {
 		t.Fatalf("accepted restore %v, starts %d, follow-ups %v, session %+v", body, r.ec2.starts, w.sent, r.session(t))
+	}
+}
+
+const (
+	keptFile  = "keep/" + archiveFile
+	keptKey   = "instances/survival/crafty/" + keptFile
+	newerFile = "20261017T031500Z.tar.gz"
+	newerKey  = "instances/survival/crafty/" + newerFile
+)
+
+func releaseWithSplitPairs(t *testing.T) *worldsRig {
+	w := newWorlds(t)
+	w.holds(newerKey, keptKey)
+	w.bucket.pages = append(w.bucket.pages, []s3types.Object{object(newerKey+".sha256", 90, now), object(keptKey+".sha256", 90, now)})
+	return w
+}
+
+func (w *worldsRig) holds(keys ...string) {
+	page := []s3types.Object{}
+	for _, key := range keys {
+		page = append(page, object(key, 100, now))
+	}
+	w.bucket.pages = [][]s3types.Object{page}
+}
+
+func (w *worldsRig) wantRelease(t *testing.T, body string, status int, code string, deleted ...string) {
+	t.Helper()
+	before, sent, listed := w.bucket.keys(), len(w.bucket.deleteRequests), len(w.bucket.asked)
+	log, logged := quiet()
+	server := &Server{Launcher: w.worlds, Log: log, StartFailed: func() { t.Error("a release counted as a failed start") }}
+	got, answer := serveBody(t, server, "POST", "/server/archives/release", body)
+	if got != status || code != "" && (answer["code"] != code || len(answer) != 1) {
+		t.Fatalf("%s: %d %v, want %d %s", body, got, answer, status, code)
+	}
+	for _, page := range w.bucket.asked[listed:] {
+		if aws.ToString(page.Bucket) != backupBucket || aws.ToString(page.Prefix) != "instances/survival/crafty/" {
+			t.Fatalf("listing bucket %q, prefix %q", aws.ToString(page.Bucket), aws.ToString(page.Prefix))
+		}
+	}
+	asked := []string{}
+	for _, input := range w.bucket.deleteRequests[sent:] {
+		if aws.ToString(input.Bucket) != backupBucket || input.VersionId != nil {
+			t.Fatalf("delete %+v", input)
+		}
+		asked = append(asked, aws.ToString(input.Key))
+	}
+	if !slices.Equal(asked, deleted) {
+		t.Fatalf("%s: deleted %q, want %q", body, asked, deleted)
+	}
+	want := slices.DeleteFunc(before, func(key string) bool { return slices.Contains(deleted, key) && w.bucket.deleteErrs[key] == nil })
+	if held := w.bucket.keys(); !slices.Equal(held, want) {
+		t.Fatalf("%s: the bucket holds %q, want %q", body, held, want)
+	}
+	if status == 502 && strings.Contains(logged.String(), "private") {
+		t.Fatalf("an AWS message was logged: %s", logged.String())
+	}
+}
+
+func releaseBody(archive string) string {
+	return fmt.Sprintf(`{"world":"survival","archive":%q}`, archive)
+}
+
+func TestReleaseDeletesAKeptArchiveThenItsChecksum(t *testing.T) {
+	for name, tc := range map[string]struct {
+		caller func(*http.Request) bool
+		body   string
+	}{
+		"a site's role":              {func(*http.Request) bool { return false }, releaseBody(keptFile)},
+		"an operator":                {anyone, releaseBody(keptFile)},
+		"the first world by default": {anyone, `{"archive":"` + keptFile + `"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := releaseWithSplitPairs(t)
+			log, _ := quiet()
+			server := &Server{Launcher: w.worlds, Log: log, Operator: tc.caller}
+			code, answer := serveBody(t, server, "POST", "/server/archives/release", tc.body)
+			if code != 200 || len(answer) != 2 || answer["world"] != "survival" || answer["released"] != keptFile {
+				t.Fatalf("%d %v", code, answer)
+			}
+			if held := w.bucket.keys(); !slices.Equal(held, []string{newerKey, newerKey + ".sha256"}) {
+				t.Fatalf("the bucket holds %q", held)
+			}
+			if d := w.bucket.deleteRequests; len(d) != 2 || aws.ToString(d[0].Key) != keptKey || aws.ToString(d[1].Key) != keptKey+".sha256" {
+				t.Fatalf("deletes %+v", d)
+			}
+			if w.survival.ssm.puts != 0 || w.survival.ec2.starts != 0 || len(w.survival.ssm.commands) != 0 || len(w.sent) != 0 {
+				t.Fatal("a release touched the host or its record")
+			}
+			w.wantRelease(t, tc.body, 404, "archive_not_found")
+		})
+	}
+}
+
+func TestReleaseNeedsANewerCompleteOrdinaryArchive(t *testing.T) {
+	const prefix = "instances/survival/crafty/"
+	kept := []string{keptKey, keptKey + ".sha256"}
+	pair := func(key string) []string { return []string{key, key + ".sha256"} }
+	for name, others := range map[string][]string{
+		"nothing else":                   nil,
+		"the archive it was copied from": pair(archiveKey),
+		"an older one":                   pair(prefix + "20261016T031459Z.tar.gz"),
+		"a newer one without a checksum": {newerKey},
+		"a newer checksum alone":         {newerKey + ".sha256"},
+		"a newer kept one":               pair(prefix + "keep/" + newerFile),
+		"another world's":                pair("instances/creative/crafty/" + newerFile),
+		"a name that is no date":         pair(prefix + "20261399T031500Z.tar.gz"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorlds(t)
+			w.holds(append(slices.Clone(kept), others...)...)
+			w.wantRelease(t, releaseBody(keptFile), 409, "no_newer_archive")
+		})
+	}
+	t.Run("half released", func(t *testing.T) {
+		w := newWorlds(t)
+		w.holds(keptKey + ".sha256")
+		w.wantRelease(t, releaseBody(keptFile), 409, "no_newer_archive")
+	})
+
+	t.Run("S3 stored the older archive later", func(t *testing.T) {
+		w := newWorlds(t)
+		w.bucket.pages = [][]s3types.Object{{
+			object(keptKey, 100, now), object(keptKey+".sha256", 90, now),
+			object(archiveKey, 100, now.Add(time.Hour)), object(archiveKey+".sha256", 90, now.Add(time.Hour)),
+		}}
+		w.wantRelease(t, releaseBody(keptFile), 409, "no_newer_archive")
+	})
+
+	t.Run("a legacy archive still needs a separate checksum", func(t *testing.T) {
+		const legacy, legacyKept = prefix + "20261010T120000Z.tar.gz", "keep/20261009T120000Z.tar.gz"
+		w := newWorlds(t)
+		w.holds(prefix+legacyKept, prefix+legacyKept+".sha256", legacy)
+		w.wantRelease(t, releaseBody(legacyKept), 409, "no_newer_archive")
+		w.holds(prefix+legacyKept, prefix+legacyKept+".sha256", legacy, legacy+".sha256")
+		w.wantRelease(t, releaseBody(legacyKept), 200, "", prefix+legacyKept, prefix+legacyKept+".sha256")
+	})
+}
+
+func TestReleaseOfARestoredArchiveNeedsAnArchiveSinceTheRestore(t *testing.T) {
+	accepted := time.Date(2026, 10, 18, 12, 0, 0, 500_000_000, time.UTC)
+	for _, outcome := range []string{RestoreAccepted, RestoreConfirmed, RestoreFailed} {
+		for _, tc := range []struct {
+			name, restored, made string
+			at                   time.Time
+			status               int
+		}{
+			{"none since", keptFile, "20261017T031500Z", accepted, 409},
+			{"half a second before", keptFile, "20261018T120000Z", accepted, 409},
+			{"in the same instant", keptFile, "20261018T120000Z", accepted.Truncate(time.Second), 409},
+			{"after it", keptFile, "20261018T120001Z", accepted, 200},
+			{"another archive restored", archiveFile, "20261017T031500Z", accepted, 200},
+			{"a restore from before the kept archive", keptFile, "20261016T031500Z", accepted.AddDate(0, -1, 0), 409},
+		} {
+			t.Run(outcome+" "+tc.name, func(t *testing.T) {
+				w := newWorlds(t)
+				made := "instances/survival/crafty/" + tc.made + ".tar.gz"
+				w.holds(keptKey, keptKey+".sha256", made, made+".sha256")
+				w.survival.setSession(t, Session{Phase: Stopped, RequestedAt: accepted.Add(time.Hour), LastRestore: RestoreReceipt{
+					Archive: tc.restored, AcceptedAt: tc.at.Format(time.RFC3339Nano), Outcome: outcome,
+				}})
+				if tc.status == 200 {
+					w.wantRelease(t, releaseBody(keptFile), 200, "", keptKey, keptKey+".sha256")
+					return
+				}
+				w.wantRelease(t, releaseBody(keptFile), 409, "no_newer_archive")
+			})
+		}
+	}
+
+	t.Run("a record without a receipt", func(t *testing.T) {
+		w := releaseWithSplitPairs(t)
+		w.survival.setSession(t, Session{Phase: Failed, RequestedAt: accepted, RestoreKey: keptKey})
+		w.wantRelease(t, releaseBody(keptFile), 409, "no_newer_archive")
+	})
+}
+
+func TestReleaseWaitsForARestoreOfThatArchive(t *testing.T) {
+	restoring := func(r *rig, archive string, at time.Time) Session {
+		return Session{Phase: Restoring, RequestedAt: at, RestoreKey: r.launcher.restoreKey(archive), LastRestore: acceptedRestore(archive, at)}
+	}
+	t.Run("same copy even past the deadline", func(t *testing.T) {
+		w := releaseWithSplitPairs(t)
+		for _, at := range []time.Time{now, now.Add(-2 * restoreDeadline)} {
+			w.survival.setSession(t, restoring(w.survival, keptFile, at))
+			w.wantRelease(t, releaseBody(keptFile), 409, "restore_in_progress")
+		}
+	})
+	t.Run("restore accepted during listing", func(t *testing.T) {
+		w := releaseWithSplitPairs(t)
+		w.bucket.onList = func() { w.survival.setSession(t, restoring(w.survival, keptFile, now)) }
+		w.wantRelease(t, releaseBody(keptFile), 409, "restore_in_progress")
+	})
+	t.Run("different archive or world", func(t *testing.T) {
+		w := releaseWithSplitPairs(t)
+		w.survival.setSession(t, restoring(w.survival, archiveFile, now))
+		w.creative.setSession(t, restoring(w.creative, keptFile, now))
+		w.wantRelease(t, releaseBody(keptFile), 200, "", keptKey, keptKey+".sha256")
+	})
+}
+
+func TestReleaseRefusesWhatItCannotConfirm(t *testing.T) {
+	private := &smithy.GenericAPIError{Code: "AccessDenied", Message: "private role"}
+	for name, setUp := range map[string]func(w *worldsRig){
+		"the first page failed":      func(w *worldsRig) { w.bucket.err = private },
+		"the second page failed":     func(w *worldsRig) { w.bucket.err, w.bucket.errPage = private, 1 },
+		"the listing was cut short":  func(w *worldsRig) { w.bucket.missingToken = true },
+		"the record cannot be read":  func(w *worldsRig) { w.survival.ssm.getErr = private },
+		"the record is not a record": func(w *worldsRig) { w.survival.ssm.params[stateName] = `"private"` },
+		"the phase is unknown":       func(w *worldsRig) { w.survival.setSession(t, Session{Phase: "private", RequestedAt: now}) },
+		"the receipt has no time": func(w *worldsRig) {
+			w.survival.setSession(t, Session{Phase: Stopped, RequestedAt: now, LastRestore: RestoreReceipt{Archive: keptFile, AcceptedAt: "private", Outcome: RestoreConfirmed}})
+		},
+		"the receipt has no outcome": func(w *worldsRig) {
+			w.survival.setSession(t, Session{Phase: Stopped, RequestedAt: now, LastRestore: RestoreReceipt{Archive: archiveFile, AcceptedAt: now.Format(time.RFC3339Nano)}})
+		},
+		"a restore without its record": func(w *worldsRig) { w.survival.setSession(t, Session{Phase: Restoring, RequestedAt: now}) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := releaseWithSplitPairs(t)
+			setUp(w)
+			code := "release_unconfirmed"
+			if w.bucket.err != nil || w.bucket.missingToken {
+				code = "archives_unconfirmed"
+			}
+			w.wantRelease(t, releaseBody(keptFile), 502, code)
+		})
+	}
+}
+
+func TestReleaseFinishesWhatAnEarlierOneLeft(t *testing.T) {
+	refused := &smithy.GenericAPIError{Code: "AccessDenied", Message: "private role"}
+	w := releaseWithSplitPairs(t)
+	w.bucket.deleteErrs = map[string]error{keptKey: refused}
+	w.wantRelease(t, releaseBody(keptFile), 502, "release_unconfirmed", keptKey)
+	w.bucket.deleteErrs = map[string]error{keptKey + ".sha256": refused}
+	w.wantRelease(t, releaseBody(keptFile), 502, "release_unconfirmed", keptKey, keptKey+".sha256")
+	w.bucket.deleteErrs = nil
+	w.wantRelease(t, releaseBody(keptFile), 200, "", keptKey+".sha256")
+	w.wantRelease(t, releaseBody(keptFile), 404, "archive_not_found")
+}
+
+func TestReleaseOfAKeptArchiveWithoutAChecksum(t *testing.T) {
+	w := newWorlds(t)
+	w.holds(newerKey, newerKey+".sha256", keptKey)
+	w.wantRelease(t, releaseBody(keptFile), 200, "", keptKey)
+}
+
+func TestReleaseTakesOnlyAKeptArchivesName(t *testing.T) {
+	w := releaseWithSplitPairs(t)
+	bodies := map[string]string{
+		"no body":              "",
+		"not JSON":             keptFile,
+		"null":                 "null",
+		"no archive":           `{"world":"survival"}`,
+		"a number":             `{"archive":20261016}`,
+		"over 1 KiB":           releaseBody(keptFile) + strings.Repeat(" ", 1<<10),
+		"over 1 KiB of fields": `{"archive":"` + keptFile + `","padding":"` + strings.Repeat("x", 1<<10) + `"}`,
+	}
+	for _, archive := range []string{
+		"", archiveFile, archiveFile + ".sha256", keptFile + ".sha256", keptKey, archiveKey, "/" + keptFile,
+		"instances/creative/crafty/" + keptFile, "keep/../" + archiveFile, "../creative/crafty/" + keptFile, "keep/keep/" + archiveFile,
+		"keep//" + archiveFile, "keep/", "keep/*", keptFile + "\n", keptFile + "?versionId=1", "keep/20261399T031500Z.tar.gz",
+		"keep/00000101T000000Z.tar.gz", "Keep/" + archiveFile,
+	} {
+		bodies[archive] = releaseBody(archive)
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) { w.wantRelease(t, body, 400, "bad_request") })
+	}
+	w.wantRelease(t, `{"world":"nether","archive":"`+keptFile+`"}`, 409, "unknown_world")
+	if len(w.bucket.asked) != 0 {
+		t.Fatalf("a refused request listed %d pages", len(w.bucket.asked))
 	}
 }

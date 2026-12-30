@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 
@@ -25,6 +26,38 @@ type fakeS3 struct {
 	objects      map[string][]byte
 	getErr       error
 	got          []string
+
+	deleteRequests []s3.DeleteObjectInput
+	deleteErrs     map[string]error
+}
+
+func (f *fakeS3) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput, _ ...func(*s3.Options)) (*s3.DeleteObjectOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := aws.ToString(input.Key)
+	f.deleteRequests = append(f.deleteRequests, *input)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := f.deleteErrs[key]; err != nil {
+		return nil, err
+	}
+	for i, page := range f.pages {
+		f.pages[i] = slices.DeleteFunc(slices.Clone(page), func(o s3types.Object) bool { return aws.ToString(o.Key) == key })
+	}
+	return &s3.DeleteObjectOutput{DeleteMarker: aws.Bool(true)}, nil
+}
+
+func (f *fakeS3) keys() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	held := []string{}
+	for _, page := range f.pages {
+		for _, object := range page {
+			held = append(held, aws.ToString(object.Key))
+		}
+	}
+	return held
 }
 
 func (f *fakeS3) GetObject(ctx context.Context, input *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {

@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+
+	"github.com/aws/smithy-go"
 )
 
 // MemberHeader names the Member the site acts for. Only the site can reach this function (the-lobby ADR 0006),
@@ -17,8 +19,8 @@ import (
 const MemberHeader = "X-Lobby-Member"
 
 // Server is the web side the site and the operator's workflow call: GET /server, POST /server/start,
-// POST /server/stop, GET and POST /server/allowlist, GET /server/archives, GET and POST /server/restore, GET and
-// POST /server/operators, GET /server/totals, GET /mods and POST /mods.
+// POST /server/stop, GET and POST /server/allowlist, GET /server/archives, POST /server/archives/release, GET and
+// POST /server/restore, GET and POST /server/operators, GET /server/totals, GET /mods and POST /mods.
 type Server struct {
 	Launcher interface {
 		// Worlds answers the worlds' ids in the order the page shows them. The first is the default.
@@ -29,6 +31,7 @@ type Server struct {
 		AllowlistPlayers(context.Context) ([]PlayerName, error)
 		Allowlist(context.Context, AllowlistRequest) (AllowlistResult, error)
 		Archives(ctx context.Context, world string) (ArchiveList, error)
+		Release(ctx context.Context, world, archive string) error
 		Totals(ctx context.Context, world string) (Totals, error)
 		Contributions(ctx context.Context, query ContributionQuery) (Contributions, error)
 		Restore(ctx context.Context, world, archive string) (Status, bool, error)
@@ -105,6 +108,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /server/allowlist", s.allowlistPlayers)
 	mux.HandleFunc("POST /server/allowlist", s.allowlist)
 	mux.HandleFunc("GET /server/archives", s.archives)
+	mux.HandleFunc("POST /server/archives/release", s.release)
 	mux.HandleFunc("GET /server/totals", s.totals)
 	mux.HandleFunc("GET /server/restore", s.restoreReport)
 	mux.HandleFunc("POST /server/restore", s.restore)
@@ -310,6 +314,59 @@ func (s *Server) archives(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"code": "archives_unconfirmed"})
 	default:
 		writeJSON(w, http.StatusOK, list)
+	}
+}
+
+// release deletes the kept archive a site or an operator names. The body is {"archive":
+// "keep/20261213T110000Z.tar.gz"}, and may carry {"world": "creative"} beside it. A site offers it only to a Member
+// with its minecraft-admin grant.
+func (s *Server) release(w http.ResponseWriter, r *http.Request) {
+	member := r.Header.Get(MemberHeader)
+	var request struct {
+		World   string `json:"world"`
+		Archive string `json:"archive"`
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<10))
+	if err != nil || json.Unmarshal(body, &request) != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "bad_request"})
+		return
+	}
+	world := s.world(request.World)
+	refuse := func(status int, reason string) {
+		s.Log.Info("release refused", "member", member, "world", world, "archive", request.Archive, "reason", reason)
+		writeJSON(w, status, map[string]string{"code": reason})
+	}
+	err = s.Launcher.Release(r.Context(), world, request.Archive)
+	switch {
+	case errors.Is(err, ErrBadReleaseRequest):
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "bad_request"})
+	case errors.Is(err, ErrUnknownWorld):
+		if !identifier.MatchString(world) {
+			world = "<invalid>"
+		}
+		refuse(http.StatusConflict, "unknown_world")
+	case errors.Is(err, ErrArchiveNotFound):
+		refuse(http.StatusNotFound, "archive_not_found")
+	case errors.Is(err, ErrNoNewerArchive):
+		refuse(http.StatusConflict, "no_newer_archive")
+	case errors.Is(err, ErrRestoreInProgress):
+		refuse(http.StatusConflict, "restore_in_progress")
+	case err != nil:
+		code := "release_unconfirmed"
+		if errors.Is(err, ErrArchivesUnconfirmed) {
+			code = "archives_unconfirmed"
+		}
+		// AWS names its account and roles in a refusal's message, so only the refusal's code is logged.
+		var refused smithy.APIError
+		awsCode := ""
+		if errors.As(err, &refused) {
+			awsCode = refused.ErrorCode()
+		}
+		s.Log.Error("release", "member", member, "world", world, "archive", request.Archive, "reason", code, "aws_code", awsCode)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"code": code})
+	default:
+		s.Log.Info("release", "member", member, "world", world, "archive", request.Archive)
+		writeJSON(w, http.StatusOK, map[string]string{"world": world, "released": request.Archive})
 	}
 }
 
