@@ -122,6 +122,7 @@ type fakeSSM struct {
 	host       string   // the one host it sends commands to
 	writable   []string // the parameters its owner may write
 	params     map[string]string
+	reads      []string
 	getErr     error
 	putErr     error
 	sendErr    error
@@ -139,6 +140,7 @@ type fakeSSM struct {
 func (f *fakeSSM) GetParameter(_ context.Context, input *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.reads = append(f.reads, aws.ToString(input.Name))
 	if f.getErr != nil {
 		return nil, f.getErr
 	}
@@ -318,14 +320,15 @@ func TestStatusFollowsTheHost(t *testing.T) {
 	}
 }
 
-func TestStatusConfirmsTheRecordWhenTheHostChangesDuringARead(t *testing.T) {
+func TestStatusConfirmsTheRecordWhenItChangesDuringTheHostRead(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		host   ec2types.InstanceStateName
-		before Session
-		after  Session
-		want   string
-		hidden bool
+		name    string
+		host    ec2types.InstanceStateName
+		hostErr error
+		before  Session
+		after   Session
+		want    string
+		hidden  bool
 	}{
 		{
 			name: "a retried start has reached EC2", host: ec2types.InstanceStateNamePending,
@@ -339,9 +342,46 @@ func TestStatusConfirmsTheRecordWhenTheHostChangesDuringARead(t *testing.T) {
 			after:  Session{RequestedAt: now, Phase: Stopping, DNS: "pending"},
 			want:   Stopped, hidden: true,
 		},
+		{
+			name: "a repeated stop finished DNS parking", host: ec2types.InstanceStateNameStopped,
+			before: Session{RequestedAt: now, Phase: Stopped, DNS: "failed"},
+			after:  Session{RequestedAt: now, Phase: Stopped, DNS: "current"},
+			want:   Stopped,
+		},
+		{
+			name: "DNS failed as the game came up", host: ec2types.InstanceStateNameRunning,
+			before: Session{RequestedAt: now, Phase: Starting},
+			after:  Session{RequestedAt: now, LaunchTime: now, Phase: Ready, DNS: "failed"},
+			want:   Ready, hidden: true,
+		},
+		{
+			name: "DNS failed before EC2 returned an error", hostErr: errors.New("host unavailable"),
+			before: Session{RequestedAt: now, Phase: Starting},
+			after:  Session{RequestedAt: now, LaunchTime: now, Phase: Ready, DNS: "failed"},
+			want:   Unknown, hidden: true,
+		},
+		{
+			name: "a stop was accepted while the game answered", host: ec2types.InstanceStateNameRunning,
+			before: Session{RequestedAt: now, LaunchTime: now, Phase: Ready, DNS: "current"},
+			after:  Session{RequestedAt: now, LaunchTime: now, Phase: Stopping},
+			want:   Stopping,
+		},
+		{
+			name: "the first stop of a manually started game", host: ec2types.InstanceStateNameRunning,
+			after: Session{RequestedAt: now, LaunchTime: now, Phase: Stopping},
+			want:  Stopping,
+		},
+		{
+			name: "a pending start failed", host: ec2types.InstanceStateNamePending,
+			before: Session{RequestedAt: now, Phase: Starting},
+			after:  Session{RequestedAt: now, Phase: Failed},
+			want:   Failed,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRig(tc.host, 0)
+			r.ec2.err = tc.hostErr
+			r.gameUp = true
 			r.setSession(t, tc.before)
 			read := make(chan struct{})
 			r.ssm.onGet = func() error {
@@ -360,7 +400,7 @@ func TestStatusConfirmsTheRecordWhenTheHostChangesDuringARead(t *testing.T) {
 				r.setSession(t, tc.after)
 			}
 			status, err := r.launcher.Status(t.Context())
-			if err != nil || status.State != tc.want || (status.Connection.Java == nil) != tc.hidden {
+			if !errors.Is(err, tc.hostErr) || status.State != tc.want || (status.Connection.Java == nil) != tc.hidden || (status.Connection.Bedrock == nil) != tc.hidden {
 				t.Fatalf("status %+v, err=%v", status, err)
 			}
 		})
@@ -437,9 +477,8 @@ func TestWorldIdleStopTime(t *testing.T) {
 			if tc.record != "" {
 				r.ssm.params[idleStateName] = tc.record
 			}
-			var describes, reads int
+			var describes int
 			r.ec2.onDescribe = func() { describes++ }
-			r.ssm.onGet = func() error { reads++; return nil }
 			log, _ := quiet()
 			server := &Server{Launcher: w.worlds, Log: log}
 			check := func(state, want string) {
@@ -461,8 +500,9 @@ func TestWorldIdleStopTime(t *testing.T) {
 				}
 			}
 			check(tc.state, tc.want)
-			if describes != 1 || reads != 2 || tc.state == Ready && len(r.pinged) != 1 {
-				t.Fatalf("describes=%d parameter reads=%d pings=%d", describes, reads, len(r.pinged))
+			wantReads := []string{stateName, stateName, idleStateName}
+			if describes != 1 || !slices.Equal(r.ssm.reads, wantReads) || tc.state == Ready && len(r.pinged) != 1 {
+				t.Fatalf("describes=%d parameter reads=%v pings=%d", describes, r.ssm.reads, len(r.pinged))
 			}
 			if tc.want != "" {
 				code, body := serve(t, server, "POST", "/server/start")

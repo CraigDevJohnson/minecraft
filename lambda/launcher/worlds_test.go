@@ -423,7 +423,7 @@ func TestAStatusReadsHostsAndRecordsTogether(t *testing.T) {
 	}
 }
 
-func TestAFailedReadIsUnknownWithoutAnotherReadOfTheRecord(t *testing.T) {
+func TestStatusReadFailuresKeepHostErrorPrecedenceAndHideUnconfirmedDNS(t *testing.T) {
 	noHost, noRecord := errors.New("no host"), errors.New("no record")
 	hidden, addressed := Status{Name: "Survival", State: Unknown}, reachable("survival", "Survival", Unknown)
 	for _, tc := range []struct {
@@ -432,11 +432,12 @@ func TestAFailedReadIsUnknownWithoutAnotherReadOfTheRecord(t *testing.T) {
 		dns          string
 		want         Status
 		err          error
+		reads        int
 	}{
-		{"host", noHost, nil, "current", addressed, noHost},
-		{"host after a DNS failure", noHost, nil, "failed", hidden, noHost},
-		{"record", nil, noRecord, "current", hidden, noRecord},
-		{"both", noHost, noRecord, "current", hidden, noHost},
+		{"host", noHost, nil, "current", addressed, noHost, 2},
+		{"host after a DNS failure", noHost, nil, "failed", hidden, noHost, 2},
+		{"record", nil, noRecord, "current", hidden, noRecord, 1},
+		{"both", noHost, noRecord, "current", hidden, noHost, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newWorlds(t)
@@ -445,12 +446,13 @@ func TestAFailedReadIsUnknownWithoutAnotherReadOfTheRecord(t *testing.T) {
 			reads := 0
 			w.survival.ssm.onGet = func() error { reads++; return tc.record }
 			alone, aloneErr := w.worlds.Status(context.Background(), "survival")
-			if !reflect.DeepEqual(alone, tc.want) || !errors.Is(aloneErr, tc.err) || reads != 1 {
+			if !reflect.DeepEqual(alone, tc.want) || !errors.Is(aloneErr, tc.err) || reads != tc.reads {
 				t.Fatalf("alone: %+v err=%v after %d reads of the record", alone, aloneErr, reads)
 			}
+			reads = 0
 			together := w.worlds.Statuses(t.Context(), "")
-			if !reflect.DeepEqual(together[0].status, tc.want) || !errors.Is(together[0].err, tc.err) || reads != 2 {
-				t.Fatalf("together: %+v after %d reads of the record", together[0], reads-1)
+			if !reflect.DeepEqual(together[0].status, tc.want) || !errors.Is(together[0].err, tc.err) || reads != tc.reads {
+				t.Fatalf("together: %+v after %d reads of the record", together[0], reads)
 			}
 			if together[1].status.State != Stopped || together[1].err != nil {
 				t.Fatalf("creative: %+v", together[1])

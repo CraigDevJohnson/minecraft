@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -196,19 +197,16 @@ func (l *Launcher) statusOf(ctx context.Context, describe func(context.Context) 
 	var sessionErr error
 	var reading sync.WaitGroup
 	reading.Go(func() { session, sessionErr = l.loadSession(ctx) })
-	h, err := describe(ctx)
+	h, hostErr := describe(ctx)
 	reading.Wait()
-	if err != nil {
-		if sessionErr != nil {
-			session = unreadable
-		}
-		return l.answer(Unknown, session), err
-	}
-	if sessionErr == nil && l.sessionMayPredateHostChange(h, session) {
+	if sessionErr == nil && (hostErr != nil || h.needsSessionAfterDescribe(session)) {
 		session, sessionErr = l.loadSession(ctx)
 	}
 	if sessionErr != nil {
-		return l.answer(Unknown, unreadable), sessionErr
+		session = unreadable
+	}
+	if err := cmp.Or(hostErr, sessionErr); err != nil {
+		return l.answer(Unknown, session), err
 	}
 	game, err := l.classify(ctx, h, session)
 	if err != nil {
@@ -224,13 +222,12 @@ func (l *Launcher) statusOf(ctx context.Context, describe func(context.Context) 
 	return status, nil
 }
 
-func (l *Launcher) sessionMayPredateHostChange(h host, session Session) bool {
+func (h host) needsSessionAfterDescribe(session Session) bool {
 	switch h.state {
 	case ec2types.InstanceStateNameStopped:
-		return session.Phase == Stopping
+		return session.Phase == Stopping || unparked(session)
 	case ec2types.InstanceStateNamePending, ec2types.InstanceStateNameRunning:
-		_, current := l.sessionFor(h, session)
-		return current && (session.Phase == Failed || overdue(session, l.Now()))
+		return true
 	}
 	return false
 }

@@ -8,7 +8,9 @@ The site has one environment per hostname (dev, then production), and each site 
 
 Before it accepts the first request, the Lambda function makes two read-only calls in parallel for the first world. It asks EC2 for the host with `DescribeInstances` and SSM for the Launcher record with `GetParameter`. The AWS SDK resolves credentials to sign the calls and opens TLS connections that the first request can reuse.
 
-Both calls share a one-second limit. The Launcher logs any failure or timeout and serves requests as usual. It discards both answers. Each status request reads the current state, even the first one. The local HTTP server skips these startup calls.
+Both calls share a one-second limit. A stall can add that second to any cold start, including a follow-up run. The Launcher logs failures and timeouts, discards both answers and serves requests as usual. The local HTTP server skips these calls.
+
+Startup opens at most one connection to each service. Three simultaneous SSM reads can still need two more connections.
 
 ## What it answers
 
@@ -16,7 +18,7 @@ Both calls share a one-second limit. The Launcher logs any failure or timeout an
 
 The Launcher reads each world's SSM record while it asks EC2 for the hosts. For all worlds, it sends one `DescribeInstances` request and matches the hosts by instance ID. If that call fails, it asks for each host separately so a problem with one world need not hide the others.
 
-The Launcher checks the record again if a pending or running host has a failed or overdue request for that launch. It also rechecks a stopped host whose record still says `stopping`. That extra SSM read catches a retry or a pending DNS change that the first read could miss.
+For a pending or running host, the Launcher reads the record again after EC2 replies. A start can finish, DNS can fail or a stop can begin during the host read. The Launcher also confirms the record if EC2 fails or if a stopped host's record shows a stop or DNS change still in progress. If SSM fails, the answer is `unknown` with no address.
 
 The Launcher checks the worlds in parallel. A game that does not answer can take four seconds across two ping attempts of two seconds each.
 
@@ -346,7 +348,9 @@ The [Deploy workflow](cloud-controls.md#deploys) builds the package and runs the
 
 ## Cost
 
-A status request normally makes one EC2 call and reads one Launcher record per world from SSM. For a running host, the Launcher also checks the idle-stop record if configured and pings the game when needed. The page polls every 30 seconds while it is visible, or every 5 seconds during a start or stop, which stays well inside Lambda's free tier; a stop adds a few runs of the function while it follows the drain. A standard SecureString costs nothing. Each environment's alarm watches four metrics, about $0.40 a month per environment. Each world's host costs its compute only while it runs ([infrastructure](infrastructure.md#cost-review)).
+With three stopped worlds and DNS parked, a status request makes one EC2 call and three SSM reads. Each world that needs [a fresh record](#what-it-answers) adds one SSM read. For a running host, the Launcher also checks the idle-stop record if configured and pings the game when needed.
+
+The page polls every 30 seconds while it is visible, or every 5 seconds during a start or stop, which stays well inside Lambda's free tier. A stop adds a few runs of the function while it follows the drain. A standard SecureString costs nothing. Each environment's alarm watches four metrics, about $0.40 a month per environment. Each world's host costs its compute only while it runs ([infrastructure](infrastructure.md#cost-review)).
 
 ## Evidence limits
 
