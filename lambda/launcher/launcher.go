@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -11,6 +12,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -171,6 +174,8 @@ type Launcher struct {
 	// Adapter is the host adapter this launcher installs before each command that needs it.
 	Adapter *HostAdapter
 	Now     func() time.Time
+
+	tryParallelStatus atomic.Bool
 }
 
 type host struct {
@@ -184,16 +189,31 @@ var ErrNoServer = errors.New("no server is configured")
 
 // Status reports the server as players see it. AWS errors become unknown, never a guess.
 func (l *Launcher) Status(ctx context.Context) (Status, error) {
+	return l.statusOf(ctx, l.describeHost)
+}
+
+func (l *Launcher) statusOf(ctx context.Context, describe func(context.Context) (host, error)) (Status, error) {
 	if l.Config.HostID == "" {
 		return Status{}, ErrNoServer
 	}
-	h, err := l.describeHost(ctx)
-	if err != nil {
-		return l.unknown(ctx), err
+	var session Session
+	var sessionErr error
+	var reading sync.WaitGroup
+	parallel := l.tryParallelStatus.Load()
+	if parallel {
+		reading.Go(func() { session, sessionErr = l.loadSession(ctx) })
 	}
-	session, err := l.loadSession(ctx)
-	if err != nil {
-		return l.answer(Unknown, unreadable), err
+	h, hostErr := describe(ctx)
+	reading.Wait()
+	if !parallel || hostErr != nil || sessionErr != nil || !h.confirmsParking(session) {
+		session, sessionErr = l.loadSession(ctx)
+	}
+	l.tryParallelStatus.Store(hostErr == nil && sessionErr == nil && h.confirmsParking(session))
+	if sessionErr != nil {
+		session = unreadable
+	}
+	if err := cmp.Or(hostErr, sessionErr); err != nil {
+		return l.answer(Unknown, session), err
 	}
 	game, err := l.classify(ctx, h, session)
 	if err != nil {
@@ -207,6 +227,14 @@ func (l *Launcher) Status(ctx context.Context) (Status, error) {
 		status.KeptArchive = current.KeptArchive
 	}
 	return status, nil
+}
+
+func (s Session) parked() bool {
+	return s.Phase == Stopped && s.DNS == "current" && !s.LaunchTime.IsZero()
+}
+
+func (h host) confirmsParking(s Session) bool {
+	return h.state == ec2types.InstanceStateNameStopped && s.parked() && h.launchTime.Equal(s.LaunchTime)
 }
 
 // Start starts a stopped or failed server and answers its status. Repeating it while a start is under way,
@@ -887,6 +915,10 @@ func (l *Launcher) describeHost(ctx context.Context) (host, error) {
 	for _, reservation := range output.Reservations {
 		found = append(found, reservation.Instances...)
 	}
+	return l.hostIn(found)
+}
+
+func (l *Launcher) hostIn(found []ec2types.Instance) (host, error) {
 	if len(found) != 1 || aws.ToString(found[0].InstanceId) != l.Config.HostID || found[0].State == nil {
 		return host{}, errors.New("describe host: AWS returned an unexpected host")
 	}
@@ -900,8 +932,8 @@ func (l *Launcher) describeHost(ctx context.Context) (host, error) {
 	return h, nil
 }
 
-func (l *Launcher) loadSession(ctx context.Context) (Session, error) {
-	output, err := l.SSM.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(l.Config.StateParameter)})
+func (l *Launcher) loadSession(ctx context.Context, options ...func(*ssm.Options)) (Session, error) {
+	output, err := l.SSM.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(l.Config.StateParameter)}, options...)
 	if err != nil {
 		return Session{}, fmt.Errorf("read launcher state: %w", err)
 	}

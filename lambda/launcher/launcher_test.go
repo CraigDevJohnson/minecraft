@@ -40,17 +40,18 @@ var now = time.Date(2026, 10, 11, 16, 0, 0, 0, time.UTC)
 func init() { pollEvery = time.Millisecond }
 
 type fakeEC2 struct {
-	mu       sync.Mutex
-	host     string                       // the one host it describes, starts and stops
-	states   []ec2types.InstanceStateName // successive DescribeInstances answers; the last repeats
-	launch   time.Time
-	ip       string
-	err      error
-	startErr error
-	stopErr  error
-	starts   int
-	stops    int
-	// onDescribe runs at each DescribeInstances, before its answer.
+	mu              sync.Mutex
+	host            string                       // the one host it describes, starts and stops
+	states          []ec2types.InstanceStateName // successive DescribeInstances answers; the last repeats
+	launch          time.Time
+	ip              string
+	err             error
+	startErr        error
+	stopErr         error
+	starts          int
+	stops           int
+	singleHostCalls int
+	// onDescribe runs each time the host is described, before the answer.
 	onDescribe func()
 	// onStop runs at each StopInstances.
 	onStop func()
@@ -61,24 +62,33 @@ type fakeEC2 struct {
 func (f *fakeEC2) DescribeInstances(context.Context, *ec2.DescribeInstancesInput, ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.singleHostCalls++
+	instance, err := f.describe()
+	if err != nil {
+		return nil, err
+	}
+	return &ec2.DescribeInstancesOutput{Reservations: []ec2types.Reservation{{Instances: []ec2types.Instance{instance}}}}, nil
+}
+
+func (f *fakeEC2) describe() (ec2types.Instance, error) {
 	if f.onDescribe != nil {
 		f.onDescribe()
 	}
 	if f.err != nil {
-		return nil, f.err
+		return ec2types.Instance{}, f.err
 	}
 	state := f.states[0]
 	if len(f.states) > 1 {
 		f.states = f.states[1:]
 	}
 	instance := ec2types.Instance{InstanceId: aws.String(f.host), State: &ec2types.InstanceState{Name: state}}
-	if state == ec2types.InstanceStateNameRunning || state == ec2types.InstanceStateNamePending {
+	if state == ec2types.InstanceStateNameRunning || state == ec2types.InstanceStateNamePending || state == ec2types.InstanceStateNameStopped {
 		instance.LaunchTime = aws.Time(f.launch)
 	}
 	if state == ec2types.InstanceStateNameRunning {
 		instance.PublicIpAddress = aws.String(f.ip)
 	}
-	return &ec2.DescribeInstancesOutput{Reservations: []ec2types.Reservation{{Instances: []ec2types.Instance{instance}}}}, nil
+	return instance, nil
 }
 
 func (f *fakeEC2) StartInstances(_ context.Context, input *ec2.StartInstancesInput, _ ...func(*ec2.Options)) (*ec2.StartInstancesOutput, error) {
@@ -112,6 +122,7 @@ type fakeSSM struct {
 	host       string   // the one host it sends commands to
 	writable   []string // the parameters its owner may write
 	params     map[string]string
+	reads      []string
 	getErr     error
 	putErr     error
 	sendErr    error
@@ -129,6 +140,7 @@ type fakeSSM struct {
 func (f *fakeSSM) GetParameter(_ context.Context, input *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.reads = append(f.reads, aws.ToString(input.Name))
 	if f.getErr != nil {
 		return nil, f.getErr
 	}
@@ -308,6 +320,148 @@ func TestStatusFollowsTheHost(t *testing.T) {
 	}
 }
 
+func (r *rig) warmAfterStop(t *testing.T) {
+	t.Helper()
+	r.setSession(t, Session{RequestedAt: now.Add(-time.Minute), LaunchTime: now.Add(-time.Hour), Phase: Stopped, DNS: "current"})
+	r.launcher.Warm(t.Context())
+	r.ssm.reads = nil
+}
+
+func TestStatusConfirmsTheRecordWhenItChangesDuringTheHostRead(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		host    ec2types.InstanceStateName
+		hostErr error
+		before  Session
+		after   Session
+		want    string
+		hidden  bool
+	}{
+		{
+			name: "a retried start has reached EC2", host: ec2types.InstanceStateNamePending,
+			before: Session{RequestedAt: now.Add(-3 * time.Minute), Phase: Failed},
+			after:  Session{RequestedAt: now, Phase: Starting},
+			want:   Starting,
+		},
+		{
+			name: "a stop still owes DNS parking", host: ec2types.InstanceStateNameStopped,
+			before: Session{RequestedAt: now, Phase: Stopping},
+			after:  Session{RequestedAt: now, Phase: Stopping, DNS: "pending"},
+			want:   Stopped, hidden: true,
+		},
+		{
+			name: "a ready game stopped before DNS parking", host: ec2types.InstanceStateNameStopped,
+			before: Session{RequestedAt: now, LaunchTime: now, Phase: Ready, DNS: "current"},
+			after:  Session{RequestedAt: now, LaunchTime: now, Phase: Stopping, DNS: "pending"},
+			want:   Stopped, hidden: true,
+		},
+		{
+			name: "a ready game stopped and parking failed", host: ec2types.InstanceStateNameStopped,
+			before: Session{RequestedAt: now, LaunchTime: now, Phase: Ready, DNS: "current"},
+			after:  Session{RequestedAt: now, LaunchTime: now, Phase: Stopped, DNS: "failed"},
+			want:   Stopped, hidden: true,
+		},
+		{
+			name: "the first stop of a manual start is waiting for parking", host: ec2types.InstanceStateNameStopped,
+			after: Session{RequestedAt: now, LaunchTime: now, Phase: Stopping, DNS: "pending"},
+			want:  Stopped, hidden: true,
+		},
+		{
+			name: "an earlier launch was parked but this one was not", host: ec2types.InstanceStateNameStopped,
+			before: Session{RequestedAt: now.Add(-time.Hour), LaunchTime: now.Add(-time.Hour), Phase: Stopped, DNS: "current"},
+			after:  Session{RequestedAt: now, LaunchTime: now, Phase: Stopped, DNS: "failed"},
+			want:   Stopped, hidden: true,
+		},
+		{
+			name: "a repeated stop finished DNS parking", host: ec2types.InstanceStateNameStopped,
+			before: Session{RequestedAt: now, Phase: Stopped, DNS: "failed"},
+			after:  Session{RequestedAt: now, Phase: Stopped, DNS: "current"},
+			want:   Stopped,
+		},
+		{
+			name: "DNS failed as the game came up", host: ec2types.InstanceStateNameRunning,
+			before: Session{RequestedAt: now, Phase: Starting},
+			after:  Session{RequestedAt: now, LaunchTime: now, Phase: Ready, DNS: "failed"},
+			want:   Ready, hidden: true,
+		},
+		{
+			name: "DNS failed before EC2 returned an error", hostErr: errors.New("host unavailable"),
+			before: Session{RequestedAt: now, Phase: Starting},
+			after:  Session{RequestedAt: now, LaunchTime: now, Phase: Ready, DNS: "failed"},
+			want:   Unknown, hidden: true,
+		},
+		{
+			name: "a stop was accepted while the game answered", host: ec2types.InstanceStateNameRunning,
+			before: Session{RequestedAt: now, LaunchTime: now, Phase: Ready, DNS: "current"},
+			after:  Session{RequestedAt: now, LaunchTime: now, Phase: Stopping},
+			want:   Stopping,
+		},
+		{
+			name: "the first stop of a manually started game", host: ec2types.InstanceStateNameRunning,
+			after: Session{RequestedAt: now, LaunchTime: now, Phase: Stopping},
+			want:  Stopping,
+		},
+		{
+			name: "a pending start failed", host: ec2types.InstanceStateNamePending,
+			before: Session{RequestedAt: now, Phase: Starting},
+			after:  Session{RequestedAt: now, Phase: Failed},
+			want:   Failed,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(tc.host, 0)
+			r.warmAfterStop(t)
+			r.ec2.err = tc.hostErr
+			r.gameUp = true
+			r.setSession(t, tc.before)
+			read := make(chan struct{})
+			r.ssm.onGet = func() error {
+				r.ssm.onGet = nil
+				close(read)
+				return nil
+			}
+			r.ec2.onDescribe = func() {
+				select {
+				case <-read:
+				case <-time.After(5 * time.Second):
+					t.Fatal("the record read did not start")
+				}
+				r.ssm.mu.Lock()
+				defer r.ssm.mu.Unlock()
+				r.setSession(t, tc.after)
+			}
+			status, err := r.launcher.Status(t.Context())
+			if !errors.Is(err, tc.hostErr) || status.State != tc.want || (status.Connection.Java == nil) != tc.hidden || (status.Connection.Bedrock == nil) != tc.hidden {
+				t.Fatalf("status %+v, err=%v", status, err)
+			}
+			if len(r.ssm.reads) != 2 {
+				t.Fatalf("missed the confirmation read: %v", r.ssm.reads)
+			}
+			r.ec2.onDescribe = nil
+			r.ssm.reads = nil
+			_, _ = r.launcher.Status(t.Context())
+			if len(r.ssm.reads) != 1 {
+				t.Fatalf("kept guessing after the record changed: %v", r.ssm.reads)
+			}
+		})
+	}
+}
+
+func TestStatusHidesTheAddressIfItCannotConfirmDNSParking(t *testing.T) {
+	r := newRig(ec2types.InstanceStateNameStopped, 0)
+	r.warmAfterStop(t)
+	r.setSession(t, Session{RequestedAt: now, Phase: Stopping})
+	unavailable := errors.New("cannot read the parking record")
+	r.ssm.onGet = func() error {
+		r.ssm.onGet = func() error { return unavailable }
+		return nil
+	}
+	status, err := r.launcher.Status(t.Context())
+	if !errors.Is(err, unavailable) || status.State != Unknown || status.Connection != (Connection{}) {
+		t.Fatalf("status %+v, err=%v", status, err)
+	}
+}
+
 func TestReadyOnlyWhenTheGameAnswers(t *testing.T) {
 	r := newRig(ec2types.InstanceStateNameRunning, time.Hour)
 	r.gameUp = true
@@ -364,9 +518,8 @@ func TestWorldIdleStopTime(t *testing.T) {
 			if tc.record != "" {
 				r.ssm.params[idleStateName] = tc.record
 			}
-			var describes, reads int
+			var describes int
 			r.ec2.onDescribe = func() { describes++ }
-			r.ssm.onGet = func() error { reads++; return nil }
 			log, _ := quiet()
 			server := &Server{Launcher: w.worlds, Log: log}
 			check := func(state, want string) {
@@ -388,8 +541,9 @@ func TestWorldIdleStopTime(t *testing.T) {
 				}
 			}
 			check(tc.state, tc.want)
-			if describes != 1 || reads != 2 || tc.state == Ready && len(r.pinged) != 1 {
-				t.Fatalf("describes=%d parameter reads=%d pings=%d", describes, reads, len(r.pinged))
+			wantReads := []string{stateName, idleStateName}
+			if describes != 1 || !slices.Equal(r.ssm.reads, wantReads) || tc.state == Ready && len(r.pinged) != 1 {
+				t.Fatalf("describes=%d parameter reads=%v pings=%d", describes, r.ssm.reads, len(r.pinged))
 			}
 			if tc.want != "" {
 				code, body := serve(t, server, "POST", "/server/start")

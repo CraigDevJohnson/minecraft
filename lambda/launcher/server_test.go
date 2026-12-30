@@ -48,19 +48,21 @@ type fakeLauncher struct {
 	operators   OperatorsList
 	opResult    OperatorResult
 	opRequests  []OperatorRequest
-	// reading, when set, hears the world of each status read, and the read then waits for release.
-	reading chan string
-	release chan struct{}
 }
 
 func (f *fakeLauncher) Worlds() []string { return []string{"survival", "creative"} }
 
-func (f *fakeLauncher) Status(_ context.Context, world string) (Status, error) {
-	if f.reading != nil {
-		f.reading <- world
-		<-f.release
+func (f *fakeLauncher) Statuses(_ context.Context, one string) []statusResult {
+	worlds := f.Worlds()
+	if one != "" {
+		worlds = []string{one}
 	}
-	return f.answer(world)
+	var results []statusResult
+	for _, world := range worlds {
+		status, err := f.answer(world)
+		results = append(results, statusResult{world, status, err})
+	}
+	return results
 }
 
 // answer is a world's status, or the refusal of a world the launcher does not have.
@@ -203,33 +205,6 @@ func TestGetServer(t *testing.T) {
 	}
 	if code, body := serve(t, server, "GET", "/server?world=nether"); code != 409 || body["code"] != "unknown_world" {
 		t.Fatalf("%d %v", code, body)
-	}
-}
-
-func TestGetServerReadsTheWorldsSideBySide(t *testing.T) {
-	log, _ := quiet()
-	launcher := &fakeLauncher{status: Status{State: Stopped}, reading: make(chan string), release: make(chan struct{})}
-	server := &Server{Launcher: launcher, Log: log}
-	answered := make(chan int)
-	go func() {
-		recorder := httptest.NewRecorder()
-		server.Handler().ServeHTTP(recorder, httptest.NewRequest("GET", "/server", nil))
-		answered <- recorder.Code
-	}()
-	// Both reads are under way before either answers: the site waits seven seconds for the whole answer, and one
-	// world whose game does not answer takes four of them.
-	var reading []string
-	for range launcher.Worlds() {
-		select {
-		case world := <-launcher.reading:
-			reading = append(reading, world)
-		case <-time.After(5 * time.Second):
-			t.Fatalf("only %v was read while the first read waited", reading)
-		}
-	}
-	close(launcher.release)
-	if code := <-answered; code != 200 {
-		t.Fatalf("answered %d", code)
 	}
 }
 

@@ -25,7 +25,8 @@ type Server struct {
 	Launcher interface {
 		// Worlds answers the worlds' ids in the order the page shows them. The first is the default.
 		Worlds() []string
-		Status(ctx context.Context, world string) (Status, error)
+		// Statuses reads the named world, or every world in display order when world is empty.
+		Statuses(ctx context.Context, world string) []statusResult
 		Start(ctx context.Context, world string) (Status, bool, error)
 		Stop(ctx context.Context, world string, force bool) (Status, bool, error)
 		AllowlistPlayers(context.Context) ([]PlayerName, error)
@@ -134,34 +135,23 @@ func optionalBody(r *http.Request, request any) bool {
 	return len(bytes.TrimSpace(body)) == 0 || json.Unmarshal(body, request) == nil
 }
 
-// status answers every world, or with ?world=<id> that world alone in the shape a start or stop answers. The
-// worlds are read side by side, so the slowest one decides how long the answer takes, not their sum: the site
-// waits seven seconds, and a world whose game does not answer takes four.
+// status answers every world, or with ?world=<id> that world alone in the shape a start or stop answers.
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
-	ids := s.Launcher.Worlds()
 	one := r.URL.Query().Get("world")
-	if one != "" {
-		ids = []string{one}
-	}
-	statuses, errs := make([]Status, len(ids)), make([]error, len(ids))
-	var reads sync.WaitGroup
-	for i, id := range ids {
-		reads.Go(func() { statuses[i], errs[i] = s.Launcher.Status(r.Context(), id) })
-	}
-	reads.Wait()
-	worlds := make([]WorldStatus, len(ids))
-	for i, id := range ids {
+	results := s.Launcher.Statuses(r.Context(), one)
+	worlds := make([]WorldStatus, len(results))
+	for i, result := range results {
 		switch {
-		case errors.Is(errs[i], ErrUnknownWorld):
+		case errors.Is(result.err, ErrUnknownWorld):
 			writeJSON(w, http.StatusConflict, map[string]string{"code": "unknown_world"})
 			return
-		case errors.Is(errs[i], ErrNoServer):
+		case errors.Is(result.err, ErrNoServer):
 			writeJSON(w, http.StatusNotFound, map[string]string{"code": "no_server"})
 			return
-		case errs[i] != nil:
-			s.Log.Error("status", "world", id, "err", errs[i])
+		case result.err != nil:
+			s.Log.Error("status", "world", result.world, "err", result.err)
 		}
-		worlds[i] = WorldStatus{ID: id, Status: s.remember(id, statuses[i])}
+		worlds[i] = WorldStatus{ID: result.world, Status: s.remember(result.world, result.status)}
 	}
 	if one != "" {
 		writeJSON(w, http.StatusOK, worlds[0].Status)

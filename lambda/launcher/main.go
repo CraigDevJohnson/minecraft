@@ -209,6 +209,7 @@ func main() {
 	worlds := &Worlds{
 		Manifest:           manifest,
 		Launchers:          map[string]*Launcher{},
+		EC2:                ec2Client,
 		SSM:                ssmClient,
 		ModsParameter:      env.ModsParameter,
 		AllowlistParameter: env.AllowlistParameter,
@@ -251,6 +252,7 @@ func main() {
 		server.Operator = signedOperator(RoleNames(roles))
 		server.Site = signedSite(roles)
 		proxy := httpadapter.NewV2(server.Handler())
+		worlds.Launchers[env.Worlds[0].Instance].Warm(context.Background())
 		lambda.Start(func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var t task
 			if json.Unmarshal(raw, &t) == nil && t.Task != "" {
