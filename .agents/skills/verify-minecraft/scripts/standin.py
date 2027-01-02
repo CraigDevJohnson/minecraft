@@ -63,7 +63,7 @@ def default_ping_state() -> dict:
         "mode": "down",
         "players": 0,
         "max": 10,
-        "version": "Minecraft 26.3",
+        "version": "Minecraft 26.4.1",
         "motd": "Family Minecraft",
         "locked": False,
     }
@@ -1877,7 +1877,7 @@ class MinecraftPingServer:
                 payload = b"{bad-json"
             else:
                 payload = json.dumps({
-                    "version": {"name": ping_cfg.get("version", "Minecraft 26.3"), "protocol": 777},
+                    "version": {"name": ping_cfg.get("version", "Minecraft 26.4.1"), "protocol": 779},
                     "players": {
                         "max": int(ping_cfg.get("max", 10)),
                         "online": int(ping_cfg.get("players", 0)),
