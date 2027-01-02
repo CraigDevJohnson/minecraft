@@ -95,6 +95,27 @@ $C expect --step script-released-one --object-absent creative=keep/20261121T0000
 $C request GET "/server/archives?world=creative" --expect-status 200 --expect-contains keep/20261201T000000Z.tar.gz --expect-not-contains keep/20261121T000000Z --step only-refused-still-listed
 ```
 
+## Listing kept archives past 50 ordinary archives
+
+Run this block in either run above or in a fresh local run after `doctor`. It changes Adventure only, which the other blocks leave alone. The 50 added archives are newer than the kept copy and push Adventure's own ordinary archive out of the list.
+
+```sh
+C=.agents/skills/verify-minecraft/scripts/control-minecraft
+
+# Keep one copy, older than every ordinary archive.
+$C state archive add adventure keep/20261101T000000Z
+$C request GET "/server/archives?world=adventure" --expect-status 200 --expect-contains keep/20261101T000000Z.tar.gz --expect-contains 20261128T200000Z.tar.gz --step kept-listed-before-fifty
+$C expect --control --step fifty-not-added --object adventure=20261201T000000Z.tar.gz --object adventure=20261201T004900Z.tar.gz
+
+# Add 50 newer ordinary archives, for 51 in all.
+for minute in $(seq -w 0 49); do $C state archive add adventure "20261201T00${minute}00Z"; done
+$C expect --step fifty-added --object adventure=20261201T000000Z.tar.gz --object adventure=20261201T004900Z.tar.gz --object adventure=20261128T200000Z.tar.gz
+
+# The list holds the 50 newest ordinary archives, then the kept copy.
+$C request GET "/server/archives?world=adventure" --expect-status 200 --expect-contains keep/20261101T000000Z.tar.gz --expect-contains 20261201T000000Z.tar.gz --expect-contains 20261201T004900Z.tar.gz --expect-not-contains 20261128T200000Z.tar.gz --step kept-listed-past-fifty
+$C launcher-call --step script-lists-kept --expect-output "keep/20261101T000000Z.tar.gz" --expect-output "20261201T004900Z.tar.gz" archives --world adventure
+```
+
 ## Gotchas
 
 - The stand-in models delete markers without expiring versions. A plain delete hides one object behind a delete marker, and `state show creative` lists the markers. A delete that names a version, or a key outside `keep/`, gets `403`.
