@@ -6,7 +6,7 @@ Reads and updates per-world optional mod toggles in SSM (`MODS_PARAMETER`) for t
 
 - `GET /mods` reads `runtime/crafty/server.json` combined with `MODS_PARAMETER` to report each world's pinned mods, default flag, and enabled state.
 - `POST /mods` updates one mod (`{"world": "creative", "mod": "worldedit", "enabled": false}`) in SSM; disabled/enabled mod lists are delivered via `--mods=` during the host's next `start`.
-- `GET /server/archives?world=<id>` lists ordinary archives before `keep/` copies, newest first in each group. Only ordinary archives dated before 2026-10-11 UTC can appear without a matching `.sha256`.
+- `GET /server/archives?world=<id>` lists the 50 newest ordinary archives, then every complete `keep/` copy, newest first in each group. Only ordinary archives dated before 2026-10-11 UTC can appear without a matching `.sha256`.
 - `GET /server/restore?world=<id>` reads only the latest receipt. Add `&check=1` to check the World against the POST eligibility rule. Neither request sends a command or reads S3.
 - `POST /server/restore` checks the selected archive before recording a restore or starting EC2. Missing archives return `404 archive_not_found`, incomplete pairs return `409 archive_incomplete`, and a failed listing returns `502 archives_unconfirmed`.
 - `POST /server/archives/release` deletes a kept archive and then its `.sha256`, for a site or an operator. It returns `409 no_newer_archive` until the World has a newer complete ordinary archive. If the second delete fails, it returns `502 release_unconfirmed`, and the same request finishes the release.
@@ -93,6 +93,27 @@ $C launcher-call --step script-repeat --expect-exit 1 --expect-output "archive w
 $C launcher-call --step script-refusal --expect-exit 1 --expect-output "needs a newer ordinary archive" release --world creative --archive keep/20261201T000000Z.tar.gz
 $C expect --step script-released-one --object-absent creative=keep/20261121T000000Z.tar.gz --object-absent creative=keep/20261121T000000Z.tar.gz.sha256 --object creative=keep/20261201T000000Z.tar.gz --object creative=keep/20261201T000000Z.tar.gz.sha256 --object creative=20261129T180000Z.tar.gz
 $C request GET "/server/archives?world=creative" --expect-status 200 --expect-contains keep/20261201T000000Z.tar.gz --expect-not-contains keep/20261121T000000Z --step only-refused-still-listed
+```
+
+## Listing kept archives past 50 ordinary archives
+
+Run this block in either run above or in a fresh local run after `doctor`. It changes Adventure only, which the other blocks leave alone. The 50 added archives are newer than the kept copy and push Adventure's own ordinary archive out of the list.
+
+```sh
+C=.agents/skills/verify-minecraft/scripts/control-minecraft
+
+# Keep one copy, older than every ordinary archive.
+$C state archive add adventure keep/20261101T000000Z
+$C request GET "/server/archives?world=adventure" --expect-status 200 --expect-contains keep/20261101T000000Z.tar.gz --expect-contains 20261128T200000Z.tar.gz --step kept-listed-before-fifty
+$C expect --control --step fifty-not-added --object adventure=20261201T000000Z.tar.gz --object adventure=20261201T004900Z.tar.gz
+
+# Add 50 newer ordinary archives, for 51 in all.
+for minute in $(seq -w 0 49); do $C state archive add adventure "20261201T00${minute}00Z"; done
+$C expect --step fifty-added --object adventure=20261201T000000Z.tar.gz --object adventure=20261201T004900Z.tar.gz --object adventure=20261128T200000Z.tar.gz
+
+# The list holds the 50 newest ordinary archives, then the kept copy.
+$C request GET "/server/archives?world=adventure" --expect-status 200 --expect-json archives.0.name=20261201T004900Z.tar.gz --expect-json archives.49.name=20261201T000000Z.tar.gz --expect-json archives.50.name=keep/20261101T000000Z.tar.gz --expect-json archives.50.kept=true --expect-not-contains 20261128T200000Z.tar.gz --step kept-listed-past-fifty
+$C launcher-call --step script-lists-kept --expect-output "keep/20261101T000000Z.tar.gz" --expect-output "20261201T004900Z.tar.gz" archives --world adventure
 ```
 
 ## Gotchas

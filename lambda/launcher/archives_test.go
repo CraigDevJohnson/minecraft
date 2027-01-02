@@ -88,7 +88,7 @@ func TestArchivesListsOnlyCompleteKeptPairsAfterRegularArchives(t *testing.T) {
 	}
 }
 
-func TestArchivesLimitsTheChoicesAfterFilteringButRestoreCanReachOlderPairs(t *testing.T) {
+func TestArchivesLimitsTheOrdinaryChoicesAfterFilteringButRestoreCanReachOlderPairs(t *testing.T) {
 	w := newWorlds(t)
 	const prefix = "instances/survival/crafty/"
 	page := []s3types.Object{}
@@ -97,19 +97,58 @@ func TestArchivesLimitsTheChoicesAfterFilteringButRestoreCanReachOlderPairs(t *t
 		key := prefix + made.Format("20060102T150405Z.tar.gz")
 		page = append(page, object(key, 1, made), object(key+".sha256", 90, made))
 	}
-	kept := prefix + "keep/" + archiveFile
 	w.bucket.pages = [][]s3types.Object{page, {
 		object(prefix+archiveFile, 1, now),
-		object(kept, 1, now), object(kept+".sha256", 90, now),
+		object(keptKey, 1, now), object(keptKey+".sha256", 90, now),
 	}}
 	list, err := w.worlds.Archives(t.Context(), "survival")
-	if err != nil || len(list.Archives) != 50 {
+	if err != nil || len(list.Archives) != 51 {
 		t.Fatalf("%d archives, err %v", len(list.Archives), err)
 	}
-	if list.Archives[0].Name != "20261011T165000Z.tar.gz" || list.Archives[49].Name != "20261011T160100Z.tar.gz" {
-		t.Fatalf("first %s, last %s", list.Archives[0].Name, list.Archives[49].Name)
+	if list.Archives[0].Name != "20261011T165000Z.tar.gz" || list.Archives[49].Name != "20261011T160100Z.tar.gz" || list.Archives[50].Name != keptFile {
+		t.Fatalf("first %s, last ordinary %s, last %s", list.Archives[0].Name, list.Archives[49].Name, list.Archives[50].Name)
 	}
 	checkArchiveRestore(t, w, "20261011T160000Z.tar.gz", 202, "")
+}
+
+func TestArchivesListsEveryKeptPairAfterTheNewestOrdinaryArchives(t *testing.T) {
+	const prefix = "instances/survival/crafty/"
+	for name, kept := range map[string][]string{
+		"one kept pair":    {"keep/20261010T120000Z.tar.gz"},
+		"three kept pairs": {"keep/20261010T120000Z.tar.gz", "keep/20261009T120000Z.tar.gz", "keep/20261008T120000Z.tar.gz"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorlds(t)
+			page := []s3types.Object{}
+			for _, name := range slices.Backward(kept) {
+				page = append(page, object(prefix+name, 1, now), object(prefix+name+".sha256", 90, now))
+			}
+			want := []string{}
+			for minute := range 52 {
+				made := time.Date(2026, 10, 11, 16, minute, 0, 0, time.UTC)
+				name := made.Format("20060102T150405Z.tar.gz")
+				page = append(page, object(prefix+name, 1, made), object(prefix+name+".sha256", 90, made))
+				want = append(want, name)
+			}
+			slices.Reverse(want)
+			want = append(want[:50], kept...)
+			w.bucket.pages = [][]s3types.Object{page}
+			list, err := w.worlds.Archives(t.Context(), "survival")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := []string{}
+			for i, archive := range list.Archives {
+				if archive.Kept != (i >= 50) {
+					t.Errorf("row %d: %+v", i, archive)
+				}
+				got = append(got, archive.Name)
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("listed %q, want %q", got, want)
+			}
+		})
+	}
 }
 
 func TestArchivesOfAWorldWithoutAnyIsEmpty(t *testing.T) {
