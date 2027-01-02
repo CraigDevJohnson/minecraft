@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	maxArchives          = 50
+	maxOrdinaryArchives  = 50
 	checksumRequiredFrom = "20261011T000000Z.tar.gz"
 )
 
@@ -97,7 +97,8 @@ func (w *Worlds) listArchives(ctx context.Context, prefix, requested string) (ma
 	return pairs, nil
 }
 
-// Archives lists the archives the host adapter can try to restore, regular before kept, each newest first.
+// Archives lists the archives the host adapter can try to restore: the newest ordinary ones up to
+// maxOrdinaryArchives, then every kept one, each newest first.
 func (w *Worlds) Archives(ctx context.Context, world string) (ArchiveList, error) {
 	launcher, ok := w.Launchers[world]
 	if !ok {
@@ -108,9 +109,14 @@ func (w *Worlds) Archives(ctx context.Context, world string) (ArchiveList, error
 		return ArchiveList{}, err
 	}
 	archives := []Archive{}
+	ordinary := 0
 	for _, pair := range pairs {
-		if pair.check() == nil {
-			archives = append(archives, pair.archive)
+		if pair.check() != nil {
+			continue
+		}
+		archives = append(archives, pair.archive)
+		if !pair.archive.Kept {
+			ordinary++
 		}
 	}
 	slices.SortFunc(archives, func(a, b Archive) int {
@@ -122,7 +128,9 @@ func (w *Worlds) Archives(ctx context.Context, world string) (ArchiveList, error
 		}
 		return -1
 	})
-	return ArchiveList{World: world, Archives: archives[:min(len(archives), maxArchives)]}, nil
+	// Only ordinary archives are limited. A kept archive stays until someone releases it, so each one is listed.
+	archives = slices.Delete(archives, min(ordinary, maxOrdinaryArchives), ordinary)
+	return ArchiveList{World: world, Archives: archives}, nil
 }
 
 // Release removes one kept archive and its checksum. A retry after a partial release removes only what remains.

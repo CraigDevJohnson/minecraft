@@ -125,7 +125,7 @@ Update both Launchers before deploying the site that uses this read. Dev and pro
 
 A restore puts one archive back in place of a world, then starts its game ([crafty](crafty.md#recover-from-an-archive), [ADR 0006](../adr/0006-cloud-controls.md)). A site's role or an operator may ask for it, only for a stopped server, or for a running host whose last start or restore of this function failed, so the world it replaces is never one in play. The request accepts a timestamped archive name with an optional `keep/` prefix. The function builds the key under `instances/<world>/crafty/` for the selected world.
 
-Before recording the request, the Launcher checks S3 again for that exact key and its [required checksum](#archives). The check works even for a name outside the 50 displayed entries. These responses leave the host and the restore record alone.
+Before recording the request, the Launcher checks S3 again for that exact key and its [required checksum](#archives). The check works even for an ordinary archive outside the 50 the list shows. These responses leave the host and the restore record alone.
 
 | Response | What to do |
 | --- | --- |
@@ -177,7 +177,7 @@ Each start writes the record over the world's `whitelist.json` in that file's ow
 
 `GET /server/archives?world=creative` returns the world's ordinary archives first, then [kept archives](worlds.md#keep-a-rollback-point-before-a-loader-upgrade). Each group is newest first by timestamp. A kept entry includes `"kept": true` and a name like `keep/20261213T110000Z.tar.gz`. Pass the complete `name` to `POST /server/restore` as `archive`.
 
-The Launcher matches each archive with its `.tar.gz.sha256` file across all pages before limiting the response to 50 entries. Every kept copy needs this file. Ordinary archives dated before October 11, 2026 UTC can carry their checksum in S3 metadata, so they remain available without a separate file. The UTC timestamp in the name determines that exception. The host still verifies the downloaded bytes against the recorded SHA-256 before replacing the world.
+The Launcher matches each archive with its `.tar.gz.sha256` file across all pages. The 50-entry limit then applies to ordinary archives only, so the response holds the 50 newest of them and every complete kept copy. A kept copy is complete when it has this file. Ordinary archives dated before October 11, 2026 UTC can carry their checksum in S3 metadata, so they remain available without a separate file. The UTC timestamp in the name determines that exception. The host still verifies the downloaded bytes against the recorded SHA-256 before replacing the world.
 
 Each entry also has `size` in bytes and `modified`, the time S3 stored that object in UTC. The listing omits checksum files. [Pruning](../adr/0004-crafty-multiverse-rebuild.md#weekly-recovery-points) normally leaves up to 18 ordinary recovery points per world. Incomplete uploads and failed cleanups can leave extras. No `world` means the first world. An unknown world returns `409` with `unknown_world`. A failed S3 listing returns `502` with `archives_unconfirmed`.
 
@@ -187,7 +187,7 @@ The function lists the bucket with `s3:ListBucket` on those prefixes only, which
 
 `POST /server/archives/release` deletes one kept archive, then its `.sha256` file. A site's role and an operator may both call it ([ADR 0011](../adr/0011-minecraft-admin-keeps-players-and-archives.md#amendment-for-releases-2026-12-27)). The [worlds runbook](worlds.md#keep-a-rollback-point-before-a-loader-upgrade) says when to release a copy and how to bring one back.
 
-The Launcher checks the whole archive listing, including entries beyond the 50 shown. All of these conditions must hold.
+The Launcher checks the whole archive listing, including ordinary archives beyond the 50 shown. The limit never hides a complete kept copy. All of these conditions must hold.
 
 - The world must have an ordinary archive with its `.sha256` file. The timestamp in its name must be later than the kept copy's timestamp.
 - If the world's last accepted restore was of this copy, that ordinary archive must also be later than the time the restore was accepted. This applies whatever the restore's outcome was.

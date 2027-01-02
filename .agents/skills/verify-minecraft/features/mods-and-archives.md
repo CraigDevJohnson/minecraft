@@ -6,7 +6,7 @@ Reads and updates per-world optional mod toggles in SSM (`MODS_PARAMETER`) for t
 
 - `GET /mods` reads `runtime/crafty/server.json` combined with `MODS_PARAMETER` to report each world's pinned mods, default flag, and enabled state.
 - `POST /mods` updates one mod (`{"world": "creative", "mod": "worldedit", "enabled": false}`) in SSM; disabled/enabled mod lists are delivered via `--mods=` during the host's next `start`.
-- `GET /server/archives?world=<id>` lists ordinary archives before `keep/` copies, newest first in each group. Only ordinary archives dated before 2026-10-11 UTC can appear without a matching `.sha256`.
+- `GET /server/archives?world=<id>` lists the 50 newest ordinary archives, then every complete `keep/` copy, newest first in each group. Only ordinary archives dated before 2026-10-11 UTC can appear without a matching `.sha256`.
 - `GET /server/restore?world=<id>` reads only the latest receipt. Add `&check=1` to check the World against the POST eligibility rule. Neither request sends a command or reads S3.
 - `POST /server/restore` checks the selected archive before recording a restore or starting EC2. Missing archives return `404 archive_not_found`, incomplete pairs return `409 archive_incomplete`, and a failed listing returns `502 archives_unconfirmed`.
 - `POST /server/archives/release` deletes a kept archive and then its `.sha256`, for a site or an operator. It returns `409 no_newer_archive` until the World has a newer complete ordinary archive. If the second delete fails, it returns `502 release_unconfirmed`, and the same request finishes the release.
