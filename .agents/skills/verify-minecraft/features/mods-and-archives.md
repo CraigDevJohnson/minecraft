@@ -112,7 +112,7 @@ for minute in $(seq -w 0 49); do $C state archive add adventure "20261201T00${mi
 $C expect --step fifty-added --object adventure=20261201T000000Z.tar.gz --object adventure=20261201T004900Z.tar.gz --object adventure=20261128T200000Z.tar.gz
 
 # The list holds the 50 newest ordinary archives, then the kept copy.
-$C request GET "/server/archives?world=adventure" --expect-status 200 --expect-contains keep/20261101T000000Z.tar.gz --expect-contains 20261201T000000Z.tar.gz --expect-contains 20261201T004900Z.tar.gz --expect-not-contains 20261128T200000Z.tar.gz --step kept-listed-past-fifty
+$C request GET "/server/archives?world=adventure" --expect-status 200 --expect-json archives.0.name=20261201T004900Z.tar.gz --expect-json archives.49.name=20261201T000000Z.tar.gz --expect-json archives.50.name=keep/20261101T000000Z.tar.gz --expect-json archives.50.kept=true --expect-not-contains 20261128T200000Z.tar.gz --step kept-listed-past-fifty
 $C launcher-call --step script-lists-kept --expect-output "keep/20261101T000000Z.tar.gz" --expect-output "20261201T004900Z.tar.gz" archives --world adventure
 ```
 
