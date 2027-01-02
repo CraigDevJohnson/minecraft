@@ -2,6 +2,17 @@
 
 Notable changes to the family's Minecraft worlds and the tooling around them, newest first. The repository publishes no releases, so entries are grouped by the month they merged to `main`, with the pull request in brackets. Routine dependency updates are left out; the [commit history](https://github.com/CraigDevJohnson/minecraft/commits/main) has them.
 
+## January 2027
+
+### Changed
+
+- After the next Deploy, each world moves to Minecraft 26.4.1 at its first start. Java players then need 26.4.1, and a 26.3 installation can no longer join. Tablets need no change. Both loaders pin Geyser 2.13.0 build 1363, and `adventure` runs a NeoForge beta. A world may not open on 26.3 again, so that first start keeps a copy of the world from before ([the way back](docs/operations/client-compatibility-readiness.md#january-2-2027-geyser-build-1363-for-java-2641), #175).
+- From the same start, WorldEdit is a beta, the only build for Minecraft 26.4.1. The other mods move to their newest builds (#175).
+
+### Removed
+
+- From the same start, Sit is gone from every world, so players can no longer sit on stairs. It stops a Minecraft 26.4.1 server from starting, and no newer build exists (#175).
+
 ## December 2026
 
 ### Added

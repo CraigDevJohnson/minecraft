@@ -25,7 +25,6 @@ Every world lists every mod that has a build for its loader, so a `minecraft-adm
 | --- | --- | --- |
 | [Flan](#land-claims) | Claim land with a golden hoe | all three |
 | [WorldEdit](#land-claims) | Bulk building tools for the world's operators | all three |
-| Sit | Sit on stairs with a click | all three |
 | [Ledger](#undo-one-players-damage) | Records block changes so an operator can undo one player's damage | `survival`, `creative` |
 | Lithium | Speeds up the server without changing how the game plays | all three |
 | spark | Shows what is slowing the server down (`/spark`) | all three |
@@ -74,7 +73,7 @@ An effect a player already has wears off by itself, normally within 20 seconds.
 
 From version 1.12.9, Flan keeps copper golems from walking into a claim, or using a chest inside one, from outside it. This holds between two claims of the same player too. The claim's owner can allow it with the Copper Golem permission in the claim's menu.
 
-On 2026-12-23, test servers built from this manifest let a player open and empty their own grave inside someone else's claim, and refused WorldEdit to a player in Creative who was not an operator. Another player could not open or break a grave after more than 15 minutes, inside the claim or outside it, also after a restart. On both loaders, a claim's owner could not make a visitor fly, stop their hunger or add an effect, and both ways to remove a saved effect worked. None of this has been tried on a live world yet.
+On 2026-12-23, test servers built from that day's manifest let a player open and empty their own grave inside someone else's claim, and refused WorldEdit to a player in Creative who was not an operator. Another player could not open or break a grave after more than 15 minutes, inside the claim or outside it, also after a restart. On both loaders, a claim's owner could not make a visitor fly, stop their hunger or add an effect, and both ways to remove a saved effect worked. None of this has been tried on a live world yet.
 
 ## Undo one player's damage
 
@@ -117,9 +116,9 @@ When the adapter updates the file, the host command `minecraft-instance start` r
 
 ## Check a Minecraft update
 
-Every Monday at 15:17 UTC, [Pins](https://github.com/CraigDevJohnson/minecraft/actions/workflows/pins.yml) verifies every download and reports readiness for Mojang's latest Java Edition release. To check another release, choose **Run workflow**, set `readiness` to a version such as `26.4`, and leave `modrinth_version` blank. Use `latest` for the weekly report. Leave both inputs blank for the usual SHA-256 check.
+Every Monday at 15:17 UTC, [Pins](https://github.com/CraigDevJohnson/minecraft/actions/workflows/pins.yml) verifies every download and reports readiness for Mojang's latest Java Edition release. To check another release, choose **Run workflow**, set `readiness` to a version such as `26.5`, and leave `modrinth_version` blank. Use `latest` for the weekly report. Leave both inputs blank for the usual SHA-256 check.
 
-To run the report locally, use `python3 scripts/check_pins.py --readiness 26.4`. Omit `26.4` to check the latest release. Neither the workflow nor the command edits the manifest.
+To run the report locally, use `python3 scripts/check_pins.py --readiness 26.5`. Omit `26.5` to check the latest release. Neither the workflow nor the command edits the manifest.
 
 The summary lists the pinned Geyser build and the game versions [GeyserMC supports](https://geysermc.org/wiki/geyser/supported-versions/). The table shows each pin once per loader, with unknown results and blockers first. Check **required** rows first. A missing Floodgate build blocks Bedrock on that loader. For a **catalog** mod, check the world's switches and dependencies before deciding whether it can stay off.
 
