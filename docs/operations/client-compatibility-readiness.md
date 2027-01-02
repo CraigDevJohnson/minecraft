@@ -4,9 +4,51 @@ The initial research checked `main@62da016`. Upstream release gates were recheck
 
 Later on October 3, Craig reported four simultaneous joins using Java on a Mac, Bedrock on an iPhone, and two iPads. He accepted iPad play and resolved the outstanding console and family-member testing requirements by owner acceptance. PlayStation and Switch remain untested, with BedrockConnect not configured. The [device runbook](family-device-validation.md) records that acceptance separately from performed tests. No further household testing blocks the current milestone or these issues; upstream releases, server-side protocol checks, deployment and recovery retain their own criteria.
 
+## January 2, 2027: Geyser build 1363 for Java 26.4.1
+
+The [manifest](../../runtime/crafty/server.json) moves all three worlds to Minecraft 26.4.1 and pins [Geyser 2.13.0 build 1363](https://download.geysermc.org/v2/projects/geyser/versions/2.13.0/builds/1363), commit [`df81d40`](https://github.com/GeyserMC/Geyser/commit/df81d40706adbce1b931942e1689ae3785a3be9b). It was the newest 2.13.0 build on January 2. Like build 1352, it was unpromoted. [GeyserMC lists support for Bedrock 26.40 through 26.71 and Java 26.4.1](https://geysermc.org/wiki/geyser/supported-versions/). Both downloaded jars matched GeyserMC's SHA-256 values.
+
+| Loader | SHA-256 |
+| --- | --- |
+| Fabric | `85e2a3c5f85d97a8a63ea4fa3befeca117eb5d99ff370abc72095dadffda1d52` |
+| NeoForge | `6e221a0a0838455c93a886e7a9d462b40fe3ce2c2b43b46927572d2212a689ec` |
+
+Build 1353 added Java 26.4. Later builds change shift-clicking a recipe in 1357, fix item stacking in 1358 and fix dust and enchantment particles in 1360. Builds 1358 and 1359 crashed a NeoForge 26.4.1 server when the first Java player joined. [Geyser PR #7082](https://github.com/GeyserMC/Geyser/pull/7082) fixed that in build 1361. [Bedrock 26.70 and 26.71 still share protocol 2259](https://github.com/GeyserMC/Geyser/blob/df81d40706adbce1b931942e1689ae3785a3be9b/core/src/main/java/org/geysermc/geyser/network/bedrock/GameProtocol.java#L90), and both loaders keep [configuration version 12](https://github.com/GeyserMC/Geyser/blob/df81d40706adbce1b931942e1689ae3785a3be9b/core/src/main/java/org/geysermc/geyser/Constants.java#L47) with `transport: both`.
+
+The other loader pins move with Geyser:
+
+| Loader | Pins |
+| --- | --- |
+| Fabric | Fabric Loader 0.20.1 for 26.4.1, Fabric API 0.170.1 and Floodgate 2.2.8-b72 |
+| NeoForge | NeoForge 26.4.1.13-beta, ServerStarterJar 0.1.35 (unchanged) and Floodgate 2.2.8-b72 |
+
+What changes for the worlds and players:
+
+- **Java players need 26.4.1.** Once a world has started on the new pins, a 26.3 installation can no longer join it. Tablets need no change.
+- **Sit is gone.** Sit 2.0.0 stops a 26.4.1 server before the world loads, and it has no newer build. Craig decided on December 27 to remove it. Each world's next start removes the jar.
+- **`adventure` runs a NeoForge beta.** All 48 NeoForge builds for 26.4.x on January 2 were betas.
+- **WorldEdit is a beta.** 7.4.7-beta-01 is its only build for 26.4.1.
+
+Flan 1.12.9 and Essential Commands 0.43.0 are tagged for `26.4`. The readiness report for 26.4.1 therefore lists them as blocking, although both are pinned.
+
+On January 2, test servers in Docker ran all three worlds on 26.3 with the December 23 pins. A synthetic Java player made a land claim in each world, and a home, a grave and a Ledger record in `survival` and `creative`. The adapter then moved each stopped world to this manifest. It refused the loader change without an archive, copied the archive and its checksum to `keep/`, and removed Sit's jar. On 26.4.1 each world answered Java 26.4.1 with protocol 779, Bedrock 26.71 with protocol 2259 and NetherNet signaling, and `/geyser version` named build 1363. Two synthetic Java 26.4.1 players joined each world. The claim kept its corners and still refused a visitor, the home teleport worked, the grave held both item stacks, and the Ledger record was unchanged. A fresh NeoForge world with only Geyser and Floodgate accepted a synthetic Java login without the crash of builds 1358 and 1359.
+
+The start logs show the same errors on 26.3 and 26.4.1: one Sleep function that fails to load, six Flan data files for mods the worlds do not run, and on NeoForge the `io.netty.channel.kqueue.Native` exception ("Only supported on OSX/BSD"). Three warnings are new on 26.4.1. Collective looks for a class of a mod the worlds do not run, Polymer reports one missing mixin target on the Fabric worlds, and NeoForge lists the mod versions that changed since the save.
+
+No live world has run these builds, and no real Java or Bedrock client has joined them. The Deploy, the first starts and the joins are [#182](https://github.com/CraigDevJohnson/minecraft/issues/182).
+
+After an approved Deploy with all worlds stopped, start `creative` first through Server control and check the start log for [`kept_archive`](worlds.md#keep-a-rollback-point-before-a-loader-upgrade). Confirm that Minecraft health reports `nethernet_signaling_ok: true`, then join from Java 26.4.1 and from a tablet. On the tablet, use a hoe on grass with nothing in the other hand. [The Geyser report on hoes and shovels](https://github.com/GeyserMC/Geyser/issues/7049) was still open on January 2.
+
+**The way back to 26.3.** A world opened on 26.4.1 may not open on 26.3 again, so returning takes both the old pins and the kept archive. Geyser cannot go back alone, because build 1352 runs on Java 26.3 only. All three worlds share one set of pins, so they go back together.
+
+1. Stop all worlds. Revert the pull request for #175, which puts back the pins and tests of [`9a12bb6`](https://github.com/CraigDevJohnson/minecraft/tree/9a12bb6e39fa06830a44947b4a18da144f2be42f). Merge the revert and run Deploy.
+2. Do not start an upgraded world yet. [Restore](crafty.md#recover-from-an-archive) the archive its first 26.4.1 start kept, with the `keep/` prefix in the name. The restore also starts the world. Anything played there since the upgrade is not in that archive.
+3. Repeat step 2 for each world that has started on 26.4.1. A world that has not needs no restore.
+4. Java players join from a 26.3 installation again.
+
 ## December 23, 2026: Geyser build 1352 for Bedrock 26.71
 
-The [manifest](../../runtime/crafty/server.json) pins [Geyser 2.12.2 build 1352](https://download.geysermc.org/v2/projects/geyser/versions/2.12.2/builds/1352), commit [`9cab184`](https://github.com/GeyserMC/Geyser/commit/9cab1846fea7f33236b5fc5a64bbf992c1f9fc6f). It was the newest 2.12.2 build on December 23. Like build 1335, it was unpromoted. [GeyserMC lists support for Bedrock 26.40 through 26.71 and Java 26.3](https://geysermc.org/wiki/geyser/supported-versions/). Both downloaded jars matched GeyserMC's SHA-256 values.
+On December 23 the [manifest](../../runtime/crafty/server.json) pinned [Geyser 2.12.2 build 1352](https://download.geysermc.org/v2/projects/geyser/versions/2.12.2/builds/1352), commit [`9cab184`](https://github.com/GeyserMC/Geyser/commit/9cab1846fea7f33236b5fc5a64bbf992c1f9fc6f). It was the newest 2.12.2 build on December 23. Like build 1335, it was unpromoted. [GeyserMC listed support for Bedrock 26.40 through 26.71 and Java 26.3](https://geysermc.org/wiki/geyser/supported-versions/). Both downloaded jars matched GeyserMC's SHA-256 values.
 
 | Loader | SHA-256 |
 | --- | --- |
