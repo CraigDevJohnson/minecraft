@@ -104,10 +104,10 @@ class ReadinessTests(unittest.TestCase):
         self.files = {}
         self.fetched = []
         self.posts = []
-        self.mojang = {"latest": {"release": "26.4", "snapshot": "26.5-rc-1"}}
-        self.geyser = {"project_id": "geyser", "versions": ["2.12.9", "2.13.0", "2.12.10", "2.12.3-SNAPSHOT"]}
-        self.latest_version = "2.12.10"
-        self.page = "<strong>Geyser currently supports Minecraft Bedrock 26.40-26.71 and Minecraft Java 26.3</strong>."
+        self.mojang = {"latest": {"release": "26.5", "snapshot": "26.6-rc-1"}}
+        self.geyser = {"project_id": "geyser", "versions": ["2.13.9", "2.14.0", "2.13.10", "2.13.3-SNAPSHOT"]}
+        self.latest_version = "2.13.10"
+        self.page = "<strong>Geyser currently supports Minecraft Bedrock 26.40-26.71 and Minecraft Java 26.4.1</strong>."
         self.content = self.manifest_with_pinned_bridges()
         self.updates = {loader: {} for loader in self.content["loaders"]}
         fabric = self.content["loaders"]["fabric"]["artifacts"]
@@ -136,7 +136,7 @@ class ReadinessTests(unittest.TestCase):
         digest = hashlib.sha512(url.encode()).hexdigest()
         for loader in loaders:
             self.updates[loader][digest] = {"project_id": name, "id": "aBCd1234", "version_number": f"2.1-{loader}",
-                                            "loaders": [loader], "game_versions": ["26.4"], "version_type": "release"}
+                                            "loaders": [loader], "game_versions": ["26.5"], "version_type": "release"}
         return {"name": name, "version": "1.0", "loaders": loaders, "url": url, "sha256": self.download(url)}
 
     def open_url(self, request, timeout):
@@ -190,24 +190,24 @@ class ReadinessTests(unittest.TestCase):
         for post in self.posts:
             loader, = post["loaders"]
             self.assertEqual(post["algorithm"], "sha512")
-            self.assertEqual(post["game_versions"], ["26.4"])
+            self.assertEqual(post["game_versions"], ["26.5"])
             self.assertCountEqual(post["hashes"], self.updates[loader].keys())
-        self.assertIn("Minecraft Java 26.4 readiness", text)
-        self.assertIn("Java 26.3 and Bedrock 26.40 through 26.71", text)
+        self.assertIn("Minecraft Java 26.5 readiness", text)
+        self.assertIn("Java 26.4.1 and Bedrock 26.40 through 26.71", text)
         self.assertIn("launcher | required | 0.20 | check upstream", text)
         self.assertIn("fabric | API | required | 1.0 | available | 2.1-fabric | aBCd1234", text)
         self.assertIn("fabric | Sit | catalog | 1.0 | available | 2.1-fabric | aBCd1234", text)
         self.assertIn("neoforge | Sit | catalog | 1.0 | available | 2.1-neoforge | aBCd1234", text)
-        self.assertIn(f"2.12.10 build {self.latest['build']}", text)
+        self.assertIn(f"2.13.10 build {self.latest['build']}", text)
         self.assertNotIn("blocking", text)
 
     def test_a_missing_match_only_blocks_its_loader_and_does_not_fail_the_job(self):
         self.mojang = None
         self.updates["neoforge"] = {}
         for match in self.updates["fabric"].values():
-            match["game_versions"] = ["26.5"]
-        status, text = self.run_pins("--readiness", "26.5")
-        self.assertEqual([post["game_versions"] for post in self.posts], [["26.5"], ["26.5"]])
+            match["game_versions"] = ["26.6"]
+        status, text = self.run_pins("--readiness", "26.6")
+        self.assertEqual([post["game_versions"] for post in self.posts], [["26.6"], ["26.6"]])
         self.assertEqual(status, 0, text)
         self.assertIn("neoforge | Sit | catalog | 1.0 | blocking", text)
         self.assertIn("fabric | Sit | catalog | 1.0 | available | 2.1-fabric | aBCd1234", text)
@@ -232,7 +232,7 @@ class ReadinessTests(unittest.TestCase):
         self.geyser["versions"] = [self.latest_version]
         self.latest.update(version=self.latest_version, build=self.pinned["build"])
         original = self.page
-        for old, new, edition in (("26.71", "26.100", "Bedrock"), ("26.3", "26.10", "Java")):
+        for old, new, edition in (("26.71", "26.100", "Bedrock"), ("26.4.1", "26.10", "Java")):
             with self.subTest(edition=edition):
                 self.page = original.replace(old, new)
                 status, text = self.run_pins("--readiness")
@@ -243,10 +243,10 @@ class ReadinessTests(unittest.TestCase):
     def test_single_bedrock_and_java_ranges_still_name_new_support(self):
         for separator in (" - ", "/", " &ndash; "):
             with self.subTest(separator=separator):
-                self.page = f"Geyser currently supports Minecraft Bedrock 26.80 and Minecraft Java 26.3{separator}26.4."
+                self.page = f"Geyser currently supports Minecraft Bedrock 26.80 and Minecraft Java 26.4.1{separator}26.5."
                 status, text = self.run_pins("--readiness")
                 self.assertEqual(status, 1, text)
-                self.assertIn("Geyser now supports Bedrock 26.80 and Java 26.4", text)
+                self.assertIn("Geyser now supports Bedrock 26.80 and Java 26.5", text)
 
     def test_prerelease_matches_are_labelled_and_remain_available(self):
         match, = self.updates["neoforge"].values()
@@ -258,8 +258,10 @@ class ReadinessTests(unittest.TestCase):
                 self.assertIn(f"available | 2.1-neoforge ({kind}) | aBCd1234", text)
 
     def test_patch_zero_does_not_change_support(self):
-        self.page = self.page.replace("26.71", "26.71.0").replace("26.3", "26.3.0")
-        status, text = self.run_pins("--readiness")
+        self.content["minecraft_version"] = "26.4"
+        self.page = self.page.replace("26.71", "26.71.0").replace("26.4.1", "26.4.0")
+        with patch.object(check_pins, "PINNED_JAVA", "26.4"):
+            status, text = self.run_pins("--readiness")
         self.assertEqual(status, 0, text)
 
     def test_a_changed_pin_requires_a_fresh_support_baseline(self):
@@ -271,7 +273,7 @@ class ReadinessTests(unittest.TestCase):
     def test_unknown_upstreams_fail_and_name_the_source(self):
         for field, value, source in (("page", "Maintenance", "Geyser"),
                                      ("page", self.page.replace("26.40", "26.80"), "Geyser"),
-                                     ("geyser", {"project_id": "geyser", "versions": ["2.11.1", "2.13.0"]}, "Geyser"),
+                                     ("geyser", {"project_id": "geyser", "versions": ["2.12.1", "2.14.0"]}, "Geyser"),
                                      ("latest", {}, "Geyser"),
                                      ("mojang", {"latest": {"snapshot": "26.5"}}, "Mojang")):
             with self.subTest(field=field), patch.object(self, field, value):
@@ -293,7 +295,7 @@ class ReadinessTests(unittest.TestCase):
             with self.subTest(flag=flag):
                 status, text = self.run_pins(flag)
                 self.assertEqual(status, 0, text)
-                self.assertIn("Minecraft Java 26.4 readiness", text)
+                self.assertIn("Minecraft Java 26.5 readiness", text)
 
     def test_cli_rejects_conflicting_requests_before_any_download(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):

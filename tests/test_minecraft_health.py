@@ -456,7 +456,7 @@ class MinecraftHealthTests(unittest.TestCase):
 
     def test_health_preflight_checks_only_the_content_needed_to_observe_worlds(self):
         manifest = transport_manifest()
-        manifest["mods"]["sit"]["sha256"] = "invalid"
+        manifest["mods"]["sleep"]["sha256"] = "invalid"
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "server.json"
             path.write_text(json.dumps(manifest))

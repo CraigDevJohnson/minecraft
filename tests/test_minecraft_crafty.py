@@ -1779,35 +1779,35 @@ class ContentTests(unittest.TestCase):
         adapter, api, host = self.adapter(manifest=self.raknet)
         adapter.start("family")
         manifest = content_manifest("raknet")
-        sit = next(artifact for artifact in manifest["artifacts"] if artifact["name"] == "sit")
-        old = self.server / sit["path"]
-        sit["path"], sit["version"] = "mods/sit-2.1.0.jar", "2.1.0"
-        sit["sha256"] = hashlib.sha256(jar(sit)).hexdigest()
+        sleep = next(artifact for artifact in manifest["artifacts"] if artifact["name"] == "sleep")
+        old = self.server / sleep["path"]
+        sleep["path"], sleep["version"] = "mods/sleep-4.6.0.jar", "4.6.0"
+        sleep["sha256"] = hashlib.sha256(jar(sleep)).hexdigest()
         api.is_running = False
         adapter, api, host = self.adapter(api, manifest)
         adapter.stop("family")
         self.assertNotIn("kept_archive", adapter.start("family"))
         self.assertEqual(host.copies, [])
         self.assertFalse(old.exists())
-        self.assertEqual((self.server / "mods" / "sit-2.1.0.jar").read_bytes(), jar(sit))
+        self.assertEqual((self.server / "mods" / "sleep-4.6.0.jar").read_bytes(), jar(sleep))
 
     def test_a_mod_that_is_off_loses_its_jar_and_keeps_its_files(self):
         claims = self.server / "config" / "flan" / "flan_config.json"
-        with_flan = content_manifest(mods=["flan", "ledger", "sit"])
+        with_flan = content_manifest(mods=["flan", "ledger", "sleep"])
         jars = {artifact["name"]: self.server / artifact["path"] for artifact in with_flan["artifacts"]}
         adapter, api, host = self.adapter(manifest=with_flan)
         adapter.start("family")
         managed = {item["path"]: item for item in with_flan["managed_files"]}
         self.assertEqual(claims.read_bytes(), crafty._managed_file_bytes(managed["config/flan/flan_config.json"]))
-        self.assertTrue(jars["flan"].exists() and jars["sit"].exists())
+        self.assertTrue(jars["flan"].exists() and jars["sleep"].exists())
         # Switched off, the mod's jar goes; the file it shipped and the data it wrote stay for when it is on again.
         (claims.parent / "ClaimData").mkdir()
         claims.write_bytes(b"edited while the mod was off")
         api.is_running = False
-        adapter, api, host = self.adapter(api, content_manifest(mods=["sit", "ledger"]))
+        adapter, api, host = self.adapter(api, content_manifest(mods=["sleep", "ledger"]))
         adapter.start("family")
         self.assertFalse(jars["flan"].exists())
-        self.assertTrue(jars["sit"].exists())
+        self.assertTrue(jars["sleep"].exists())
         self.assertEqual(claims.read_bytes(), b"edited while the mod was off")
         self.assertTrue((claims.parent / "ClaimData").is_dir())
         self.assertEqual([call for call in host.calls if call[0] == "fetch"], [])
@@ -1818,7 +1818,7 @@ class ContentTests(unittest.TestCase):
         self.assertEqual(jars["flan"].read_bytes(), b"flan 1.12.9")
         self.assertEqual(claims.read_bytes(), crafty._managed_file_bytes(managed["config/flan/flan_config.json"]))
         self.assertEqual([call for call in host.calls if call[0] == "fetch"],
-                         [("fetch", "https://cdn.modrinth.com/data/Si383TIH/versions/8PVcH9Li/flan-26.3-1.12.9-fabric.jar")])
+                         [("fetch", "https://cdn.modrinth.com/data/Si383TIH/versions/729Y93ds/flan-26.4-1.12.9-fabric.jar")])
 
     def test_a_failed_download_changes_nothing_in_the_server_folder(self):
         manifest = content_manifest()
@@ -2092,7 +2092,7 @@ class ContentTests(unittest.TestCase):
         self.assertEqual((self.server / "neoforge-installer.jar").read_bytes(), jar(manifest["artifacts"][1]))
         self.assertEqual(api.command, "java -Xms1024M -Xmx5120M -DgeyserAdvertiseAddresses=34.212.10.20 -jar server.jar nogui")
         self.assertEqual(sorted(path.name for path in (self.server / "mods").iterdir()),
-                         ["Floodgate-Neoforge.jar", "Geyser-NeoForge.jar", "flan-26.3-1.12.9-neoforge.jar"])
+                         ["Floodgate-Neoforge.jar", "Geyser-NeoForge.jar", "flan-26.4-1.12.9-neoforge.jar"])
         # With the installer in place, the run script it wrote stays.
         (self.server / "run.sh").write_bytes(b"this install")
         api.is_running = False
@@ -2314,8 +2314,8 @@ class ContentTests(unittest.TestCase):
 
     def test_the_cli_start_turns_on_the_mods_it_names_and_the_world_s_defaults_without_any(self):
         base = ["Floodgate-Fabric.jar", "Geyser-Fabric.jar", "fabric-api.jar"]
-        code, _, api, host = self.cli_start("--mods=sit")
-        self.assertEqual((code, self.plugins()), (0, sorted([*base, "sit-2.0.0.jar"])))
+        code, _, api, host = self.cli_start("--mods=sleep")
+        self.assertEqual((code, self.plugins()), (0, sorted([*base, "sleep.jar"])))
         code, _, api, host = self.cli_start("--mods=")
         self.assertEqual((code, self.plugins()), (0, base))
         self.assertEqual([call for call in host.calls if call[0] == "fetch"], [])
@@ -2327,15 +2327,15 @@ class ContentTests(unittest.TestCase):
         database = self.server / "survival" / "ledger.sqlite"
         database.write_bytes(b"history")
         config.write_bytes(b"edited\n")
-        code, _, api, host = self.cli_start("--mods=flan,sit")
-        self.assertEqual((code, self.plugins()), (0, sorted([*base, "sit-2.0.0.jar", "flan-26.3-1.12.9-fabric.jar"])))
+        code, _, api, host = self.cli_start("--mods=flan,sleep")
+        self.assertEqual((code, self.plugins()), (0, sorted([*base, "sleep.jar", "flan-26.4-1.12.9-fabric.jar"])))
         self.assertEqual(config.read_bytes(), b"edited\n")
         self.assertEqual(database.read_bytes(), b"history")
 
     def test_the_cli_start_refuses_a_mod_or_a_world_the_manifest_does_not_list_before_anything_changes(self):
         (self.server / "mods" / "Old.jar").write_bytes(b"old")
         # FastAsyncWorldEdit is in the catalog, but the manifest lists it for the creative world only.
-        for flag in ("--mods=sit,fawe", "--mods=no-such-mod", "--mods=../sit"):
+        for flag in ("--mods=sleep,fawe", "--mods=no-such-mod", "--mods=../sleep"):
             with self.subTest(flag=flag):
                 code, answer, api, host = self.cli_start(flag)
                 self.assertEqual((code, answer), (1, {"error": "the pinned server content lists no such mod for this world"}))
@@ -4128,7 +4128,7 @@ class ManifestTests(unittest.TestCase):
         # The starter runs the first file beside it whose name ends in installer.jar.
         self.assertEqual((fabric["jar"], neoforge["jar"], neoforge["artifacts"][1]["path"]),
                          ("fabric-server-launch.jar", "server.jar", "neoforge-installer.jar"))
-        self.assertEqual(manifest["minecraft_version"], "26.3")
+        self.assertEqual(manifest["minecraft_version"], "26.4.1")
         self.assertTrue(manifest["base"]["server_properties"]["white-list"])
         self.assertTrue(manifest["base"]["server_properties"]["online-mode"])
         # Craig approved both Bedrock transports with built-in signaling on 2026-10-03 (#30), activated by #26.
@@ -4165,7 +4165,7 @@ class ManifestTests(unittest.TestCase):
         creative = crafty.world_content(manifest, "creative")
         self.assertEqual([artifact["name"] for artifact in creative["artifacts"]],
                          [*loader, "collective", "essential-commands", "fabric-language-kotlin", "flan", "graves", "ledger",
-                          "lithium", "polymer", "replanting-crops", "safe-campfire", "sit", "sleep", "spark", "worldedit",
+                          "lithium", "polymer", "replanting-crops", "safe-campfire", "sleep", "spark", "worldedit",
                           "zombie-proof-doors"])
         managed = {item["path"]: content.verified_managed_file_bytes(item) for item in creative["managed_files"]}
         self.assertEqual(set(managed), {GEYSER_CONFIG, "config/flan/flan_config.json", "config/ledger.toml",
@@ -4198,7 +4198,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(bare["managed_files"][0]["path"], "config/Geyser-NeoForge/config.yml")
         self.assertEqual(bare["server_properties"]["gamemode"], "survival")
         # Only a mod the manifest lists for the world can be on there, and only a world it holds.
-        for world, mods in (("adventure", ["ledger"]), ("adventure", ["graves"]), ("adventure", ["sit", "essential-commands"]), ("family", None)):
+        for world, mods in (("adventure", ["ledger"]), ("adventure", ["graves"]), ("adventure", ["sleep", "essential-commands"]), ("family", None)):
             with self.subTest(world=world, mods=mods), self.assertRaises(crafty.CraftyError):
                 crafty.world_content(manifest, world, mods)
         self.assertEqual(manifest, json.loads(MANIFEST.read_text()))  # the manifest itself is left as loaded
@@ -4242,11 +4242,11 @@ class ManifestTests(unittest.TestCase):
 
     def test_a_mod_needs_only_plain_libraries_that_run_on_its_loaders(self):
         message = "need only catalog mods"
-        self.refused(lambda manifest: manifest["mods"]["sit"].update(needs=["missing"]), message)
-        self.refused(lambda manifest: manifest["mods"]["sit"].update(needs="collective"), message)
-        # Polymer is Fabric's alone, and Sit runs on NeoForge too.
-        self.refused(lambda manifest: manifest["mods"]["sit"].update(needs=["polymer"]), message)
-        self.refused(lambda manifest: manifest["mods"]["collective"].update(needs=["sit"]), message)
+        self.refused(lambda manifest: manifest["mods"]["sleep"].update(needs=["missing"]), message)
+        self.refused(lambda manifest: manifest["mods"]["sleep"].update(needs="collective"), message)
+        # Polymer is Fabric's alone, and Sleep runs on NeoForge too.
+        self.refused(lambda manifest: manifest["mods"]["sleep"].update(needs=["polymer"]), message)
+        self.refused(lambda manifest: manifest["mods"]["collective"].update(needs=["sleep"]), message)
 
     def test_a_mod_s_managed_file_must_match_its_checksum(self):
         self.refused(lambda manifest: manifest["mods"]["flan"]["managed_files"][0]["content"].update(extra={"default": True}),
@@ -4304,16 +4304,16 @@ class ManifestTests(unittest.TestCase):
                 crafty._managed_file_bytes({"format": "properties-v1", "content": content})
 
     def test_a_mod_is_a_pinned_jar_in_mods_from_an_allowed_host(self):
-        mod = lambda change: lambda manifest: manifest["mods"]["sit"].update(change)  # noqa: E731
-        self.refused(mod({"path": "sit-2.0.0.jar"}), "a jar in mods/")
-        self.refused(mod({"path": "mods/sit/sit-2.0.0.jar"}), "jar path")
+        mod = lambda change: lambda manifest: manifest["mods"]["sleep"].update(change)  # noqa: E731
+        self.refused(mod({"path": "sleep.jar"}), "a jar in mods/")
+        self.refused(mod({"path": "mods/sleep/sleep.jar"}), "jar path")
         self.refused(mod({"path": "mods/Floodgate-Fabric.jar"}), "unique")
-        self.refused(mod({"url": "https://mods.example.net/sit-2.0.0.jar"}), "exact HTTPS URL")
+        self.refused(mod({"url": "https://mods.example.net/sleep.jar"}), "exact HTTPS URL")
         self.refused(mod({"url": "https://github.com/Gecolay/GSit/releases/latest/download/GSit.jar"}), "exact HTTPS URL")
         self.refused(mod({"sha256": "unchecked"}), "SHA-256")
-        self.refused(lambda manifest: manifest["mods"].update({"G Sit": manifest["mods"].pop("sit")}), "plain unique name")
-        self.refused(lambda manifest: manifest["mods"].update({"0gsit": manifest["mods"].pop("sit")}), "an id of the kind a world has")
-        self.refused(lambda manifest: manifest["mods"].update({"geyser-fabric": manifest["mods"].pop("sit")}), "unique")
+        self.refused(lambda manifest: manifest["mods"].update({"One Sleep": manifest["mods"].pop("sleep")}), "plain unique name")
+        self.refused(lambda manifest: manifest["mods"].update({"0sleep": manifest["mods"].pop("sleep")}), "an id of the kind a world has")
+        self.refused(lambda manifest: manifest["mods"].update({"geyser-fabric": manifest["mods"].pop("sleep")}), "unique")
         # A mod names the loaders it runs on, and a world lists only mods for its own loader.
         self.refused(mod({"loaders": []}), "the loaders it runs on")
         self.refused(mod({"loaders": ["paper"]}), "the loaders it runs on")
