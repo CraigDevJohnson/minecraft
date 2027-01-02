@@ -31,7 +31,9 @@ What changes for the worlds and players:
 
 Flan 1.12.9 and Essential Commands 0.43.0 are tagged for `26.4`. The readiness report for 26.4.1 therefore lists them as blocking, although both are pinned.
 
-LEAD-FILLS-TEST-SERVER-RESULTS
+On January 2, test servers in Docker ran all three worlds on 26.3 with the December 23 pins. A synthetic Java player made a land claim in each world, and a home, a grave and a Ledger record in `survival` and `creative`. The adapter then moved each stopped world to this manifest. It refused the loader change without an archive, copied the archive and its checksum to `keep/`, and removed Sit's jar. On 26.4.1 each world answered Java 26.4.1 with protocol 779, Bedrock 26.71 with protocol 2259 and NetherNet signaling, and `/geyser version` named build 1363. Two synthetic Java 26.4.1 players joined each world. The claim kept its corners and still refused a visitor, the home teleport worked, the grave held both item stacks, and the Ledger record was unchanged. A fresh NeoForge world with only Geyser and Floodgate accepted a synthetic Java login without the crash of builds 1358 and 1359.
+
+The start logs show the same errors on 26.3 and 26.4.1: one Sleep function that fails to load, six Flan data files for mods the worlds do not run, and on NeoForge the `io.netty.channel.kqueue.Native` exception ("Only supported on OSX/BSD"). Three warnings are new on 26.4.1. Collective looks for a class of a mod the worlds do not run, Polymer reports one missing mixin target on the Fabric worlds, and NeoForge lists the mod versions that changed since the save.
 
 No live world has run these builds, and no real Java or Bedrock client has joined them. The Deploy, the first starts and the joins are [#182](https://github.com/CraigDevJohnson/minecraft/issues/182).
 
